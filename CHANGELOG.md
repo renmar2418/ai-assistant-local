@@ -4,6 +4,16 @@ All notable changes to **AI Assistant Local** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and uses [Semantic Versioning](https://semver.org/).
 
+## [1.0.1] - 2026-12-25
+
+### Fixed
+- `ModelHubRepository.downloadModel`: close `RandomAccessFile` / output streams *before* renaming `.part` to final `.gguf` (with copy+delete fallback), eliminating open-handle rename failures on Windows and ensuring safe atomic completion.
+
+### Added
+- `HttpContractTest`: OkHttp `MockWebServer` contract tests covering GitHub REST API, Hugging Face GGUF search + resumable HTTP `206 Range` downloads, OpenAI-compatible tool calling + retry on HTTP 500, and HTTP MCP JSON-RPC.
+- `androidTest` instrumented suite: `LocalAgentComposeUiTest` (6-tab navigation, Chatbox permission strip + HITL Approve & Resume, Terminal `calc`, Lab updates card) and `SqliteRealPersistenceTest` (real Android SQLite WAL + FTS5 checkpoint reopen, RAG cascade deletes, and store round-trips).
+- `scripts/test-on-phone.ps1`: helper script to download/install the latest release APK via `adb`, run `connectedDebugAndroidTest`, and capture filtered `logcat`.
+
 ## [1.0.0] - 2026-12-25
 
 ### Added

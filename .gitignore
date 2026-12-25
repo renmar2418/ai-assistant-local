@@ -26,7 +26,8 @@ app/src/main/cpp/llama.cpp/
 *.bin
 *.safetensors
 
-# IDE & OS files
+# Local release downloads & IDE/OS files
+releases/
 .idea/
 *.iml
 .vscode/
