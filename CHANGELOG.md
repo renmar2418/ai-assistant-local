@@ -4,6 +4,32 @@ All notable changes to **AI Assistant Local** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and uses [Semantic Versioning](https://semver.org/).
 
+## [1.1.0] - 2026-12-25
+
+### Added
+- **Dual-Tier Production Agent Harness Architecture:**
+  - **Unified Single-Stream Loop (`AgentGraphEngine.kt`):** `AUTO` and `FAST` modes start directly at `AGENT` without a separate upfront `PLAN` LLM call, preserving 100% of `llama.cpp`'s KV prompt cache across turns while supporting inline planning via `update_plan` (and explicit upfront planning in `PLANNING` mode).
+  - **Dual-Tier Operator Prompt Contract (`HarnessPromptBuilder.kt`):** KV-pinned static behavioral rules (`Inspect → Act → Verify → Report`), dynamic environment snapshot (`cwd`, top-level files, permission mode, timestamp), and automatic `AGENTS.md` + `.harness/memory.md` injection.
+  - **Live Stream Tag State-Machine (`StreamTagParser.kt`):** Routes `<think>` / `<thought>` reasoning into a live collapsible Thought card and suppresses raw `<tool_call>` XML during streaming while showing a live `Running <tool>...` indicator.
+  - **Real OpenAI-Compatible SSE Streaming (`OpenAiCompatibleClient.kt`):** Streams live `delta.content`, `delta.reasoning_content`, and incremental `delta.tool_calls` over `text/event-stream` for LAN/Cloud endpoints.
+- **Native GGUF Templates, GBNF Repair & Context Reliability:**
+  - Added `nativeApplyChatTemplate` (`llama_model_chat_template`) and optional GBNF grammar sampling (`llama_sampler_init_grammar`) in `llama_jni.cpp` for 1-shot malformed tool-JSON retries.
+  - Upgraded `ContextEngineer` with core-always-on + `LocalEmbedder` semantic tool routing for natural prompts and `TokenBudgetManager` with Head/Tail tool-output spilling (`.harness/scratch/`) plus atomic `(assistant.toolCalls ↔ tool)` pair-safe compaction.
+- **Surgical Workstation, Meta & Android Operator Tools:**
+  - Line-numbered/ranged `file_read`, ambiguity-guarded unified-diff `file_edit`/`file_write`, and `file_glob`.
+  - Harness meta-tools: `update_plan`, `delegate_subagent`, `ask_user`, and `memory_save`.
+  - Native Android operator tools: `clipboard_read`, `clipboard_write`, `android_share`, `android_open_intent`, and `[+]` phone file attachments.
+- **Inline Chronological Timeline UI, Full Markdown & Smart HITL (`ChatScreen.kt`, `MarkdownRenderer.kt`, `DiffCard.kt`):**
+  - Persisted per-turn timeline with collapsible Thought cards, inline expandable Tool & Unified Diff cards (with 1-tap jump to `Shell` / `Web` / `Files`), interactive `ask_user` quick-reply chips, full Compose Markdown (headings, lists, tables, blockquotes, inline styles), and Smart HITL cards (pre-approval unified diff, JSON argument editor, rejection note, and `"Allow for this chat"`).
+- **Background Foreground Service & Bidirectional Termux Bridge:**
+  - Added `AgentRuntimeService` (`FOREGROUND_SERVICE_DATA_SYNC`) with live progress & Stop notification so runs survive app-switching.
+  - Added `TermuxResultReceiver` + `termux_exec` capturing real `stdout`, `stderr`, and `exitCode` via `RUN_COMMAND_PENDING_INTENT`.
+
+### Fixed
+- **Multi-Turn GGUF Tool Blindness:** `LlamaCppClient` now re-serializes `assistant.toolCalls` as `<tool_call>` blocks in history and merges tool specs into a single system prompt.
+- **System-Prompt Front-Clipping Bug:** `llama_jni.cpp` now preserves the pinned system prefix tokens on context overflow instead of erasing tokens from the start of the prompt.
+- **Local Multi-Agent KV Contention:** `MultiAgentCoordinator` runs specialists sequentially on single-context `LOCAL_GGUF` models while preserving parallel execution on LAN/Cloud APIs.
+
 ## [1.0.7] - 2026-12-25
 
 ### Added

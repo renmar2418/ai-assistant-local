@@ -354,7 +354,7 @@ fun LocalAgentApp(vm: MainViewModel = viewModel()) {
             ) { padding ->
                 Box(modifier = Modifier.fillMaxSize().padding(padding)) {
                     when (activeTab) {
-                        AppTab.CHAT -> ChatScreen(state, vm)
+                        AppTab.CHAT -> ChatScreen(state, vm, onNavigateTab = { activeTab = it })
                         AppTab.TERMINAL -> TerminalScreen(vm)
                         AppTab.BROWSER -> BrowserScreen(vm) { prompt ->
                             activeTab = AppTab.CHAT

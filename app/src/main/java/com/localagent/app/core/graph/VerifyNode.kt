@@ -11,12 +11,13 @@ enum class VerifyRoute {
 data class VerifyDecision(
     val route: VerifyRoute,
     val reason: String,
+    val diagnosticHint: String? = null,
     val updatedPlan: ExecutionPlan? = null
 )
 
 /**
- * Step 6 & 7: VerifyNode checks tool outputs, detects repeated failure/loop signatures,
- * updates ExecutionPlan step status, and decides whether to continue, reflect/replan, or halt.
+ * Step 6 & 7 + Harness Upgrade: VerifyNode checks tool outputs, detects repeated failure/loop signatures,
+ * generates actionable tool-specific recovery diagnostics, and updates ExecutionPlan step status.
  */
 object VerifyNode {
     private const val MAX_CONSECUTIVE_FAILURES = 3
@@ -30,7 +31,8 @@ object VerifyNode {
         if (repeatedLoop) {
             return VerifyDecision(
                 route = VerifyRoute.REFLECT_AND_REPLAN,
-                reason = "Detected repeating tool call loop; triggering reflection & replanning."
+                reason = "Detected repeating tool call loop; triggering reflection & replanning.",
+                diagnosticHint = "You repeated the exact same tool call 3 times. Do NOT repeat the same call again — either inspect the state with a read/list tool, try a different approach, or explain the blocker to the user."
             )
         }
 
@@ -60,9 +62,13 @@ object VerifyNode {
         }
 
         return if (anyFailed) {
+            val failed = results.firstOrNull { !it.success }
+            val errMsg = failed?.errorMessage ?: "Tool call failed"
+            val hint = buildDiagnosticHint(failed?.toolName.orEmpty(), errMsg)
             VerifyDecision(
                 route = VerifyRoute.REFLECT_AND_REPLAN,
-                reason = results.firstOrNull { !it.success }?.errorMessage ?: "Tool call failed",
+                reason = errMsg,
+                diagnosticHint = hint,
                 updatedPlan = updatedPlan
             )
         } else {
@@ -71,6 +77,26 @@ object VerifyNode {
                 reason = "Tool execution verified successfully.",
                 updatedPlan = updatedPlan
             )
+        }
+    }
+
+    fun buildDiagnosticHint(toolName: String, errorMessage: String): String {
+        val lower = errorMessage.lowercase()
+        return when {
+            toolName == "file_edit" && lower.contains("not found") ->
+                "Target text did not match the file verbatim. Call `file_read(path, startLine, endLine)` first to inspect exact whitespace and line contents before retrying `file_edit`."
+            toolName == "file_edit" && lower.contains("multiple") ->
+                "Target matched multiple occurrences. Include 2-3 surrounding lines in `target` to make it unique, or pass `replaceAll: true` if intentional."
+            (toolName == "file_read" || toolName == "file_edit" || toolName == "file_delete") && (lower.contains("not found") || lower.contains("no such")) ->
+                "File path was not found. Call `file_list` or `file_glob` to verify the exact path before retrying."
+            toolName.startsWith("terminal") && lower.contains("timed out") ->
+                "Command timed out. Use non-interactive flags, limit output size, or run a narrower command."
+            lower.contains("missing required") || lower.contains("missing '") ->
+                "A required argument was omitted. Check the tool signature and supply all required fields in valid JSON."
+            lower.contains("blocked") || lower.contains("toggled off") ->
+                "Permission/guardrail blocked this action. Inform the user clearly or use an allowed read-only alternative."
+            else ->
+                "Tool `$toolName` failed with: $errorMessage. Diagnose the error and choose a corrected call or explain the blocker concisely."
         }
     }
 }

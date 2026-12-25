@@ -35,13 +35,30 @@ object LlamaCppBridge {
     external fun nativeClearLora()
     external fun nativeUnloadModel()
     external fun nativeCancel()
+    external fun nativeApplyChatTemplate(
+        roles: Array<String>,
+        contents: Array<String>,
+        addAssistant: Boolean
+    ): String
+
     external fun nativeGenerateBytes(
         prompt: String,
         maxTokens: Int,
         temperature: Float,
         usePromptCache: Boolean,
+        grammarStr: String?,
+        pinnedPrefixChars: Int,
         callback: ByteTokenCallback?
     ): ByteArray
+
+    fun applyChatTemplate(
+        roles: Array<String>,
+        contents: Array<String>,
+        addAssistant: Boolean = true
+    ): String? =
+        if (libraryLoaded) runCatching {
+            nativeApplyChatTemplate(roles, contents, addAssistant).takeIf { it.isNotBlank() }
+        }.getOrNull() else null
 
     fun isBackendCompiled(): Boolean = if (libraryLoaded) runCatching { nativeIsBackendCompiled() }.getOrDefault(false) else false
     fun isModelLoaded(): Boolean = if (libraryLoaded) runCatching { nativeIsLoaded() }.getOrDefault(false) else false

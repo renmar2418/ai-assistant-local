@@ -11,35 +11,65 @@ data class RagContextPack(
 )
 
 /**
- * Skill 1 from reference reel — Context Engineering ("so it sees what matters"):
- * 1. Lean system prompt
- * 2. Top-3 relevant RAG docs (excluding off-topic chunks)
- * 3. Only relevant enabled tool schemas (skips all 27 tool schemas on pure chat like "hello"!)
- * 4. Deduplicated recent chat history inside token budget
- * 5. The current question
+ * Dual-Tier Context Engineering:
+ * - Omits all tool schemas on trivial pure greetings ("hello", "thanks") for instant prefill.
+ * - Full LAN/Cloud tier attaches all enabled tools.
+ * - Compact Local GGUF tier uses keyword categories + LocalEmbedder semantic top-K + core workspace tools
+ *   so natural prompts like "Inspect MainActivity" or "Summarize my project" always get the right tools
+ *   without bloating a 2048-token context window.
  */
 object ContextEngineer {
 
+    private val trivialChatRegex = Regex(
+        "^(hi|hello|hey|yo|sup|good\\s+(morning|afternoon|evening)|thanks|thank\\s+you|thx|ok|okay|cool|great|bye|goodbye|how\\s+are\\s+you|who\\s+are\\s+you)[!.?\\s]*$",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val coreToolNames = setOf(
+        "file_list", "file_read", "file_edit", "file_search", "file_glob",
+        "terminal_exec", "update_plan"
+    )
+
     private val categoryKeywords: Map<ToolCategory, List<String>> = mapOf(
-        ToolCategory.FILES to listOf("file", "folder", "dir", "workspace", "read ", "write ", "create file", "save ", "edit ", "delete ", "remove ", "path", ".md", ".txt", ".json", ".kt", ".py"),
-        ToolCategory.TERMINAL to listOf("terminal", "shell", "command", "run ", "exec", "ls", "pwd", "tree", "grep", "find ", "calc", "zip", "unzip", "termux", "script", "bash", "sh "),
-        ToolCategory.BROWSER to listOf("http://", "https://", "www.", "browse", "browser", "website", "webpage", "open page", "url", "search online", "click", "web "),
+        ToolCategory.FILES to listOf("file", "folder", "dir", "workspace", "read ", "write ", "create file", "save ", "edit ", "delete ", "remove ", "path", ".md", ".txt", ".json", ".kt", ".py", "code", "project", "diff"),
+        ToolCategory.TERMINAL to listOf("terminal", "shell", "command", "run ", "exec", "ls", "pwd", "tree", "grep", "find ", "calc", "zip", "unzip", "termux", "script", "bash", "sh ", "build", "compile", "test"),
+        ToolCategory.BROWSER to listOf("http://", "https://", "www.", "browse", "browser", "website", "webpage", "open page", "url", "search online", "click", "web ", "internet"),
         ToolCategory.GITHUB to listOf("github", "repo", "repository", "issue", "pull request", " pr ", "commit", "release", "renmar2418"),
         ToolCategory.MCP to listOf("note", "remember", "task", "todo", "reminder", "preference", "mcp", "memory"),
-        ToolCategory.RAG to listOf("rag", "knowledge", "search doc", "indexed", "ingest", "document")
+        ToolCategory.RAG to listOf("rag", "knowledge", "search doc", "indexed", "ingest", "document"),
+        ToolCategory.ANDROID to listOf("clipboard", "copy", "paste", "share", "intent", "alarm", "timer", "android", "phone"),
+        ToolCategory.HARNESS to listOf("plan", "delegate", "subagent", "memory", "agents.md")
     )
+
+    fun isTrivialGreeting(prompt: String): Boolean {
+        val trimmed = prompt.trim()
+        return trimmed.length <= 28 && trivialChatRegex.matches(trimmed)
+    }
 
     fun selectToolsForPrompt(
         prompt: String,
         history: List<ChatMessage>,
         enabledTools: List<ToolDefinition>,
         policy: PermissionPolicy,
-        specialistRole: SpecialistRole? = null
+        specialistRole: SpecialistRole? = null,
+        isCompactTier: Boolean = true
     ): List<ToolDefinition> {
         val scoped = enabledTools.filter { def -> specialistRole == null || def.category in specialistRole.categories }
+        if (scoped.isEmpty()) return emptyList()
         if (!policy.smartContextEnabled || policy.executionStyle == ExecutionStyle.PLANNING) {
             return scoped
         }
+
+        // Trivial greetings skip tool schemas completely for 0ms tool-prefill overhead
+        if (isTrivialGreeting(prompt) && history.takeLast(4).none { it.role == ChatRole.TOOL }) {
+            return emptyList()
+        }
+
+        // High-context LAN / Cloud models receive the full enabled toolset
+        if (!isCompactTier) {
+            return scoped
+        }
+
         val lower = prompt.lowercase()
         val matchedCategories = mutableSetOf<ToolCategory>()
         for ((cat, kws) in categoryKeywords) {
@@ -53,10 +83,32 @@ object ContextEngineer {
         }
         matchedCategories.addAll(recentToolCats)
 
-        if (matchedCategories.isEmpty()) {
-            return emptyList()
+        if (matchedCategories.isNotEmpty()) {
+            // Always allow HARNESS meta-tools alongside matched categories if registered
+            val categoryTools = scoped.filter { it.category in matchedCategories || it.category == ToolCategory.HARNESS }
+            return categoryTools.distinctBy { it.name }
         }
-        return scoped.filter { it.category in matchedCategories }
+
+        // No explicit keyword matched on a substantive prompt -> semantic top-K via LocalEmbedder + core tools!
+        val queryVec = LocalEmbedder.embed(prompt)
+        val semanticMatches = scoped
+            .map { def ->
+                val toolText = "${def.name.replace('_', ' ')} ${def.category.label} ${def.description}"
+                val score = LocalEmbedder.cosineSimilarity(queryVec, LocalEmbedder.embed(toolText))
+                def to score
+            }
+            .filter { it.second >= 0.14 }
+            .sortedByDescending { it.second }
+            .take(5)
+            .map { it.first }
+
+        val coreMatches = if (prompt.trim().length >= 16) {
+            scoped.filter { it.name in coreToolNames }
+        } else {
+            emptyList()
+        }
+
+        return (coreMatches + semanticMatches).distinctBy { it.name }
     }
 
     fun buildRagContextBlock(
@@ -70,7 +122,7 @@ object ContextEngineer {
             return RagContextPack("", 0)
         }
         val trimmed = prompt.trim()
-        if (trimmed.length < 10) return RagContextPack("", 0)
+        if (trimmed.length < 10 || isTrivialGreeting(trimmed)) return RagContextPack("", 0)
 
         val hits = ragEngine.search(trimmed, topK = 3, tokenBudget = maxTokens)
             .filter { it.cosineScore >= minCosine || it.keywordRank != null }
@@ -93,7 +145,7 @@ object ContextEngineer {
         val out = mutableListOf<ChatMessage>()
         for (msg in messages) {
             val prev = out.lastOrNull()
-            if (prev != null && prev.role == msg.role && prev.content == msg.content && msg.toolCalls.isEmpty()) {
+            if (prev != null && prev.role == msg.role && prev.content == msg.content && msg.toolCalls.isEmpty() && msg.role != ChatRole.TOOL) {
                 continue
             }
             out.add(msg)

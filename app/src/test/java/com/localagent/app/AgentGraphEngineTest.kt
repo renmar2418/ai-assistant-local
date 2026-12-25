@@ -101,17 +101,22 @@ class AgentGraphEngineTest {
     }
 
     @Test
-    fun autoExecutionStyleSkipsPlanForSimpleGreetingAndPlansForToolTasks() = runTest {
+    fun unifiedLoopPreservesKvCacheInAutoAndSupportsExplicitPlanningMode() = runTest {
         val mock = MockLlmClient()
         val engine = AgentGraphEngine({ mock }, { LlmConfig(ModelProviderType.MOCK) }, ToolRegistry(), InMemoryCheckpointStore(), InMemoryTraceStore())
 
         val fastEvents = engine.startRun("t-greet", "hello", PermissionPolicy(executionStyle = ExecutionStyle.AUTO)).toList()
         val fastNodes = fastEvents.filterIsInstance<GraphStreamEvent.NodeEntered>().map { it.node }
-        assertFalse("Simple greeting should skip PLAN in AUTO mode", GraphNodeName.PLAN in fastNodes)
+        assertFalse("Simple greeting should skip upfront PLAN in AUTO mode", GraphNodeName.PLAN in fastNodes)
         assertTrue(fastEvents.any { it is GraphStreamEvent.RunCompleted })
 
-        val planEvents = engine.startRun("t-tool", "create file report.md and search RAG", PermissionPolicy(executionStyle = ExecutionStyle.AUTO)).toList()
+        val autoToolEvents = engine.startRun("t-auto-tool", "list files in workspace", PermissionPolicy(executionStyle = ExecutionStyle.AUTO)).toList()
+        val autoToolNodes = autoToolEvents.filterIsInstance<GraphStreamEvent.NodeEntered>().map { it.node }
+        assertFalse("AUTO unified loop skips upfront PLAN LLM call to preserve llama.cpp KV cache", GraphNodeName.PLAN in autoToolNodes)
+        assertTrue(autoToolEvents.any { it is GraphStreamEvent.RunCompleted })
+
+        val planEvents = engine.startRun("t-plan", "create file report.md and search RAG", PermissionPolicy(executionStyle = ExecutionStyle.PLANNING)).toList()
         val planNodes = planEvents.filterIsInstance<GraphStreamEvent.NodeEntered>().map { it.node }
-        assertTrue("Tool task should run PLAN in AUTO mode", GraphNodeName.PLAN in planNodes)
+        assertTrue("Explicit PLANNING mode should run PLAN node", GraphNodeName.PLAN in planNodes)
     }
 }

@@ -15,6 +15,7 @@ import com.localagent.app.core.llm.LlmConfig
 import com.localagent.app.core.llm.PerformancePreset
 import com.localagent.app.core.model.*
 import com.localagent.app.core.rag.RagSearchHit
+import com.localagent.app.core.runtime.AgentRuntimeService
 import com.localagent.app.core.tools.SafFolderGrant
 import com.localagent.app.core.tools.UnifiedFileEntry
 import com.localagent.app.ui.theme.ThemePreference
@@ -38,9 +39,12 @@ data class MainUiState(
     val messages: List<ChatMessage> = emptyList(),
     val currentPlan: ExecutionPlan? = null,
     val pendingApproval: PendingApproval? = null,
+    val pendingQuestion: PendingUserQuestion? = null,
     val resumableThreads: List<CheckpointRecord> = emptyList(),
     val allThreads: List<CheckpointRecord> = emptyList(),
     val streamingText: String = "",
+    val streamingThinking: String = "",
+    val draftingToolName: String? = null,
     val thoughtDurationMs: Long = 0L,
     val lastPerfSummary: String = "",
     val cpuTopology: CpuTopology = CpuTopology(8, 4, 4, 7),
@@ -110,6 +114,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 cpuTopology = container.cpuTopology
             )
         }
+        AgentRuntimeService.onStopRequested = { stopRun() }
         refreshAllState()
         viewModelScope.launch {
             val tools = container.mcpClientManager.refreshAndRegisterAll()
@@ -231,7 +236,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 messages = emptyList(),
                 currentPlan = null,
                 pendingApproval = null,
+                pendingQuestion = null,
                 streamingText = "",
+                streamingThinking = "",
+                draftingToolName = null,
                 thoughtDurationMs = 0L,
                 lastPerfSummary = "",
                 toolActivity = emptyList(),
@@ -249,16 +257,46 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update {
             it.copy(
                 threadId = record.threadId,
-                messages = st.messages.filter { m -> m.role == ChatRole.USER || m.role == ChatRole.ASSISTANT },
+                messages = st.messages.filter { m -> m.role != ChatRole.SYSTEM },
                 currentPlan = st.plan,
                 pendingApproval = st.pendingApproval,
+                pendingQuestion = st.pendingQuestion,
                 guardrailWarnings = st.guardrailWarnings,
                 streamingText = "",
+                streamingThinking = "",
+                draftingToolName = null,
                 toolActivity = emptyList(),
                 multiAgentStatus = emptyMap(),
                 isRunning = false,
                 activeNodeLabel = st.status.name
             )
+        }
+    }
+
+    fun attachDocumentUri(uri: Uri, onAttachedPath: (String) -> Unit) {
+        viewModelScope.launch {
+            val ctx = getApplication<Application>()
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val name = ctx.contentResolver.query(uri, null, null, null, null)?.use { c ->
+                        val idx = c.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                        if (idx >= 0 && c.moveToFirst()) c.getString(idx) else null
+                    }?.takeIf { it.isNotBlank() } ?: "attached_${System.currentTimeMillis()}.txt"
+                    val dir = File(container.workspaceDir, "attachments").apply { mkdirs() }
+                    val dest = File(dir, name.replace(Regex("[^a-zA-Z0-9._-]"), "_"))
+                    ctx.contentResolver.openInputStream(uri)?.use { input ->
+                        dest.outputStream().use { out -> input.copyTo(out) }
+                    } ?: error("Cannot open selected document")
+                    "attachments/${dest.name}"
+                }
+            }
+            result.onSuccess { rel ->
+                refreshAllState()
+                _uiState.update { it.copy(statusBanner = "Attached $rel to workspace") }
+                onAttachedPath(rel)
+            }.onFailure { err ->
+                _uiState.update { it.copy(statusBanner = "Attach failed: ${err.message}") }
+            }
         }
     }
 
@@ -278,13 +316,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 messages = it.messages + userMsg,
                 isRunning = true,
                 pendingApproval = null,
+                pendingQuestion = null,
                 streamingText = "",
+                streamingThinking = "",
+                draftingToolName = null,
                 thoughtDurationMs = 0L,
                 lastPerfSummary = "",
                 toolActivity = emptyList(),
                 multiAgentStatus = emptyMap(),
                 guardrailWarnings = emptyList(),
-                activeNodeLabel = if (s.policy.executionStyle == ExecutionStyle.FAST) "AGENT" else "THINK"
+                activeNodeLabel = if (s.policy.executionStyle == ExecutionStyle.PLANNING) "PLAN" else "AGENT"
             )
         }
 
@@ -294,6 +335,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             container.graphEngine.startRun(s.threadId, text, s.policy, s.agentMode, s.messages)
         }
 
+        AgentRuntimeService.startOrUpdate(getApplication(), "Thinking...")
         runJob = viewModelScope.launch {
             collectGraphEvents(flow)
         }
@@ -302,13 +344,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun stopRun() {
         runJob?.cancel()
         LlamaCppBridge.cancel()
-        _uiState.update { it.copy(isRunning = false, activeNodeLabel = "STOPPED") }
+        AgentRuntimeService.finish(getApplication())
+        _uiState.update {
+            it.copy(
+                isRunning = false,
+                streamingText = "",
+                streamingThinking = "",
+                draftingToolName = null,
+                activeNodeLabel = "STOPPED"
+            )
+        }
     }
 
     fun submitApproval(decision: ApprovalDecision) {
         val s = _uiState.value
         val pending = s.pendingApproval ?: return
-        _uiState.update { it.copy(pendingApproval = null, isRunning = true, activeNodeLabel = "RESUME") }
+        _uiState.update {
+            it.copy(
+                pendingApproval = null,
+                isRunning = true,
+                streamingText = "",
+                streamingThinking = "",
+                draftingToolName = null,
+                activeNodeLabel = "RESUME"
+            )
+        }
+        AgentRuntimeService.startOrUpdate(getApplication(), "Resuming approved action...")
         runJob = viewModelScope.launch {
             val flow = container.graphEngine.resumeRun(pending.threadId, decision, actorId = s.policy.ownerActorId)
             collectGraphEvents(flow)
@@ -320,9 +381,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update {
             it.copy(
                 threadId = record.threadId,
-                messages = st.messages.filter { m -> m.role == ChatRole.USER || m.role == ChatRole.ASSISTANT },
+                messages = st.messages.filter { m -> m.role != ChatRole.SYSTEM },
                 currentPlan = st.plan,
                 pendingApproval = st.pendingApproval,
+                pendingQuestion = st.pendingQuestion,
                 guardrailWarnings = st.guardrailWarnings,
                 statusBanner = "Restored checkpoint (${st.status.name})"
             )
@@ -341,23 +403,40 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     is GraphStreamEvent.NodeEntered -> _uiState.update { it.copy(activeNodeLabel = ev.node.name) }
                     is GraphStreamEvent.PlanUpdated -> _uiState.update { it.copy(currentPlan = ev.plan) }
                     is GraphStreamEvent.AssistantMessage -> {
-                        if (ev.message.content.isNotBlank()) {
-                            _uiState.update {
-                                it.copy(
-                                    messages = it.messages + ev.message,
-                                    streamingText = "",
-                                    thoughtDurationMs = if (runStartMs > 0L) System.currentTimeMillis() - runStartMs else it.thoughtDurationMs
-                                )
-                            }
-                        } else {
-                            _uiState.update { it.copy(streamingText = "") }
+                        val hasVisible = ev.message.content.isNotBlank() || ev.message.thinking.isNotBlank()
+                        _uiState.update {
+                            it.copy(
+                                messages = if (hasVisible) it.messages + ev.message else it.messages,
+                                streamingText = "",
+                                streamingThinking = "",
+                                draftingToolName = null,
+                                thoughtDurationMs = if (runStartMs > 0L) System.currentTimeMillis() - runStartMs else it.thoughtDurationMs
+                            )
                         }
+                    }
+                    is GraphStreamEvent.ToolMessageRecorded -> {
+                        _uiState.update { it.copy(messages = it.messages + ev.message) }
                     }
                     is GraphStreamEvent.TokenDelta -> _uiState.update {
                         it.copy(streamingText = it.streamingText + ev.delta)
                     }
-                    is GraphStreamEvent.ToolStarted -> _uiState.update {
-                        it.copy(toolActivity = it.toolActivity + ToolActivityItem(ev.request.id, ev.request.name, "RUNNING", ev.request.argumentsJson.take(90)))
+                    is GraphStreamEvent.ThinkingDelta -> _uiState.update {
+                        it.copy(streamingThinking = it.streamingThinking + ev.delta)
+                    }
+                    is GraphStreamEvent.ToolCallDrafting -> _uiState.update {
+                        it.copy(draftingToolName = ev.toolName ?: "tool")
+                    }
+                    is GraphStreamEvent.QuestionAsked -> _uiState.update {
+                        it.copy(pendingQuestion = ev.question)
+                    }
+                    is GraphStreamEvent.ToolStarted -> {
+                        AgentRuntimeService.startOrUpdate(getApplication(), "Running ${ev.request.name}...")
+                        _uiState.update {
+                            it.copy(
+                                draftingToolName = ev.request.name,
+                                toolActivity = it.toolActivity + ToolActivityItem(ev.request.id, ev.request.name, "RUNNING", ev.request.argumentsJson.take(90))
+                            )
+                        }
                     }
                     is GraphStreamEvent.ToolFinished -> _uiState.update { state ->
                         val updated = state.toolActivity.map { item ->
@@ -368,10 +447,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 )
                             } else item
                         }
-                        state.copy(toolActivity = updated)
+                        state.copy(toolActivity = updated, draftingToolName = null)
                     }
-                    is GraphStreamEvent.ApprovalRequired -> _uiState.update {
-                        it.copy(pendingApproval = ev.approval, isRunning = false, activeNodeLabel = "HITL_PAUSE")
+                    is GraphStreamEvent.ApprovalRequired -> {
+                        AgentRuntimeService.startOrUpdate(getApplication(), "Approval needed: ${ev.approval.toolCall.name}")
+                        _uiState.update {
+                            it.copy(
+                                pendingApproval = ev.approval,
+                                isRunning = false,
+                                draftingToolName = null,
+                                activeNodeLabel = "HITL_PAUSE"
+                            )
+                        }
                     }
                     is GraphStreamEvent.GuardrailWarning -> _uiState.update {
                         it.copy(guardrailWarnings = it.guardrailWarnings + ev.message)
@@ -396,10 +483,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         it.copy(multiAgentStatus = it.multiAgentStatus + (ev.role to "${ev.status}: ${ev.summary.take(60)}"))
                     }
                     is GraphStreamEvent.RunCompleted -> {
+                        AgentRuntimeService.finish(getApplication())
                         _uiState.update {
                             it.copy(
                                 isRunning = false,
                                 streamingText = "",
+                                streamingThinking = "",
+                                draftingToolName = null,
                                 thoughtDurationMs = if (runStartMs > 0L) System.currentTimeMillis() - runStartMs else it.thoughtDurationMs,
                                 activeNodeLabel = "READY"
                             )
@@ -407,10 +497,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         refreshAllState()
                     }
                     is GraphStreamEvent.RunFailed -> {
+                        AgentRuntimeService.finish(getApplication())
                         _uiState.update {
                             it.copy(
                                 isRunning = false,
                                 streamingText = "",
+                                streamingThinking = "",
+                                draftingToolName = null,
                                 activeNodeLabel = "FAILED",
                                 messages = it.messages + ChatMessage("err-${System.currentTimeMillis()}", ChatRole.ASSISTANT, "Run stopped: ${ev.error}")
                             )
@@ -420,9 +513,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         } catch (t: Throwable) {
+            AgentRuntimeService.finish(getApplication())
             _uiState.update {
                 it.copy(
                     isRunning = false,
+                    streamingText = "",
+                    streamingThinking = "",
+                    draftingToolName = null,
                     activeNodeLabel = "ERROR",
                     statusBanner = t.message ?: "Execution error"
                 )

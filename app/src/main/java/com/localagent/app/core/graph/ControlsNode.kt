@@ -5,9 +5,11 @@ import com.localagent.app.core.llm.LlmClient
 import com.localagent.app.core.llm.LlmConfig
 import com.localagent.app.core.llm.ToolSchemaParser
 import com.localagent.app.core.model.*
+import com.localagent.app.core.tools.FileAccessManager
 import com.localagent.app.core.tools.TerminalSessionManager
 import com.localagent.app.core.tools.ToolDefinition
 import com.localagent.app.core.tools.ToolRegistry
+import com.localagent.app.core.tools.UnifiedDiffGenerator
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
@@ -22,11 +24,13 @@ sealed class ControlsDecision {
 }
 
 /**
- * Step 6: ControlsNode enforces Chatbox PermissionMode (Sandboxed / Balanced / Unrestricted),
- * per-tool toggles, Idempotency Keys, Lethal Trifecta composition checks, and optional Dual-LLM verification.
+ * Step 6 + Harness Upgrade: ControlsNode enforces Chatbox PermissionMode (Sandboxed / Balanced / Unrestricted),
+ * per-tool toggles, session-scoped approvals ("Allow for this chat"), Idempotency Keys,
+ * Lethal Trifecta composition checks, optional Dual-LLM verification, and pre-approval unified diff previews.
  */
 class ControlsNode(
-    private val toolRegistry: ToolRegistry
+    private val toolRegistry: ToolRegistry,
+    private val fileAccessManager: FileAccessManager? = null
 ) {
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -41,7 +45,7 @@ class ControlsNode(
         val def = tool.definition
         val policy = state.policy
 
-        // 1) Per-tool toggle check (from the chatbox pill strip!)
+        // 1) Per-tool toggle check
         if (!policy.toggles.isEnabled(def.category)) {
             return ControlsDecision.Deny("Tool category '${def.category.label}' is toggled OFF in chatbox permissions.")
         }
@@ -59,6 +63,8 @@ class ControlsNode(
             return ControlsDecision.Allow
         }
 
+        val diffPreview = computePreApprovalDiff(toolCall, state.policy)
+
         // 4) Optional Dual-LLM quarantined verification
         if (policy.dualLlmGuardEnabled && llmClient != null && llmConfig != null && policy.mode != PermissionMode.UNRESTRICTED) {
             val (allowed, reason) = GuardrailsEngine.dualLlmVerify(llmClient, llmConfig, state.userPrompt, toolCall, def)
@@ -71,13 +77,14 @@ class ControlsNode(
                         category = def.category,
                         riskLevel = def.riskLevel,
                         reason = "Dual-LLM Guard flagged: $reason",
-                        whoMayResume = policy.ownerActorId
+                        whoMayResume = policy.ownerActorId,
+                        diffPreview = diffPreview
                     )
                 )
             }
         }
 
-        // 5) Lethal Trifecta (Untrusted + Private + Side-effect sink)
+        // 5) Lethal Trifecta (Untrusted + Private + Side-effect sink) — ALWAYS gates unless Unrestricted
         val trifecta = GuardrailsEngine.checkLethalTrifecta(state, def)
         if (trifecta.flagged && policy.mode != PermissionMode.UNRESTRICTED) {
             return ControlsDecision.RequireApproval(
@@ -89,12 +96,18 @@ class ControlsNode(
                     riskLevel = def.riskLevel,
                     reason = trifecta.reason,
                     lethalTrifectaFlagged = true,
-                    whoMayResume = policy.ownerActorId
+                    whoMayResume = policy.ownerActorId,
+                    diffPreview = diffPreview
                 )
             )
         }
 
-        // 6) Mode-specific least-privilege gate
+        // 6) Session-level allow ("Allow <tool> for this chat") — applies to non-destructive tools
+        if (toolCall.name in state.sessionAllowedTools && def.riskLevel != ToolRiskLevel.DESTRUCTIVE) {
+            return ControlsDecision.Allow
+        }
+
+        // 7) Mode-specific least-privilege gate
         val needsApprovalReason: String? = when (policy.mode) {
             PermissionMode.UNRESTRICTED -> null
             PermissionMode.BALANCED -> evaluateBalanced(def, toolCall.argumentsJson)
@@ -111,11 +124,37 @@ class ControlsNode(
                     riskLevel = def.riskLevel,
                     reason = needsApprovalReason,
                     lethalTrifectaFlagged = trifecta.flagged,
-                    whoMayResume = policy.ownerActorId
+                    whoMayResume = policy.ownerActorId,
+                    diffPreview = diffPreview
                 )
             )
         } else {
             ControlsDecision.Allow
+        }
+    }
+
+    private fun computePreApprovalDiff(toolCall: ToolCallRequest, policy: PermissionPolicy): String? {
+        val fm = fileAccessManager ?: return null
+        if (toolCall.name != "file_edit" && toolCall.name != "file_write") return null
+        val obj = runCatching { json.parseToJsonElement(toolCall.argumentsJson).jsonObject }.getOrNull() ?: return null
+        val path = obj["path"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: return null
+        val file = fm.resolveLocalFile(path, policy.allFilesAccessEnabled).getOrNull() ?: return null
+        val existing = if (file.exists() && file.isFile) runCatching { file.readText(Charsets.UTF_8) }.getOrDefault("") else ""
+        return when (toolCall.name) {
+            "file_write" -> {
+                val next = obj["content"]?.jsonPrimitive?.contentOrNull ?: ""
+                UnifiedDiffGenerator.diff(path, existing, next)
+            }
+            "file_edit" -> {
+                val target = obj["target"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                val replacement = obj["replacement"]?.jsonPrimitive?.contentOrNull ?: ""
+                if (target.isNotEmpty() && existing.contains(target)) {
+                    val replaceAll = obj["replaceAll"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() == true
+                    val next = if (replaceAll) existing.replace(target, replacement) else existing.replaceFirst(target, replacement)
+                    UnifiedDiffGenerator.diff(path, existing, next)
+                } else null
+            }
+            else -> null
         }
     }
 

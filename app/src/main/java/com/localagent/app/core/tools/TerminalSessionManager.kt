@@ -1,14 +1,19 @@
 package com.localagent.app.core.tools
 
+import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import com.localagent.app.core.model.ToolCategory
 import com.localagent.app.core.model.ToolRiskLevel
+import com.localagent.app.core.runtime.TermuxCommandResult
+import com.localagent.app.core.runtime.TermuxResultReceiver
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.util.concurrent.TimeUnit
 import java.util.zip.ZipEntry
@@ -70,6 +75,61 @@ class TerminalSessionManager(
         }
         ctx.startService(intent)
         "Dispatched command to Termux: $command"
+    }
+
+    /**
+     * Bidirectional Termux execution: dispatches background command with RUN_COMMAND_PENDING_INTENT
+     * and awaits stdout/stderr/exitCode from [TermuxResultReceiver].
+     */
+    suspend fun runTermuxCommandAndCapture(
+        command: String,
+        timeoutSec: Long = 30
+    ): Result<TermuxCommandResult> = withContext(Dispatchers.IO) {
+        val ctx = context ?: return@withContext Result.failure(IllegalStateException("Android Context required for Termux bridge"))
+        if (!isTermuxInstalled()) {
+            return@withContext Result.failure(IllegalStateException("Termux is not installed on this device."))
+        }
+        appendLine("$ [termux] $command", isCommand = true, source = "agent")
+        val (execId, deferred) = TermuxResultReceiver.registerPending()
+        val resultIntent = Intent(ctx, TermuxResultReceiver::class.java).apply {
+            putExtra(TermuxResultReceiver.EXTRA_EXEC_ID, execId)
+        }
+        val flags = PendingIntent.FLAG_ONE_SHOT or PendingIntent.FLAG_UPDATE_CURRENT or
+            (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0)
+        val pendingIntent = PendingIntent.getBroadcast(ctx, execId, resultIntent, flags)
+
+        val runIntent = Intent("com.termux.RUN_COMMAND").apply {
+            setClassName("com.termux", "com.termux.app.RunCommandService")
+            putExtra("com.termux.RUN_COMMAND_PATH", "/data/data/com.termux/files/usr/bin/bash")
+            putExtra("com.termux.RUN_COMMAND_ARGUMENTS", arrayOf("-lc", command))
+            putExtra("com.termux.RUN_COMMAND_BACKGROUND", true)
+            putExtra("com.termux.RUN_COMMAND_PENDING_INTENT", pendingIntent)
+        }
+
+        val dispatch = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                ctx.startForegroundService(runIntent)
+            } else {
+                ctx.startService(runIntent)
+            }
+        }
+        if (dispatch.isFailure) {
+            TermuxResultReceiver.cancelPending(execId)
+            return@withContext Result.failure(
+                IllegalStateException("Failed to start Termux RunCommandService (enable 'allow-external-apps=true' in ~/.termux/termux.properties): ${dispatch.exceptionOrNull()?.message}")
+            )
+        }
+
+        val res = withTimeoutOrNull(timeoutSec * 1000L) { deferred.await() }
+        if (res == null) {
+            TermuxResultReceiver.cancelPending(execId)
+            val msg = "Termux command timed out after ${timeoutSec}s (ensure allow-external-apps=true in ~/.termux/termux.properties)."
+            appendLine(msg, isError = true, source = "agent")
+            return@withContext Result.failure(IllegalStateException(msg))
+        }
+        val combined = listOf(res.stdout.trimEnd(), res.stderr.trimEnd()).filter { it.isNotEmpty() }.joinToString("\n")
+        if (combined.isNotEmpty()) appendLine(combined, isError = res.exitCode != 0, source = "agent")
+        Result.success(res)
     }
 
     suspend fun runCommand(command: String, source: String = "user", timeoutSec: Long = 20): Pair<Boolean, String> =
@@ -357,6 +417,40 @@ fun createTerminalTools(terminal: TerminalSessionManager): List<AgentTool> = lis
         )
         override suspend fun execute(argumentsJson: String, context: ToolExecutionContext): ToolResult {
             return ToolResult(true, terminal.cwd())
+        }
+    },
+    object : AgentTool {
+        override val definition = ToolDefinition(
+            name = "termux_exec",
+            description = "Run a Linux/bash command inside Termux and capture its stdout, stderr, and exit code.",
+            category = ToolCategory.TERMINAL,
+            riskLevel = ToolRiskLevel.EXECUTE_COMMAND,
+            parametersSchemaJson = """{"type":"object","properties":{"command":{"type":"string"},"timeoutSec":{"type":"integer"}},"required":["command"]}"""
+        )
+        override suspend fun execute(argumentsJson: String, context: ToolExecutionContext): ToolResult {
+            val args = parseArgs(argumentsJson)
+            val cmd = args["command"].orEmpty().trim()
+            if (cmd.isBlank()) return ToolResult(false, "", "Missing 'command' argument")
+            val timeout = args["timeoutSec"]?.toLongOrNull()?.coerceIn(5L, 120L) ?: 30L
+            return terminal.runTermuxCommandAndCapture(cmd, timeoutSec = timeout).fold(
+                onSuccess = { res ->
+                    val ok = res.exitCode == 0 && res.errorMessage == null
+                    val body = buildString {
+                        appendLine("exitCode=${res.exitCode}")
+                        if (res.stdout.isNotBlank()) appendLine(res.stdout.trimEnd())
+                        if (res.stderr.isNotBlank()) appendLine("[stderr]\n${res.stderr.trimEnd()}")
+                        if (!res.errorMessage.isNullOrBlank()) appendLine("[error] ${res.errorMessage}")
+                    }.trim()
+                    ToolResult(
+                        success = ok,
+                        output = body,
+                        errorMessage = if (ok) null else (res.errorMessage ?: res.stderr.ifBlank { "Termux exited with code ${res.exitCode}" })
+                    )
+                },
+                onFailure = { err ->
+                    ToolResult(false, "", err.message ?: "Termux execution failed")
+                }
+            )
         }
     }
 )

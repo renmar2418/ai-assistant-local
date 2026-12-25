@@ -1,5 +1,9 @@
 package com.localagent.app.ui.screens
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -13,6 +17,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.HelpOutline
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -20,8 +25,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
-import android.content.ClipData
-import android.content.ClipboardManager
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
@@ -31,16 +34,19 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.localagent.app.core.model.*
+import com.localagent.app.ui.AppTab
 import com.localagent.app.ui.MainUiState
 import com.localagent.app.ui.MainViewModel
-import com.localagent.app.ui.ToolActivityItem
+import com.localagent.app.ui.components.MarkdownRenderer
+import com.localagent.app.ui.components.UnifiedDiffCard
 import com.localagent.app.ui.theme.LocalAgentColors
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ChatScreen(
     state: MainUiState,
-    vm: MainViewModel
+    vm: MainViewModel,
+    onNavigateTab: (AppTab) -> Unit = {}
 ) {
     val cs = MaterialTheme.colorScheme
     val ext = LocalAgentColors
@@ -52,16 +58,30 @@ fun ChatScreen(
 
     var inputText by remember { mutableStateOf("") }
     var planExpanded by remember { mutableStateOf(false) }
-    var toolsAccordionExpanded by remember { mutableStateOf(false) }
 
     var showPlusSheet by remember { mutableStateOf(false) }
     var showModeSheet by remember { mutableStateOf(false) }
     var showModelSheet by remember { mutableStateOf(false) }
 
+    val attachFileLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            vm.attachDocumentUri(uri) { relPath ->
+                inputText = if (inputText.isBlank()) "Inspect $relPath " else "$inputText @$relPath "
+            }
+        }
+    }
+
     val listState = rememberLazyListState()
 
-    LaunchedEffect(state.messages.size, state.streamingText.length, state.pendingApproval) {
-        val total = state.messages.size + (if (state.isRunning) 1 else 0)
+    LaunchedEffect(
+        state.messages.size,
+        state.streamingText.length,
+        state.streamingThinking.length,
+        state.draftingToolName,
+        state.pendingApproval,
+        state.pendingQuestion
+    ) {
+        val total = state.messages.size + (if (state.isRunning) 1 else 0) + (if (state.pendingApproval != null) 1 else 0)
         if (total > 0) {
             listState.scrollToItem((total - 1).coerceAtLeast(0))
         }
@@ -111,14 +131,14 @@ fun ChatScreen(
             }
         }
 
-        // Full-height editorial conversation stream
+        // Full-height chronological turn timeline
         LazyColumn(
             state = listState,
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth(),
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp)
+            verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             if (state.messages.isEmpty() && !state.isRunning) {
                 item {
@@ -163,133 +183,152 @@ fun ChatScreen(
                 }
             }
 
-            // Collapsible Plan/Steps card (shown when a plan exists)
+            // Pinned active Plan Checklist card (when update_plan or PLANNING mode sets a plan)
             state.currentPlan?.let { plan ->
                 item {
-                    val done = plan.steps.count { it.status == PlanStepStatus.COMPLETED }
-                    Surface(
-                        color = cs.surfaceVariant.copy(alpha = 0.6f),
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .border(0.75.dp, ext.hairline, RoundedCornerShape(14.dp))
-                    ) {
-                        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable { planExpanded = !planExpanded },
-                                verticalAlignment = Alignment.CenterVertically
+                    PlanChecklistCard(
+                        plan = plan,
+                        expanded = planExpanded,
+                        onToggle = { planExpanded = !planExpanded }
+                    )
+                }
+            }
+
+            // Persisted Chronological Turn Timeline (USER + ASSISTANT + TOOL inline!)
+            items(state.messages, key = { it.id }) { msg ->
+                when (msg.role) {
+                    ChatRole.USER -> {
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                            Surface(
+                                color = ext.userBubbleBg,
+                                shape = RoundedCornerShape(20.dp, 20.dp, 6.dp, 20.dp),
+                                modifier = Modifier.widthIn(max = 310.dp)
                             ) {
-                                Icon(Icons.Default.Checklist, contentDescription = null, tint = cs.primary, modifier = Modifier.size(15.dp))
-                                Spacer(Modifier.width(8.dp))
                                 Text(
-                                    "Steps · $done/${plan.steps.size} (rev ${plan.revision})",
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Medium,
+                                    msg.content,
                                     color = cs.onSurface,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                Icon(
-                                    if (planExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                                    contentDescription = null,
-                                    tint = cs.onSurfaceVariant,
-                                    modifier = Modifier.size(18.dp)
+                                    fontSize = 14.5.sp,
+                                    lineHeight = 21.sp,
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
                                 )
                             }
-                            AnimatedVisibility(visible = planExpanded) {
-                                Column(
-                                    modifier = Modifier.padding(top = 8.dp),
-                                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                        }
+                    }
+
+                    ChatRole.TOOL -> {
+                        InlineToolCallCard(
+                            msg = msg,
+                            onCopy = copyToClipboard,
+                            onNavigateTab = onNavigateTab
+                        )
+                    }
+
+                    ChatRole.ASSISTANT -> {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (msg.thinking.isNotBlank() || msg.perfSummary.isNotBlank() || msg.durationMs > 0L) {
+                                ThoughtAccordionCard(
+                                    thinking = msg.thinking,
+                                    durationMs = msg.durationMs,
+                                    perfSummary = msg.perfSummary,
+                                    live = false
+                                )
+                            }
+                            if (msg.content.isNotBlank()) {
+                                EditorialAssistantMessage(
+                                    content = msg.content,
+                                    label = msg.specialistRole?.label ?: activeModelShort,
+                                    isStreaming = false,
+                                    onCopy = copyToClipboard
+                                )
+                            }
+                        }
+                    }
+
+                    ChatRole.SYSTEM -> Unit
+                }
+            }
+
+            // Live streaming turn: Live Thought + Tool Drafting Pill + Live Markdown Prose
+            if (state.isRunning) {
+                item {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (state.streamingThinking.isNotBlank()) {
+                            ThoughtAccordionCard(
+                                thinking = state.streamingThinking,
+                                durationMs = 0L,
+                                perfSummary = "",
+                                live = true
+                            )
+                        }
+                        state.draftingToolName?.let { toolName ->
+                            Surface(
+                                color = cs.primaryContainer.copy(alpha = 0.45f),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .border(0.75.dp, cs.primary.copy(alpha = 0.4f), RoundedCornerShape(12.dp))
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
-                                    plan.steps.forEach { step ->
-                                        val iconColor = when (step.status) {
-                                            PlanStepStatus.COMPLETED -> ext.success
-                                            PlanStepStatus.FAILED -> ext.danger
-                                            PlanStepStatus.IN_PROGRESS -> cs.primary
-                                            else -> cs.onSurfaceVariant
-                                        }
-                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                            Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(iconColor))
-                                            Text(step.title, fontSize = 12.sp, color = cs.onSurfaceVariant)
-                                        }
-                                    }
+                                    CircularProgressIndicator(modifier = Modifier.size(13.dp), strokeWidth = 1.8.dp, color = cs.primary)
+                                    Text(
+                                        "Running `$toolName`...",
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 12.sp,
+                                        color = cs.primary,
+                                        fontWeight = FontWeight.Medium
+                                    )
                                 }
                             }
                         }
-                    }
-                }
-            }
-
-            // Messages (compact user pills vs full-width editorial assistant replies with Copy!)
-            items(state.messages, key = { it.id }) { msg ->
-                if (msg.role == ChatRole.USER) {
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                        Surface(
-                            color = ext.userBubbleBg,
-                            shape = RoundedCornerShape(20.dp, 20.dp, 6.dp, 20.dp),
-                            modifier = Modifier.widthIn(max = 310.dp)
-                        ) {
-                            Text(
-                                msg.content,
-                                color = cs.onSurface,
-                                fontSize = 14.5.sp,
-                                lineHeight = 21.sp,
-                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+                        if (state.streamingText.isNotEmpty() || (state.streamingThinking.isBlank() && state.draftingToolName == null)) {
+                            EditorialAssistantMessage(
+                                content = if (state.streamingText.isEmpty()) "Thinking..." else state.streamingText + "▍",
+                                label = activeModelShort,
+                                isStreaming = true,
+                                onCopy = {}
                             )
                         }
                     }
-                } else {
-                    EditorialAssistantMessage(
-                        content = msg.content,
-                        label = msg.specialistRole?.label ?: activeModelShort,
-                        isStreaming = false,
-                        onCopy = copyToClipboard
-                    )
                 }
             }
 
-            // Antigravity Thought / Tool Activity Accordion
-            if (state.toolActivity.isNotEmpty() || (!state.isRunning && (state.thoughtDurationMs > 0L || state.lastPerfSummary.isNotBlank()))) {
+            // Interactive Ask-User Quick-Reply Card
+            state.pendingQuestion?.let { q ->
                 item {
-                    ToolActivityAccordion(
-                        items = state.toolActivity,
-                        thoughtMs = state.thoughtDurationMs,
-                        perfSummary = state.lastPerfSummary,
-                        expanded = toolsAccordionExpanded || state.isRunning,
-                        onToggle = { toolsAccordionExpanded = !toolsAccordionExpanded }
+                    PendingQuestionCard(
+                        question = q,
+                        onPickOption = { chosen -> vm.sendMessage(chosen) }
                     )
                 }
             }
 
-            // Live streaming assistant reply (shows Thinking... before first token, then streams tokens with cursor!)
-            if (state.isRunning) {
-                item {
-                    EditorialAssistantMessage(
-                        content = if (state.streamingText.isEmpty()) "Thinking..." else state.streamingText + "▍",
-                        label = activeModelShort,
-                        isStreaming = true,
-                        onCopy = {}
-                    )
-                }
-            }
-
-            // Inline Human-in-the-Loop Approval Card
+            // Smart Human-in-the-Loop Approval Card (Diff Preview + Edit Args + Allow for Chat)
             state.pendingApproval?.let { approval ->
                 item {
-                    ApprovalCard(
+                    SmartApprovalCard(
                         approval = approval,
-                        onApprove = {
-                            vm.submitApproval(
-                                ApprovalDecision(approval.approvalId, approved = true, actorId = state.policy.ownerActorId)
-                            )
-                        },
-                        onReject = {
+                        onCopy = copyToClipboard,
+                        onApprove = { editedArgs, allowForSession ->
                             vm.submitApproval(
                                 ApprovalDecision(
-                                    approval.approvalId,
+                                    approvalId = approval.approvalId,
+                                    approved = true,
+                                    editedArgumentsJson = editedArgs,
+                                    actorId = state.policy.ownerActorId,
+                                    allowForSession = allowForSession
+                                )
+                            )
+                        },
+                        onReject = { reason ->
+                            vm.submitApproval(
+                                ApprovalDecision(
+                                    approvalId = approval.approvalId,
                                     approved = false,
-                                    rejectionReason = "User declined in chatbox",
+                                    rejectionReason = reason.ifBlank { "User declined in chatbox" },
                                     actorId = state.policy.ownerActorId
                                 )
                             )
@@ -350,7 +389,6 @@ fun ChatScreen(
                         )
                     )
 
-                    // Single compact toolbar tucked inside composer card
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -441,7 +479,6 @@ fun ChatScreen(
 
                         Spacer(Modifier.weight(1f))
 
-                        // Antigravity Circular Up-Arrow Send / Square Stop button
                         if (state.isRunning) {
                             FilledIconButton(
                                 onClick = { vm.stopRun() },
@@ -474,7 +511,7 @@ fun ChatScreen(
         }
     }
 
-    // [+] Tools, Execution Style (Auto/Fast/Planning), Team & File Attach Sheet
+    // [+] Tools, Execution Style, Team & File Attach Sheet
     if (showPlusSheet) {
         ModalBottomSheet(
             onDismissRequest = { showPlusSheet = false },
@@ -485,11 +522,23 @@ fun ChatScreen(
                     .fillMaxWidth()
                     .padding(horizontal = 20.dp)
                     .padding(bottom = 28.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Text("Tools & Context", style = MaterialTheme.typography.titleMedium, color = cs.onSurface)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Tools & Context", style = MaterialTheme.typography.titleMedium, color = cs.onSurface, modifier = Modifier.weight(1f))
+                    FilledTonalButton(
+                        onClick = {
+                            showPlusSheet = false
+                            attachFileLauncher.launch(arrayOf("*/*"))
+                        },
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Icon(Icons.Default.AttachFile, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Attach File", fontSize = 12.sp)
+                    }
+                }
 
-                // Execution Style: Auto / Fast / Planning
                 Text("Response Mode", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = cs.onSurfaceVariant)
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     ExecutionStyle.entries.forEach { st ->
@@ -509,7 +558,7 @@ fun ChatScreen(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text("Smart Auto Context", fontSize = 13.sp, color = cs.onSurface)
-                        Text("Omit unused tools & inject top-3 relevant RAG docs", fontSize = 11.sp, color = cs.onSurfaceVariant)
+                        Text("Semantic tool routing & top-3 relevant RAG docs", fontSize = 11.sp, color = cs.onSurfaceVariant)
                     }
                     Switch(checked = state.policy.smartContextEnabled, onCheckedChange = { vm.toggleSmartContext() })
                 }
@@ -519,14 +568,13 @@ fun ChatScreen(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text("KV Prompt Cache", fontSize = 13.sp, color = cs.onSurface)
-                        Text("Reuse prompt prefix across turns for faster replies", fontSize = 11.sp, color = cs.onSurfaceVariant)
+                        Text("Reuse pinned system & prompt prefix across turns", fontSize = 11.sp, color = cs.onSurfaceVariant)
                     }
                     Switch(checked = state.policy.promptCacheEnabled, onCheckedChange = { vm.togglePromptCache() })
                 }
 
                 HorizontalDivider(color = ext.hairline)
 
-                // Agent Mode Switch
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     AgentMode.entries.forEach { m ->
                         val selected = state.agentMode == m
@@ -549,16 +597,24 @@ fun ChatScreen(
                 HorizontalDivider(color = ext.hairline)
                 Text("Enabled Tool Categories", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = cs.onSurfaceVariant)
 
-                listOf(ToolCategory.FILES, ToolCategory.TERMINAL, ToolCategory.BROWSER, ToolCategory.GITHUB, ToolCategory.MCP).forEach { cat ->
+                listOf(
+                    ToolCategory.FILES,
+                    ToolCategory.TERMINAL,
+                    ToolCategory.BROWSER,
+                    ToolCategory.GITHUB,
+                    ToolCategory.MCP,
+                    ToolCategory.ANDROID,
+                    ToolCategory.HARNESS
+                ).forEach { cat ->
                     val enabled = state.policy.toggles.isEnabled(cat)
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clickable { vm.toggleToolCategory(cat) }
-                            .padding(vertical = 2.dp),
+                            .padding(vertical = 1.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(cat.label, fontSize = 14.sp, color = cs.onSurface, modifier = Modifier.weight(1f))
+                        Text(cat.label, fontSize = 13.5.sp, color = cs.onSurface, modifier = Modifier.weight(1f))
                         Switch(checked = enabled, onCheckedChange = { vm.toggleToolCategory(cat) })
                     }
                 }
@@ -577,7 +633,7 @@ fun ChatScreen(
                                     showPlusSheet = false
                                 },
                                 label = { Text(f.name, fontSize = 11.sp) },
-                                leadingIcon = { Icon(Icons.Default.AttachFile, contentDescription = null, modifier = Modifier.size(14.dp)) }
+                                leadingIcon = { Icon(Icons.Default.Description, contentDescription = null, modifier = Modifier.size(14.dp)) }
                             )
                         }
                     }
@@ -721,6 +777,299 @@ fun ChatScreen(
 }
 
 @Composable
+private fun ThoughtAccordionCard(
+    thinking: String,
+    durationMs: Long,
+    perfSummary: String,
+    live: Boolean
+) {
+    val cs = MaterialTheme.colorScheme
+    val ext = LocalAgentColors
+    var expanded by remember(live) { mutableStateOf(live) }
+    val timeLabel = when {
+        live -> "Thinking..."
+        durationMs > 0L -> "Thought for ${"%.1f".format(durationMs / 1000.0)}s"
+        else -> "Thought"
+    }
+    val perfLabel = if (perfSummary.isNotBlank()) " · $perfSummary" else ""
+
+    Surface(
+        color = cs.surfaceVariant.copy(alpha = 0.42f),
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(0.75.dp, ext.hairline, RoundedCornerShape(12.dp))
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(enabled = thinking.isNotBlank()) { expanded = !expanded },
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (live) {
+                    CircularProgressIndicator(modifier = Modifier.size(12.dp), strokeWidth = 1.6.dp, color = cs.primary)
+                } else {
+                    Icon(Icons.Default.Psychology, contentDescription = null, tint = cs.onSurfaceVariant, modifier = Modifier.size(14.dp))
+                }
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    "$timeLabel$perfLabel",
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = cs.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                if (thinking.isNotBlank()) {
+                    Icon(
+                        if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                        contentDescription = null,
+                        tint = cs.onSurfaceVariant,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+            }
+            AnimatedVisibility(visible = expanded && thinking.isNotBlank()) {
+                Text(
+                    thinking,
+                    fontSize = 12.sp,
+                    lineHeight = 17.sp,
+                    color = cs.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 6.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun InlineToolCallCard(
+    msg: ChatMessage,
+    onCopy: (String) -> Unit,
+    onNavigateTab: (AppTab) -> Unit
+) {
+    val cs = MaterialTheme.colorScheme
+    val ext = LocalAgentColors
+    val toolName = msg.toolName ?: "tool"
+    var expanded by remember(msg.id) { mutableStateOf(!msg.toolSuccess || msg.diffPreview != null) }
+
+    val jumpTarget: Pair<String, AppTab>? = when {
+        toolName.startsWith("terminal") -> "Shell" to AppTab.TERMINAL
+        toolName.startsWith("browser") -> "Web" to AppTab.BROWSER
+        toolName.startsWith("file_") || toolName.startsWith("rag_") -> "Files" to AppTab.FILES
+        else -> null
+    }
+
+    val icon = when {
+        toolName.startsWith("terminal") -> Icons.Default.Terminal
+        toolName.startsWith("browser") -> Icons.Default.Public
+        toolName.startsWith("file_") -> Icons.Default.Description
+        toolName.startsWith("github") -> Icons.Default.Code
+        toolName.startsWith("android") || toolName.startsWith("clipboard") -> Icons.Default.PhoneAndroid
+        toolName == "update_plan" -> Icons.Default.Checklist
+        else -> Icons.Default.Build
+    }
+
+    Surface(
+        color = if (msg.toolSuccess) cs.surfaceVariant.copy(alpha = 0.48f) else ext.danger.copy(alpha = 0.08f),
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(
+                0.75.dp,
+                if (msg.toolSuccess) ext.hairline else ext.danger.copy(alpha = 0.45f),
+                RoundedCornerShape(12.dp)
+            )
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 11.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { expanded = !expanded },
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(7.dp)
+            ) {
+                Icon(
+                    icon,
+                    contentDescription = null,
+                    tint = if (msg.toolSuccess) cs.primary else ext.danger,
+                    modifier = Modifier.size(15.dp)
+                )
+                Text(
+                    toolName,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = cs.onSurface,
+                    modifier = Modifier.weight(1f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                val statusText = if (msg.toolSuccess) {
+                    if (msg.durationMs > 0L) "OK ${msg.durationMs}ms" else "OK"
+                } else "ERR"
+                Text(
+                    statusText,
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (msg.toolSuccess) ext.success else ext.danger
+                )
+                if (jumpTarget != null) {
+                    Surface(
+                        color = cs.surface,
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier
+                            .border(0.6.dp, ext.hairline, RoundedCornerShape(8.dp))
+                            .clickable { onNavigateTab(jumpTarget.second) }
+                    ) {
+                        Text(
+                            jumpTarget.first,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = cs.primary,
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+                Icon(
+                    if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                    contentDescription = null,
+                    tint = cs.onSurfaceVariant,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+
+            msg.diffPreview?.takeIf { it.isNotBlank() }?.let { diff ->
+                UnifiedDiffCard(diffText = diff, title = "Applied Diff", onCopy = onCopy)
+            }
+
+            msg.planSnapshot?.let { plan ->
+                PlanChecklistCard(plan = plan, expanded = true, onToggle = {})
+            }
+
+            AnimatedVisibility(visible = expanded && msg.content.isNotBlank()) {
+                Surface(
+                    color = ext.codeBg,
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        msg.content.take(1800),
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                        lineHeight = 16.sp,
+                        color = cs.onSurfaceVariant,
+                        modifier = Modifier.padding(8.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PlanChecklistCard(
+    plan: ExecutionPlan,
+    expanded: Boolean,
+    onToggle: () -> Unit
+) {
+    val cs = MaterialTheme.colorScheme
+    val ext = LocalAgentColors
+    val done = plan.steps.count { it.status == PlanStepStatus.COMPLETED }
+
+    Surface(
+        color = cs.surfaceVariant.copy(alpha = 0.6f),
+        shape = RoundedCornerShape(14.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(0.75.dp, ext.hairline, RoundedCornerShape(14.dp))
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { onToggle() },
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(Icons.Default.Checklist, contentDescription = null, tint = cs.primary, modifier = Modifier.size(15.dp))
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    "Steps · $done/${plan.steps.size} (rev ${plan.revision})",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = cs.onSurface,
+                    modifier = Modifier.weight(1f)
+                )
+                Icon(
+                    if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                    contentDescription = null,
+                    tint = cs.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+            AnimatedVisibility(visible = expanded) {
+                Column(
+                    modifier = Modifier.padding(top = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    plan.steps.forEach { step ->
+                        val iconColor = when (step.status) {
+                            PlanStepStatus.COMPLETED -> ext.success
+                            PlanStepStatus.FAILED -> ext.danger
+                            PlanStepStatus.IN_PROGRESS -> cs.primary
+                            else -> cs.onSurfaceVariant
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(iconColor))
+                            Text(step.title, fontSize = 12.sp, color = cs.onSurfaceVariant)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PendingQuestionCard(
+    question: PendingUserQuestion,
+    onPickOption: (String) -> Unit
+) {
+    val cs = MaterialTheme.colorScheme
+    val ext = LocalAgentColors
+    Surface(
+        color = cs.primaryContainer.copy(alpha = 0.35f),
+        shape = RoundedCornerShape(14.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(1.dp, cs.primary.copy(alpha = 0.45f), RoundedCornerShape(14.dp))
+    ) {
+        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Icon(Icons.AutoMirrored.Filled.HelpOutline, contentDescription = null, tint = cs.primary, modifier = Modifier.size(16.dp))
+                Text("Clarification Needed", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = cs.primary)
+            }
+            Text(question.question, fontSize = 13.5.sp, color = cs.onSurface)
+            if (question.options.isNotEmpty()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    question.options.forEach { opt ->
+                        SuggestionChip(
+                            onClick = { onPickOption(opt) },
+                            label = { Text(opt, fontSize = 12.sp) }
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun EditorialAssistantMessage(
     content: String,
     label: String,
@@ -729,7 +1078,6 @@ private fun EditorialAssistantMessage(
 ) {
     val cs = MaterialTheme.colorScheme
     val ext = LocalAgentColors
-    val segments = remember(content) { splitCodeBlocks(content) }
     var copied by remember { mutableStateOf(false) }
 
     Column(
@@ -750,59 +1098,11 @@ private fun EditorialAssistantMessage(
             )
         }
 
-        segments.forEach { seg ->
-            if (seg.isCode) {
-                Surface(
-                    color = ext.codeBg,
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .border(0.75.dp, ext.hairline, RoundedCornerShape(12.dp))
-                ) {
-                    Column {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .background(cs.surfaceVariant.copy(alpha = 0.55f))
-                                .padding(horizontal = 10.dp, vertical = 5.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                seg.lang.ifBlank { "code" },
-                                fontSize = 10.sp,
-                                fontFamily = FontFamily.Monospace,
-                                color = cs.onSurfaceVariant,
-                                modifier = Modifier.weight(1f)
-                            )
-                            Text(
-                                "Copy",
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = cs.primary,
-                                modifier = Modifier.clickable { onCopy(seg.text) }
-                            )
-                        }
-                        Text(
-                            seg.text,
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 12.sp,
-                            lineHeight = 17.sp,
-                            color = cs.onSurface,
-                            modifier = Modifier
-                                .horizontalScroll(rememberScrollState())
-                                .padding(10.dp)
-                        )
-                    }
-                }
-            } else if (seg.text.isNotBlank()) {
-                Text(
-                    seg.text,
-                    color = if (isStreaming && content == "Thinking...") cs.onSurfaceVariant else cs.onBackground,
-                    fontSize = 14.5.sp,
-                    lineHeight = 22.sp
-                )
-            }
-        }
+        MarkdownRenderer(
+            markdown = content,
+            onCopy = onCopy,
+            textColor = if (isStreaming && content == "Thinking...") cs.onSurfaceVariant else cs.onBackground
+        )
 
         if (!isStreaming && content.isNotBlank()) {
             Row(
@@ -839,102 +1139,19 @@ private fun EditorialAssistantMessage(
 }
 
 @Composable
-private fun ToolActivityAccordion(
-    items: List<ToolActivityItem>,
-    thoughtMs: Long,
-    perfSummary: String,
-    expanded: Boolean,
-    onToggle: () -> Unit
-) {
-    val cs = MaterialTheme.colorScheme
-    val ext = LocalAgentColors
-    val timeLabel = if (thoughtMs > 0L) "Thought for ${"%.1f".format(thoughtMs / 1000.0)}s" else "Activity"
-    val toolsLabel = if (items.isNotEmpty()) " · ${items.size} tool${if (items.size == 1) "" else "s"}" else ""
-    val perfLabel = if (perfSummary.isNotBlank()) " · $perfSummary" else ""
-
-    Surface(
-        color = cs.surfaceVariant.copy(alpha = 0.45f),
-        shape = RoundedCornerShape(12.dp),
-        modifier = Modifier
-            .fillMaxWidth()
-            .border(0.75.dp, ext.hairline, RoundedCornerShape(12.dp))
-    ) {
-        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable { if (items.isNotEmpty()) onToggle() },
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = cs.onSurfaceVariant, modifier = Modifier.size(13.dp))
-                Spacer(Modifier.width(6.dp))
-                Text(
-                    "$timeLabel$toolsLabel$perfLabel",
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = cs.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
-                )
-                if (items.isNotEmpty()) {
-                    Icon(
-                        if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                        contentDescription = null,
-                        tint = cs.onSurfaceVariant,
-                        modifier = Modifier.size(16.dp)
-                    )
-                }
-            }
-            AnimatedVisibility(visible = expanded && items.isNotEmpty()) {
-                Column(
-                    modifier = Modifier.padding(top = 6.dp),
-                    verticalArrangement = Arrangement.spacedBy(5.dp)
-                ) {
-                    items.forEach { item ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.Top
-                        ) {
-                            Text(
-                                item.toolName,
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 11.sp,
-                                color = cs.primary,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                            Text(
-                                item.status,
-                                fontSize = 10.sp,
-                                color = if (item.status.startsWith("ERR")) ext.danger else ext.success
-                            )
-                        }
-                        if (item.preview.isNotBlank()) {
-                            Text(
-                                item.preview,
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 10.sp,
-                                color = cs.onSurfaceVariant,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun ApprovalCard(
+private fun SmartApprovalCard(
     approval: PendingApproval,
-    onApprove: () -> Unit,
-    onReject: () -> Unit
+    onCopy: (String) -> Unit,
+    onApprove: (editedArgsJson: String?, allowForSession: Boolean) -> Unit,
+    onReject: (reason: String) -> Unit
 ) {
     val cs = MaterialTheme.colorScheme
     val ext = LocalAgentColors
+    var editExpanded by remember(approval.approvalId) { mutableStateOf(false) }
+    var editedArgs by remember(approval.approvalId) { mutableStateOf(approval.toolCall.argumentsJson) }
+    var rejectExpanded by remember(approval.approvalId) { mutableStateOf(false) }
+    var rejectNote by remember(approval.approvalId) { mutableStateOf("") }
+
     Surface(
         color = ext.warning.copy(alpha = 0.10f),
         shape = RoundedCornerShape(16.dp),
@@ -949,7 +1166,15 @@ private fun ApprovalCard(
                     "Approval Required · ${approval.category.label}",
                     fontWeight = FontWeight.SemiBold,
                     color = ext.warning,
-                    fontSize = 13.sp
+                    fontSize = 13.sp,
+                    modifier = Modifier.weight(1f)
+                )
+                Text(
+                    if (editExpanded) "Hide Args" else "Edit Args",
+                    fontSize = 11.sp,
+                    color = cs.primary,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.clickable { editExpanded = !editExpanded }
                 )
             }
             if (approval.lethalTrifectaFlagged) {
@@ -961,6 +1186,11 @@ private fun ApprovalCard(
                 )
             }
             Text(approval.reason, color = cs.onSurface, fontSize = 12.sp)
+
+            approval.diffPreview?.takeIf { it.isNotBlank() }?.let { diff ->
+                UnifiedDiffCard(diffText = diff, title = "Proposed File Diff", onCopy = onCopy)
+            }
+
             Surface(color = ext.codeBg, shape = RoundedCornerShape(8.dp), modifier = Modifier.fillMaxWidth()) {
                 Text(
                     "${approval.toolCall.name}(${approval.toolCall.argumentsJson})",
@@ -970,9 +1200,32 @@ private fun ApprovalCard(
                     modifier = Modifier.padding(8.dp)
                 )
             }
+
+            AnimatedVisibility(visible = editExpanded) {
+                OutlinedTextField(
+                    value = editedArgs,
+                    onValueChange = { editedArgs = it },
+                    label = { Text("Arguments JSON", fontSize = 11.sp) },
+                    textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                    modifier = Modifier.fillMaxWidth(),
+                    maxLines = 5
+                )
+            }
+
+            AnimatedVisibility(visible = rejectExpanded) {
+                OutlinedTextField(
+                    value = rejectNote,
+                    onValueChange = { rejectNote = it },
+                    label = { Text("Optional rejection feedback for agent", fontSize = 11.sp) },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true
+                )
+            }
+
+            val modifiedArgs = editedArgs.takeIf { it.trim() != approval.toolCall.argumentsJson.trim() }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(
-                    onClick = onApprove,
+                    onClick = { onApprove(modifiedArgs, false) },
                     colors = ButtonDefaults.buttonColors(containerColor = ext.success, contentColor = ext.onSuccess),
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.weight(1f)
@@ -980,11 +1233,43 @@ private fun ApprovalCard(
                     Text("Approve & Resume", fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
                 }
                 OutlinedButton(
-                    onClick = onReject,
+                    onClick = {
+                        if (rejectExpanded) onReject(rejectNote) else onReject("")
+                    },
                     shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier.weight(0.8f)
                 ) {
                     Text("Reject", color = ext.danger, fontSize = 12.sp)
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (approval.riskLevel != ToolRiskLevel.DESTRUCTIVE && !approval.lethalTrifectaFlagged) {
+                    TextButton(
+                        onClick = { onApprove(modifiedArgs, true) },
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+                    ) {
+                        Text(
+                            "Allow '${approval.toolCall.name}' for this chat",
+                            fontSize = 11.5.sp,
+                            color = cs.primary,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+                }
+                TextButton(
+                    onClick = { rejectExpanded = !rejectExpanded },
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+                ) {
+                    Text(
+                        if (rejectExpanded) "Hide note" else "Reject with note",
+                        fontSize = 11.sp,
+                        color = cs.onSurfaceVariant
+                    )
                 }
             }
         }
@@ -1018,13 +1303,13 @@ private fun AntigravityEmptyState(onPromptPick: (String) -> Unit) {
             color = cs.onBackground
         )
         Text(
-            "100% on-device agent with Terminal, Browser, Files, RAG, GitHub & GGUF models.",
+            "On-device Agent Harness with Surgical Code Tools, Termux, Browser, RAG & GGUF.",
             fontSize = 13.sp,
             color = cs.onSurfaceVariant
         )
         Spacer(Modifier.height(8.dp))
         val starters = listOf(
-            "List files in my workspace",
+            "List files in my workspace and summarize welcome.md",
             "Run terminal calc 42 * 16 + 7",
             "Search docs in RAG knowledge base",
             "Create a note to remember to test Gemma 3 1B",
@@ -1049,23 +1334,4 @@ private fun AntigravityEmptyState(onPromptPick: (String) -> Unit) {
             }
         }
     }
-}
-
-private data class MessageSegment(val isCode: Boolean, val lang: String, val text: String)
-
-private fun splitCodeBlocks(text: String): List<MessageSegment> {
-    val result = mutableListOf<MessageSegment>()
-    val regex = Regex("```([a-zA-Z0-9_+-]*)\\n?(.*?)```", RegexOption.DOT_MATCHES_ALL)
-    var lastEnd = 0
-    for (m in regex.findAll(text)) {
-        if (m.range.first > lastEnd) {
-            result.add(MessageSegment(false, "", text.substring(lastEnd, m.range.first).trim()))
-        }
-        result.add(MessageSegment(true, m.groupValues[1], m.groupValues[2].trimEnd()))
-        lastEnd = m.range.last + 1
-    }
-    if (lastEnd < text.length) {
-        result.add(MessageSegment(false, "", text.substring(lastEnd).trim()))
-    }
-    return if (result.isEmpty()) listOf(MessageSegment(false, "", text)) else result
 }

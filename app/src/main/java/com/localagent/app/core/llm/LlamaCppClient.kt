@@ -49,7 +49,8 @@ class IncrementalUtf8Decoder {
 
 /**
  * Full local offline GGUF inference provider powered by llama.cpp over JNI/NDK
- * with chunked n_batch prefill, KV-cache prefix reuse (prompt caching), and safe UTF-8 byte streaming.
+ * with native GGUF chat templates, multi-turn tool_call history preservation,
+ * pinned system-prefix KV safety, optional GBNF grammar retries, and live StreamTagParser routing.
  */
 class LlamaCppClient : LlmClient {
     override val providerType: ModelProviderType = ModelProviderType.LOCAL_GGUF
@@ -58,24 +59,125 @@ class LlamaCppClient : LlmClient {
         val start = System.currentTimeMillis()
         ensureReady()
 
-        val compacted = TokenBudgetManager.compactMessages(request.messages, request.config.contextLength - request.config.maxTokens)
-        val prompt = formatChatPrompt(compacted, request.tools, request.config.modelName)
+        val budget = (request.config.contextLength - request.config.maxTokens).coerceAtLeast(512)
+        val compacted = TokenBudgetManager.compactMessages(request.messages, budget)
+        val (prompt, pinnedChars) = buildPromptWithPinnedPrefix(compacted, request.tools, request.config)
         val rawBytes = LlamaCppBridge.nativeGenerateBytes(
             prompt = prompt,
             maxTokens = request.config.maxTokens,
             temperature = request.config.temperature,
             usePromptCache = request.config.promptCacheEnabled,
+            grammarStr = request.grammar,
+            pinnedPrefixChars = pinnedChars,
             callback = null
         )
         val raw = String(rawBytes, Charsets.UTF_8)
         if (raw.startsWith("ERROR:")) {
             throw IllegalStateException(raw)
         }
+        buildFinalResponse(raw, prompt, request, start, "llama.cpp (${LlamaCppBridge.loadedPath().substringAfterLast('/')})")
+    }
+
+    override fun streamGenerate(request: LlmRequest): Flow<LlmStreamChunk> = channelFlow {
+        val start = System.currentTimeMillis()
+        ensureReady()
+
+        val budget = (request.config.contextLength - request.config.maxTokens).coerceAtLeast(512)
+        val compacted = TokenBudgetManager.compactMessages(request.messages, budget)
+        val (prompt, pinnedChars) = buildPromptWithPinnedPrefix(compacted, request.tools, request.config)
+        val utf8Decoder = IncrementalUtf8Decoder()
+        val tagParser = StreamTagParser()
+
+        val rawBytes = withContext(Dispatchers.Default) {
+            LlamaCppBridge.nativeGenerateBytes(
+                prompt = prompt,
+                maxTokens = request.config.maxTokens,
+                temperature = request.config.temperature,
+                usePromptCache = request.config.promptCacheEnabled,
+                grammarStr = request.grammar,
+                pinnedPrefixChars = pinnedChars,
+                callback = object : LlamaCppBridge.ByteTokenCallback {
+                    override fun onTokenBytes(bytes: ByteArray) {
+                        val delta = utf8Decoder.push(bytes, finish = false)
+                        if (delta.isNotEmpty()) {
+                            for (parsed in tagParser.push(delta)) {
+                                when (parsed) {
+                                    is ParsedStreamChunk.ProseDelta -> trySend(LlmStreamChunk(delta = parsed.text))
+                                    is ParsedStreamChunk.ThinkingDelta -> trySend(LlmStreamChunk(thinkingDelta = parsed.text))
+                                    is ParsedStreamChunk.ToolCallDrafting -> trySend(LlmStreamChunk(toolCallDraftName = parsed.toolName))
+                                }
+                            }
+                        }
+                    }
+                }
+            )
+        }
+        val tail = utf8Decoder.push(ByteArray(0), finish = true)
+        val tailEvents = (if (tail.isNotEmpty()) tagParser.push(tail) else emptyList()) + tagParser.finish()
+        for (parsed in tailEvents) {
+            when (parsed) {
+                is ParsedStreamChunk.ProseDelta -> send(LlmStreamChunk(delta = parsed.text))
+                is ParsedStreamChunk.ThinkingDelta -> send(LlmStreamChunk(thinkingDelta = parsed.text))
+                is ParsedStreamChunk.ToolCallDrafting -> send(LlmStreamChunk(toolCallDraftName = parsed.toolName))
+            }
+        }
+
+        val raw = String(rawBytes, Charsets.UTF_8)
+        if (raw.startsWith("ERROR:")) {
+            throw IllegalStateException(raw)
+        }
+
+        // 1-shot GBNF grammar repair retry if small GGUF attempted <tool_call> with broken JSON
+        val knownNames = request.tools.map { it.name }.toSet()
+        var finalResp = buildFinalResponse(raw, prompt, request, start, "llama.cpp")
+        if (finalResp.toolCalls.isEmpty() && request.tools.isNotEmpty() && ToolSchemaParser.hasUnparsedToolCallAttempt(raw)) {
+            val grammar = ToolSchemaParser.buildToolCallGbnfGrammar(knownNames.toList())
+            val repairMessages = compacted + listOf(
+                ChatMessage("bad-tc", ChatRole.ASSISTANT, raw.take(300)),
+                ChatMessage(
+                    "repair-tc",
+                    ChatRole.USER,
+                    "Your tool call JSON was malformed. Output ONLY valid <tool_call>{\"name\":\"...\",\"arguments\":{...}}</tool_call>."
+                )
+            )
+            val (repairPrompt, repairPinned) = buildPromptWithPinnedPrefix(repairMessages, request.tools, request.config)
+            val retryBytes = withContext(Dispatchers.Default) {
+                LlamaCppBridge.nativeGenerateBytes(
+                    prompt = repairPrompt,
+                    maxTokens = minOf(256, request.config.maxTokens),
+                    temperature = 0.0f,
+                    usePromptCache = false,
+                    grammarStr = grammar,
+                    pinnedPrefixChars = repairPinned,
+                    callback = null
+                )
+            }
+            val retryRaw = String(retryBytes, Charsets.UTF_8)
+            if (!retryRaw.startsWith("ERROR:")) {
+                val repaired = buildFinalResponse(retryRaw, repairPrompt, request, start, "llama.cpp (gbnf-repair)")
+                if (repaired.toolCalls.isNotEmpty()) {
+                    finalResp = repaired
+                }
+            }
+        }
+
+        send(LlmStreamChunk(done = true, finalResponse = finalResp))
+    }
+
+    private fun buildFinalResponse(
+        raw: String,
+        prompt: String,
+        request: LlmRequest,
+        startMs: Long,
+        providerName: String
+    ): LlmResponse {
         val perf = parsePerfStats(LlamaCppBridge.lastCacheStats())
         val knownNames = request.tools.map { it.name }.toSet()
-        val (cleanText, calls) = ToolSchemaParser.extractToolCalls(raw, knownNames)
-        LlmResponse(
+        val (withoutThink, thinking) = StreamTagParser.stripThinkingTags(raw)
+        val (cleanText, calls) = ToolSchemaParser.extractToolCalls(withoutThink, knownNames)
+        return LlmResponse(
             content = cleanText,
+            thinking = thinking,
             toolCalls = calls,
             promptTokens = TokenBudgetManager.estimateTokens(prompt),
             completionTokens = if (perf.genTokens > 0) perf.genTokens else TokenBudgetManager.estimateTokens(raw),
@@ -85,65 +187,8 @@ class LlamaCppClient : LlmClient {
             decodeMs = perf.genMs,
             tokensPerSec = perf.tokensPerSec,
             kvMode = perf.kvMode,
-            latencyMs = System.currentTimeMillis() - start,
-            providerName = "llama.cpp (${LlamaCppBridge.loadedPath().substringAfterLast('/')})"
-        )
-    }
-
-    override fun streamGenerate(request: LlmRequest): Flow<LlmStreamChunk> = channelFlow {
-        val start = System.currentTimeMillis()
-        ensureReady()
-
-        val compacted = TokenBudgetManager.compactMessages(request.messages, request.config.contextLength - request.config.maxTokens)
-        val prompt = formatChatPrompt(compacted, request.tools, request.config.modelName)
-        val utf8Decoder = IncrementalUtf8Decoder()
-
-        val rawBytes = withContext(Dispatchers.Default) {
-            LlamaCppBridge.nativeGenerateBytes(
-                prompt = prompt,
-                maxTokens = request.config.maxTokens,
-                temperature = request.config.temperature,
-                usePromptCache = request.config.promptCacheEnabled,
-                callback = object : LlamaCppBridge.ByteTokenCallback {
-                    override fun onTokenBytes(bytes: ByteArray) {
-                        val delta = utf8Decoder.push(bytes, finish = false)
-                        if (delta.isNotEmpty()) {
-                            trySend(LlmStreamChunk(delta = delta))
-                        }
-                    }
-                }
-            )
-        }
-        val tail = utf8Decoder.push(ByteArray(0), finish = true)
-        if (tail.isNotEmpty()) {
-            send(LlmStreamChunk(delta = tail))
-        }
-
-        val raw = String(rawBytes, Charsets.UTF_8)
-        if (raw.startsWith("ERROR:")) {
-            throw IllegalStateException(raw)
-        }
-        val perf = parsePerfStats(LlamaCppBridge.lastCacheStats())
-        val knownNames = request.tools.map { it.name }.toSet()
-        val (cleanText, calls) = ToolSchemaParser.extractToolCalls(raw, knownNames)
-        send(
-            LlmStreamChunk(
-                done = true,
-                finalResponse = LlmResponse(
-                    content = cleanText,
-                    toolCalls = calls,
-                    promptTokens = TokenBudgetManager.estimateTokens(prompt),
-                    completionTokens = if (perf.genTokens > 0) perf.genTokens else TokenBudgetManager.estimateTokens(raw),
-                    cachedTokens = perf.cachedTokens,
-                    prefillTokens = perf.prefillTokens,
-                    prefillMs = perf.prefillMs,
-                    decodeMs = perf.genMs,
-                    tokensPerSec = perf.tokensPerSec,
-                    kvMode = perf.kvMode,
-                    latencyMs = System.currentTimeMillis() - start,
-                    providerName = "llama.cpp"
-                )
-            )
+            latencyMs = System.currentTimeMillis() - startMs,
+            providerName = providerName
         )
     }
 
@@ -198,60 +243,119 @@ class LlamaCppClient : LlmClient {
         }
 
         /**
+         * Merges tool specifications into a single unified system message and preserves
+         * `assistant.toolCalls` as `<tool_call>` blocks across multi-turn loops.
+         */
+        fun normalizeMessagesForPrompt(
+            messages: List<ChatMessage>,
+            tools: List<com.localagent.app.core.tools.ToolDefinition>,
+            ultraCompactTools: Boolean = true
+        ): List<Pair<String, String>> {
+            val toolSpec = ToolSchemaParser.buildCompactToolPrompt(tools, ultraCompact = ultraCompactTools)
+            val systemParts = mutableListOf<String>()
+            val nonSystem = mutableListOf<ChatMessage>()
+            for (m in messages) {
+                if (m.role == ChatRole.SYSTEM) {
+                    if (m.content.isNotBlank()) systemParts.add(m.content)
+                } else {
+                    nonSystem.add(m)
+                }
+            }
+            if (toolSpec.isNotBlank()) {
+                systemParts.add(toolSpec)
+            }
+
+            val out = mutableListOf<Pair<String, String>>()
+            if (systemParts.isNotEmpty()) {
+                out.add("system" to systemParts.joinToString("\n\n"))
+            }
+            for (m in nonSystem) {
+                when (m.role) {
+                    ChatRole.USER -> out.add("user" to m.content)
+                    ChatRole.ASSISTANT -> {
+                        val toolXml = ToolSchemaParser.formatAssistantToolCallsAsXml(m.toolCalls)
+                        val body = listOf(m.content.trim(), toolXml.trim())
+                            .filter { it.isNotEmpty() }
+                            .joinToString("\n")
+                        if (body.isNotEmpty()) {
+                            out.add("assistant" to body)
+                        }
+                    }
+                    ChatRole.TOOL -> {
+                        val formatted = "<tool_response name=\"${m.toolName ?: "tool"}\">\n${m.content}\n</tool_response>"
+                        out.add("user" to formatted)
+                    }
+                    ChatRole.SYSTEM -> Unit
+                }
+            }
+            return out
+        }
+
+        fun buildPromptWithPinnedPrefix(
+            messages: List<ChatMessage>,
+            tools: List<com.localagent.app.core.tools.ToolDefinition>,
+            config: LlmConfig
+        ): Pair<String, Int> {
+            val ultraCompact = config.contextLength <= 4096
+            val normalized = normalizeMessagesForPrompt(messages, tools, ultraCompactTools = ultraCompact)
+            val roles = normalized.map { it.first }.toTypedArray()
+            val contents = normalized.map { it.second }.toTypedArray()
+
+            // Try embedded GGUF Jinja/chat template first via llama_model_chat_template
+            val nativeFormatted = LlamaCppBridge.applyChatTemplate(roles, contents, addAssistant = true)
+            if (!nativeFormatted.isNullOrBlank()) {
+                val sysLen = if (normalized.firstOrNull()?.first == "system") {
+                    LlamaCppBridge.applyChatTemplate(arrayOf("system"), arrayOf(normalized.first().second), addAssistant = false)?.length ?: 0
+                } else 0
+                return nativeFormatted to sysLen
+            }
+
+            val fallback = formatChatPrompt(messages, tools, config.modelName, ultraCompactTools = ultraCompact)
+            val sysApprox = if (normalized.firstOrNull()?.first == "system") normalized.first().second.length + 32 else 0
+            return fallback to sysApprox
+        }
+
+        /**
          * Formats messages using ChatML, Gemma, or Llama-3 instruction tags depending on active model name.
+         * Always merges into a single leading system prompt and preserves multi-turn assistant `<tool_call>` blocks.
          */
         fun formatChatPrompt(
             messages: List<ChatMessage>,
             tools: List<com.localagent.app.core.tools.ToolDefinition>,
-            modelName: String
+            modelName: String,
+            ultraCompactTools: Boolean = true
         ): String {
-            val toolSpec = ToolSchemaParser.buildCompactToolPrompt(tools)
+            val normalized = normalizeMessagesForPrompt(messages, tools, ultraCompactTools = ultraCompactTools)
             val isGemma = modelName.contains("gemma", ignoreCase = true)
             val isLlama3 = modelName.contains("llama-3", ignoreCase = true) || modelName.contains("llama3", ignoreCase = true)
 
             return buildString {
                 if (isGemma) {
-                    if (toolSpec.isNotBlank()) {
-                        append("<start_of_turn>user\n[System Instructions]\n$toolSpec\n")
-                    }
-                    for (m in messages) {
-                        val turn = if (m.role == ChatRole.ASSISTANT) "model" else "user"
-                        val prefix = when (m.role) {
-                            ChatRole.SYSTEM -> "[System] "
-                            ChatRole.TOOL -> "[Tool Result: ${m.toolName ?: "tool"}] "
-                            else -> ""
+                    val sys = normalized.firstOrNull { it.first == "system" }?.second.orEmpty()
+                    val rest = normalized.filter { it.first != "system" }
+                    if (sys.isNotBlank() && rest.isNotEmpty() && rest.first().first == "user") {
+                        append("<start_of_turn>user\n[System Instructions]\n$sys\n\n${rest.first().second}<end_of_turn>\n")
+                        for ((role, content) in rest.drop(1)) {
+                            val turn = if (role == "assistant") "model" else "user"
+                            append("<start_of_turn>$turn\n$content<end_of_turn>\n")
                         }
-                        append("<start_of_turn>$turn\n$prefix${m.content}<end_of_turn>\n")
+                    } else {
+                        if (sys.isNotBlank()) {
+                            append("<start_of_turn>user\n[System Instructions]\n$sys<end_of_turn>\n")
+                        }
+                        for ((role, content) in rest) {
+                            val turn = if (role == "assistant") "model" else "user"
+                            append("<start_of_turn>$turn\n$content<end_of_turn>\n")
+                        }
                     }
                     append("<start_of_turn>model\n")
                 } else if (isLlama3) {
-                    if (toolSpec.isNotBlank()) {
-                        append("<|start_header_id|>system<|end_header_id|>\n\n$toolSpec<|eot_id|>")
-                    }
-                    for (m in messages) {
-                        val role = when (m.role) {
-                            ChatRole.SYSTEM -> "system"
-                            ChatRole.ASSISTANT -> "assistant"
-                            ChatRole.TOOL -> "ipython"
-                            ChatRole.USER -> "user"
-                        }
-                        append("<|start_header_id|>$role<|end_header_id|>\n\n${m.content}<|eot_id|>")
+                    for ((role, content) in normalized) {
+                        append("<|start_header_id|>$role<|end_header_id|>\n\n$content<|eot_id|>")
                     }
                     append("<|start_header_id|>assistant<|end_header_id|>\n\n")
                 } else {
-                    if (toolSpec.isNotBlank()) {
-                        append("<|im_start|>system\n$toolSpec<|im_end|>\n")
-                    }
-                    for (m in messages) {
-                        val role = when (m.role) {
-                            ChatRole.SYSTEM -> "system"
-                            ChatRole.ASSISTANT -> "assistant"
-                            ChatRole.TOOL -> "user"
-                            ChatRole.USER -> "user"
-                        }
-                        val content = if (m.role == ChatRole.TOOL) {
-                            "<tool_response name=\"${m.toolName ?: "tool"}\">${m.content}</tool_response>"
-                        } else m.content
+                    for ((role, content) in normalized) {
                         append("<|im_start|>$role\n$content<|im_end|>\n")
                     }
                     append("<|im_start|>assistant\n")

@@ -1,6 +1,7 @@
 package com.localagent.app.core.multiagent
 
 import com.localagent.app.core.graph.AgentGraphEngine
+import com.localagent.app.core.llm.LlmConfig
 import com.localagent.app.core.model.*
 import com.localagent.app.core.storage.TraceStore
 import kotlinx.coroutines.async
@@ -17,13 +18,15 @@ data class SpecialistAssignment(
 )
 
 /**
- * Step 8: Multi-Agent Orchestrator supporting:
- * - Manager / Supervisor parallel fan-out & result merging
- * - Direct Handoff to the best single specialist when only one domain applies
+ * Step 8 + Harness Upgrade: Multi-Agent Orchestrator supporting:
+ * - Parallel supervisor fan-out & merge on LAN / Cloud / Mock endpoints
+ * - KV-safe sequential execution when running on single-context local llama.cpp GGUF
+ * - Direct Handoff when only one specialist domain applies
  */
 class MultiAgentCoordinator(
     private val graphEngine: AgentGraphEngine,
-    private val traceStore: TraceStore
+    private val traceStore: TraceStore,
+    private val llmConfigProvider: () -> LlmConfig = { LlmConfig(ModelProviderType.MOCK) }
 ) {
     fun routeAssignments(userPrompt: String): List<SpecialistAssignment> {
         val lower = userPrompt.lowercase()
@@ -54,8 +57,8 @@ class MultiAgentCoordinator(
         val assignments = routeAssignments(userPrompt)
         val traceId = "team-${UUID.randomUUID().toString().take(10)}"
         val start = System.currentTimeMillis()
+        val isLocalGguf = llmConfigProvider().providerType == ModelProviderType.LOCAL_GGUF
 
-        // Single specialist -> Handoff mode directly through the graph engine
         if (assignments.size == 1) {
             val a = assignments.first()
             emit(GraphStreamEvent.MultiAgentUpdate(a.role, "HANDOFF", "Direct handoff to ${a.role.label}"))
@@ -69,25 +72,39 @@ class MultiAgentCoordinator(
             return@flow
         }
 
-        // Multiple specialists -> Supervisor parallel fan-out & merge!
-        assignments.forEach { a ->
-            emit(GraphStreamEvent.MultiAgentUpdate(a.role, "RUNNING", "Dispatched specialist ${a.role.label}"))
-        }
-
-        val workerResults = coroutineScope {
+        val workerResults: List<Pair<SpecialistRole, List<GraphStreamEvent>>> = if (isLocalGguf) {
+            // Sequential on single-context llama.cpp to prevent g_mutex contention and KV thrashing
             assignments.map { assignment ->
-                async {
-                    val childThread = "${parentThreadId}_${assignment.role.name.lowercase()}"
-                    val events = graphEngine.startRun(
-                        threadId = childThread,
-                        userPrompt = assignment.subPrompt,
-                        policy = policy,
-                        agentMode = AgentMode.MULTI_AGENT,
-                        specialistRole = assignment.role
-                    ).toList()
-                    assignment.role to events
-                }
-            }.awaitAll()
+                emit(GraphStreamEvent.MultiAgentUpdate(assignment.role, "RUNNING", "Running ${assignment.role.label} (local sequential)"))
+                val childThread = "${parentThreadId}_${assignment.role.name.lowercase()}"
+                val events = graphEngine.startRun(
+                    threadId = childThread,
+                    userPrompt = assignment.subPrompt,
+                    policy = policy,
+                    agentMode = AgentMode.MULTI_AGENT,
+                    specialistRole = assignment.role
+                ).toList()
+                assignment.role to events
+            }
+        } else {
+            assignments.forEach { a ->
+                emit(GraphStreamEvent.MultiAgentUpdate(a.role, "RUNNING", "Dispatched specialist ${a.role.label}"))
+            }
+            coroutineScope {
+                assignments.map { assignment ->
+                    async {
+                        val childThread = "${parentThreadId}_${assignment.role.name.lowercase()}"
+                        val events = graphEngine.startRun(
+                            threadId = childThread,
+                            userPrompt = assignment.subPrompt,
+                            policy = policy,
+                            agentMode = AgentMode.MULTI_AGENT,
+                            specialistRole = assignment.role
+                        ).toList()
+                        assignment.role to events
+                    }
+                }.awaitAll()
+            }
         }
 
         val mergedSections = mutableListOf<String>()
@@ -109,8 +126,9 @@ class MultiAgentCoordinator(
             mergedSections.add("### ${role.label}\n$summary")
         }
 
+        val modeLabel = if (isLocalGguf) "sequential on-device" else "parallel"
         val mergedAnswer = buildString {
-            appendLine("**Multi-Agent Team Summary** (${assignments.size} parallel specialists merged)")
+            appendLine("**Multi-Agent Team Summary** (${assignments.size} $modeLabel specialists merged)")
             appendLine()
             mergedSections.forEach { appendLine(it); appendLine() }
         }.trim()
@@ -131,7 +149,7 @@ class MultiAgentCoordinator(
             status = if (anyWaitingApproval != null) "PAUSED" else "OK",
             startMs = start,
             endMs = System.currentTimeMillis(),
-            attributes = mapOf("specialists" to assignments.joinToString(",") { it.role.name })
+            attributes = mapOf("specialists" to assignments.joinToString(",") { it.role.name }, "execution" to modeLabel)
         )
         traceStore.recordSpan(span)
         emit(GraphStreamEvent.SpanRecorded(span))

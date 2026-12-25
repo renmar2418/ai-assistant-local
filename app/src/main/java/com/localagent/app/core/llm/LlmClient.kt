@@ -26,7 +26,8 @@ data class LlmRequest(
     val messages: List<ChatMessage>,
     val tools: List<ToolDefinition> = emptyList(),
     val config: LlmConfig = LlmConfig(),
-    val requireJson: Boolean = false
+    val requireJson: Boolean = false,
+    val grammar: String? = null
 )
 
 data class LlmResponse(
@@ -41,11 +42,14 @@ data class LlmResponse(
     val tokensPerSec: Double = 0.0,
     val kvMode: String = "",
     val latencyMs: Long = 0L,
-    val providerName: String = "unknown"
+    val providerName: String = "unknown",
+    val thinking: String = ""
 )
 
 data class LlmStreamChunk(
     val delta: String = "",
+    val thinkingDelta: String = "",
+    val toolCallDraftName: String? = null,
     val done: Boolean = false,
     val finalResponse: LlmResponse? = null
 )

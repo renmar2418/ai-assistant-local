@@ -272,6 +272,89 @@ Java_com_localagent_app_core_llm_LlamaCppBridge_nativeCancel(JNIEnv*, jobject) {
     g_cancel.store(true);
 }
 
+JNIEXPORT jstring JNICALL
+Java_com_localagent_app_core_llm_LlamaCppBridge_nativeApplyChatTemplate(
+    JNIEnv* env,
+    jobject,
+    jobjectArray rolesArr,
+    jobjectArray contentsArr,
+    jboolean addAssistant
+) {
+#if HAVE_LLAMA_CPP
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (!g_model || rolesArr == nullptr || contentsArr == nullptr) {
+        return env->NewStringUTF("");
+    }
+    const char* tmpl = llama_model_chat_template(g_model, nullptr);
+    if (tmpl == nullptr || tmpl[0] == '\0') {
+        return env->NewStringUTF("");
+    }
+
+    const jsize count = env->GetArrayLength(rolesArr);
+    if (count <= 0 || count != env->GetArrayLength(contentsArr)) {
+        return env->NewStringUTF("");
+    }
+
+    std::vector<std::string> roleStrs;
+    std::vector<std::string> contentStrs;
+    roleStrs.reserve(static_cast<size_t>(count));
+    contentStrs.reserve(static_cast<size_t>(count));
+
+    for (jsize i = 0; i < count; ++i) {
+        auto jRole = static_cast<jstring>(env->GetObjectArrayElement(rolesArr, i));
+        auto jContent = static_cast<jstring>(env->GetObjectArrayElement(contentsArr, i));
+        const char* r = jRole ? env->GetStringUTFChars(jRole, nullptr) : nullptr;
+        const char* c = jContent ? env->GetStringUTFChars(jContent, nullptr) : nullptr;
+        roleStrs.emplace_back(r ? r : "user");
+        contentStrs.emplace_back(c ? c : "");
+        if (r) env->ReleaseStringUTFChars(jRole, r);
+        if (c) env->ReleaseStringUTFChars(jContent, c);
+        if (jRole) env->DeleteLocalRef(jRole);
+        if (jContent) env->DeleteLocalRef(jContent);
+    }
+
+    std::vector<llama_chat_message> msgs;
+    msgs.reserve(static_cast<size_t>(count));
+    for (jsize i = 0; i < count; ++i) {
+        msgs.push_back(llama_chat_message{
+            roleStrs[static_cast<size_t>(i)].c_str(),
+            contentStrs[static_cast<size_t>(i)].c_str()
+        });
+    }
+
+    int32_t needed = llama_chat_apply_template(
+        tmpl,
+        msgs.data(),
+        msgs.size(),
+        addAssistant == JNI_TRUE,
+        nullptr,
+        0
+    );
+    if (needed <= 0) {
+        return env->NewStringUTF("");
+    }
+    std::vector<char> outBuf(static_cast<size_t>(needed) + 1, '\0');
+    int32_t written = llama_chat_apply_template(
+        tmpl,
+        msgs.data(),
+        msgs.size(),
+        addAssistant == JNI_TRUE,
+        outBuf.data(),
+        static_cast<int32_t>(outBuf.size())
+    );
+    if (written <= 0) {
+        return env->NewStringUTF("");
+    }
+    outBuf[static_cast<size_t>(std::min(written, static_cast<int32_t>(outBuf.size() - 1)))] = '\0';
+    return env->NewStringUTF(outBuf.data());
+#else
+    (void)rolesArr;
+    (void)contentsArr;
+    (void)addAssistant;
+    return env->NewStringUTF("");
+#endif
+}
+
 JNIEXPORT jbyteArray JNICALL
 Java_com_localagent_app_core_llm_LlamaCppBridge_nativeGenerateBytes(
     JNIEnv* env,
@@ -280,6 +363,8 @@ Java_com_localagent_app_core_llm_LlamaCppBridge_nativeGenerateBytes(
     jint maxTokens,
     jfloat temperature,
     jboolean usePromptCache,
+    jstring grammarStr,
+    jint pinnedPrefixChars,
     jobject callback
 ) {
 #if HAVE_LLAMA_CPP
@@ -293,6 +378,15 @@ Java_com_localagent_app_core_llm_LlamaCppBridge_nativeGenerateBytes(
     if (!promptChars) return to_jbytes(env, "ERROR: Empty prompt.");
     std::string promptStr(promptChars);
     env->ReleaseStringUTFChars(prompt, promptChars);
+
+    std::string grammar;
+    if (grammarStr != nullptr) {
+        const char* gChars = env->GetStringUTFChars(grammarStr, nullptr);
+        if (gChars != nullptr) {
+            grammar.assign(gChars);
+            env->ReleaseStringUTFChars(grammarStr, gChars);
+        }
+    }
 
     jmethodID onTokenBytesMethod = nullptr;
     if (callback != nullptr) {
@@ -329,10 +423,34 @@ Java_com_localagent_app_core_llm_LlamaCppBridge_nativeGenerateBytes(
     }
     tokens.resize(static_cast<size_t>(n_tokens));
 
-    // Keep room for generated tokens inside context window
+    // Keep room for generated tokens inside context window while PRESERVING the pinned system prefix!
     const int max_prompt_tokens = std::max(128, g_n_ctx - std::min(512, std::max(128, maxTokens)));
     if (static_cast<int>(tokens.size()) > max_prompt_tokens) {
-        tokens.erase(tokens.begin(), tokens.end() - max_prompt_tokens);
+        int keep_head = 0;
+        if (pinnedPrefixChars > 0 && static_cast<size_t>(pinnedPrefixChars) < promptStr.size()) {
+            const int head_max = -llama_tokenize(
+                g_vocab,
+                promptStr.c_str(),
+                static_cast<int32_t>(pinnedPrefixChars),
+                nullptr,
+                0,
+                true,
+                true
+            );
+            if (head_max > 0) {
+                keep_head = std::min(head_max, max_prompt_tokens / 2);
+            }
+        }
+        const int keep_tail = std::max(64, max_prompt_tokens - keep_head);
+        if (keep_head > 0 && keep_head + keep_tail < static_cast<int>(tokens.size())) {
+            std::vector<llama_token> clamped;
+            clamped.reserve(static_cast<size_t>(keep_head + keep_tail));
+            clamped.insert(clamped.end(), tokens.begin(), tokens.begin() + keep_head);
+            clamped.insert(clamped.end(), tokens.end() - keep_tail, tokens.end());
+            tokens.swap(clamped);
+        } else {
+            tokens.erase(tokens.begin(), tokens.end() - max_prompt_tokens);
+        }
     }
     n_tokens = static_cast<int>(tokens.size());
 
@@ -399,9 +517,18 @@ Java_com_localagent_app_core_llm_LlamaCppBridge_nativeGenerateBytes(
     // Track cached tokens for next turn
     g_cached_tokens = tokens;
 
-    // Sampler chain
+    // Sampler chain (with optional GBNF grammar constraint for structured JSON/tool retries)
     auto sparams = llama_sampler_chain_default_params();
     llama_sampler* smpl = llama_sampler_chain_init(sparams);
+    if (!grammar.empty()) {
+        llama_sampler* grmr = llama_sampler_init_grammar(g_vocab, grammar.c_str(), "root");
+        if (grmr != nullptr) {
+            llama_sampler_chain_add(smpl, grmr);
+            LOGI("Attached GBNF grammar sampler (%zu bytes)", grammar.size());
+        } else {
+            LOGE("Invalid GBNF grammar ignored; continuing unconstrained");
+        }
+    }
     llama_sampler_chain_add(smpl, llama_sampler_init_top_k(40));
     llama_sampler_chain_add(smpl, llama_sampler_init_top_p(0.9f, 1));
     llama_sampler_chain_add(smpl, llama_sampler_init_temp(temperature));
@@ -482,6 +609,8 @@ Java_com_localagent_app_core_llm_LlamaCppBridge_nativeGenerateBytes(
     (void)maxTokens;
     (void)temperature;
     (void)usePromptCache;
+    (void)grammarStr;
+    (void)pinnedPrefixChars;
     (void)callback;
     return to_jbytes(env, "ERROR: Native llama.cpp backend is not compiled yet. Use a Cloud Release APK or LAN/Mock provider.");
 #endif

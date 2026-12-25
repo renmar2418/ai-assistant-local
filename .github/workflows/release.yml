@@ -7,9 +7,13 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Release tag name (e.g. v1.0.0)'
+        description: 'Release tag name (e.g. v1.1.0)'
         required: true
-        default: 'v1.0.0'
+        default: 'v1.1.0'
+      llama_ref:
+        description: 'Optional ggml-org/llama.cpp branch, tag, or commit SHA (blank = latest master)'
+        required: false
+        default: ''
 
 permissions:
   contents: write
@@ -45,8 +49,19 @@ jobs:
         run: chmod +x gradlew
 
       - name: Clone ggml-org/llama.cpp for native on-device GGUF inference
+        env:
+          LLAMA_REF: ${{ github.event.inputs.llama_ref }}
         run: |
-          git clone --depth 1 https://github.com/ggml-org/llama.cpp.git app/src/main/cpp/llama.cpp
+          if [ -n "$LLAMA_REF" ]; then
+            echo "Cloning ggml-org/llama.cpp at ref: $LLAMA_REF"
+            git clone --depth 1 --branch "$LLAMA_REF" https://github.com/ggml-org/llama.cpp.git app/src/main/cpp/llama.cpp || (
+              git clone https://github.com/ggml-org/llama.cpp.git app/src/main/cpp/llama.cpp
+              git -C app/src/main/cpp/llama.cpp checkout "$LLAMA_REF"
+            )
+          else
+            git clone --depth 1 https://github.com/ggml-org/llama.cpp.git app/src/main/cpp/llama.cpp
+          fi
+          git -C app/src/main/cpp/llama.cpp rev-parse --short HEAD
 
       - name: Run unit tests, Evals, Red-Team & 30-Run Reliability
         run: ./gradlew testDebugUnitTest --stacktrace
@@ -67,6 +82,24 @@ jobs:
           echo "name=${VER}" >> "$GITHUB_OUTPUT"
           echo "code=${CODE}" >> "$GITHUB_OUTPUT"
           echo "Resolved release tag=${TAG} versionName=${VER} versionCode=${CODE}"
+
+      - name: Extract structured release notes from CHANGELOG.md
+        id: notes
+        env:
+          VER: ${{ steps.version.outputs.name }}
+        run: |
+          awk -v ver="$VER" '
+            $0 ~ "^## \\[" ver "\\]" { found=1; next }
+            found && $0 ~ "^## \\[" { exit }
+            found { print }
+          ' CHANGELOG.md > release_notes.md
+          if [ -s release_notes.md ]; then
+            echo "has_notes=true" >> "$GITHUB_OUTPUT"
+            echo "Extracted $(wc -l < release_notes.md) lines of release notes for $VER"
+          else
+            echo "has_notes=false" >> "$GITHUB_OUTPUT"
+            echo "No matching CHANGELOG.md section for $VER; falling back to GitHub auto-generated notes."
+          fi
 
       - name: Decode release signing keystore (if configured in Secrets)
         id: signing
@@ -106,7 +139,21 @@ jobs:
           sha256sum "$UNI_OUT" > "${UNI_OUT}.sha256"
           ls -lh "$ARM_OUT" "${ARM_OUT}.sha256" "$UNI_OUT" "${UNI_OUT}.sha256"
 
-      - name: Publish GitHub Release
+      - name: Publish GitHub Release (from CHANGELOG.md)
+        if: steps.notes.outputs.has_notes == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.version.outputs.tag }}
+          name: "AI Assistant Local ${{ steps.version.outputs.tag }}"
+          body_path: release_notes.md
+          files: |
+            ai-assistant-local-${{ steps.version.outputs.tag }}-arm64-llama.apk
+            ai-assistant-local-${{ steps.version.outputs.tag }}-arm64-llama.apk.sha256
+            ai-assistant-local-${{ steps.version.outputs.tag }}-universal-llama.apk
+            ai-assistant-local-${{ steps.version.outputs.tag }}-universal-llama.apk.sha256
+
+      - name: Publish GitHub Release (auto-generated fallback)
+        if: steps.notes.outputs.has_notes != 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.version.outputs.tag }}
@@ -120,4 +167,4 @@ jobs:
 
       - name: Cleanup temporary keystore
         if: always()
-        run: rm -f /tmp/release.jks
+        run: rm -f /tmp/release.jks release_notes.md

@@ -92,6 +92,7 @@ class AppContainer(val context: Context) {
         registerAll(createBrowserTools(browserController))
         registerAll(createRagTools(ragEngine, fileAccessManager))
         registerAll(createGitHubTools(githubClient) { getGitHubDefaultRepo() })
+        registerAll(createAndroidOperatorTools(context, fileAccessManager))
     }
 
     val localMcpServer = LocalMcpServer(notesTasksStore)
@@ -123,21 +124,27 @@ class AppContainer(val context: Context) {
         return RetryingLlmClient(raw, maxRetries = 2)
     }
 
-    val controlsNode = ControlsNode(toolRegistry)
-    val graphEngine = AgentGraphEngine(
+    val controlsNode = ControlsNode(toolRegistry, fileAccessManager)
+    val graphEngine: AgentGraphEngine = AgentGraphEngine(
         llmClientProvider = { activeLlmClient() },
         llmConfigProvider = { currentLlmConfig },
         toolRegistry = toolRegistry,
         checkpointStore = checkpointStore,
         traceStore = traceStore,
         controlsNode = controlsNode,
-        ragEngine = ragEngine
+        ragEngine = ragEngine,
+        workspaceDir = workspaceDir
     )
-    val multiAgentCoordinator = com.localagent.app.core.multiagent.MultiAgentCoordinator(graphEngine, traceStore)
+    val multiAgentCoordinator = com.localagent.app.core.multiagent.MultiAgentCoordinator(
+        graphEngine = graphEngine,
+        traceStore = traceStore,
+        llmConfigProvider = { currentLlmConfig }
+    )
     val tracingRecorder = TracingRecorder(traceStore)
     val evalSuite = EvalSuite(context.cacheDir)
 
     init {
+        toolRegistry.registerAll(createHarnessMetaTools(workspaceDir) { graphEngine })
         seedInitialWorkspaceIfEmpty()
     }
 

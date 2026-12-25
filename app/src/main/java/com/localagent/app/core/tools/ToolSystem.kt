@@ -23,7 +23,11 @@ data class ToolResult(
     val output: String,
     val errorMessage: String? = null,
     val untrustedContent: Boolean = false,
-    val containsPrivateData: Boolean = false
+    val containsPrivateData: Boolean = false,
+    val diffPreview: String? = null,
+    val diagnosticHint: String? = null,
+    val updatedPlan: com.localagent.app.core.model.ExecutionPlan? = null,
+    val askedQuestion: com.localagent.app.core.model.PendingUserQuestion? = null
 )
 
 interface AgentTool {

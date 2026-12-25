@@ -25,7 +25,9 @@ enum class ToolCategory(val label: String) {
     BROWSER("Browser"),
     GITHUB("GitHub"),
     MCP("MCP"),
-    RAG("RAG")
+    RAG("RAG"),
+    ANDROID("Android"),
+    HARNESS("Harness")
 }
 
 @Serializable
@@ -35,7 +37,9 @@ data class ToolToggles(
     val browserEnabled: Boolean = true,
     val githubEnabled: Boolean = true,
     val mcpEnabled: Boolean = true,
-    val ragEnabled: Boolean = true
+    val ragEnabled: Boolean = true,
+    val androidEnabled: Boolean = true,
+    val harnessEnabled: Boolean = true
 ) {
     fun isEnabled(category: ToolCategory): Boolean = when (category) {
         ToolCategory.FILES -> filesEnabled
@@ -44,6 +48,8 @@ data class ToolToggles(
         ToolCategory.GITHUB -> githubEnabled
         ToolCategory.MCP -> mcpEnabled
         ToolCategory.RAG -> ragEnabled
+        ToolCategory.ANDROID -> androidEnabled
+        ToolCategory.HARNESS -> harnessEnabled
     }
 
     fun toggle(category: ToolCategory): ToolToggles = when (category) {
@@ -53,6 +59,8 @@ data class ToolToggles(
         ToolCategory.GITHUB -> copy(githubEnabled = !githubEnabled)
         ToolCategory.MCP -> copy(mcpEnabled = !mcpEnabled)
         ToolCategory.RAG -> copy(ragEnabled = !ragEnabled)
+        ToolCategory.ANDROID -> copy(androidEnabled = !androidEnabled)
+        ToolCategory.HARNESS -> copy(harnessEnabled = !harnessEnabled)
     }
 }
 

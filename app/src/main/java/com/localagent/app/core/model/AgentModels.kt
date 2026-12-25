@@ -35,7 +35,8 @@ data class ToolCallResult(
     val untrustedContent: Boolean = false,
     val containsPrivateData: Boolean = false,
     val latencyMs: Long = 0L,
-    val idempotencyKey: String = ""
+    val idempotencyKey: String = "",
+    val diffPreview: String? = null
 )
 
 @Serializable
@@ -48,7 +49,13 @@ data class ChatMessage(
     val toolCallId: String? = null,
     val toolName: String? = null,
     val untrusted: Boolean = false,
-    val specialistRole: SpecialistRole? = null
+    val specialistRole: SpecialistRole? = null,
+    val thinking: String = "",
+    val perfSummary: String = "",
+    val durationMs: Long = 0L,
+    val toolSuccess: Boolean = true,
+    val diffPreview: String? = null,
+    val planSnapshot: ExecutionPlan? = null
 )
 
 @Serializable
@@ -83,7 +90,8 @@ data class PendingApproval(
     val reason: String,
     val lethalTrifectaFlagged: Boolean = false,
     val whoMayResume: String = "local-owner",
-    val createdAtMs: Long = System.currentTimeMillis()
+    val createdAtMs: Long = System.currentTimeMillis(),
+    val diffPreview: String? = null
 )
 
 @Serializable
@@ -92,7 +100,15 @@ data class ApprovalDecision(
     val approved: Boolean,
     val editedArgumentsJson: String? = null,
     val rejectionReason: String? = null,
-    val actorId: String = "local-owner"
+    val actorId: String = "local-owner",
+    val allowForSession: Boolean = false
+)
+
+@Serializable
+data class PendingUserQuestion(
+    val questionId: String,
+    val question: String,
+    val options: List<String> = emptyList()
 )
 
 @Serializable
@@ -139,9 +155,11 @@ data class AgentGraphState(
     val currentStepIndex: Int = 0,
     val pendingToolCalls: List<ToolCallRequest> = emptyList(),
     val approvedToolCallIds: Set<String> = emptySet(),
+    val sessionAllowedTools: Set<String> = emptySet(),
     val completedIdempotencyKeys: Set<String> = emptySet(),
     val lastToolResults: List<ToolCallResult> = emptyList(),
     val pendingApproval: PendingApproval? = null,
+    val pendingQuestion: PendingUserQuestion? = null,
     val currentNode: GraphNodeName = GraphNodeName.PLAN,
     val status: GraphRunStatus = GraphRunStatus.RUNNING,
     val stepCount: Int = 0,
@@ -171,6 +189,18 @@ sealed class GraphStreamEvent {
 
     @Serializable
     data class TokenDelta(val delta: String) : GraphStreamEvent()
+
+    @Serializable
+    data class ThinkingDelta(val delta: String) : GraphStreamEvent()
+
+    @Serializable
+    data class ToolCallDrafting(val toolName: String?) : GraphStreamEvent()
+
+    @Serializable
+    data class ToolMessageRecorded(val message: ChatMessage) : GraphStreamEvent()
+
+    @Serializable
+    data class QuestionAsked(val question: PendingUserQuestion) : GraphStreamEvent()
 
     @Serializable
     data class ToolStarted(val request: ToolCallRequest) : GraphStreamEvent()
