@@ -16,6 +16,12 @@ if(EXISTS "${LLAMA_CPP_DIR}/CMakeLists.txt")
     set(GGML_OPENMP OFF CACHE BOOL "" FORCE)
     set(GGML_LLAMAFILE OFF CACHE BOOL "" FORCE)
     set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
+    set(GGML_CPU_REPACK ON CACHE BOOL "" FORCE)
+
+    if(ANDROID_ABI STREQUAL "arm64-v8a")
+        set(GGML_CPU_ARM_ARCH "armv8.2-a+dotprod+fp16" CACHE STRING "" FORCE)
+        message(STATUS "Enabling ARM64 SIMD for arm64-v8a: GGML_CPU_ARM_ARCH=${GGML_CPU_ARM_ARCH}")
+    endif()
 
     add_subdirectory("${LLAMA_CPP_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/llama_build" EXCLUDE_FROM_ALL)
 

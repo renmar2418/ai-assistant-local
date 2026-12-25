@@ -9,8 +9,10 @@ import android.provider.Settings
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.localagent.app.core.evals.EvalReport
+import com.localagent.app.core.llm.CpuTopology
 import com.localagent.app.core.llm.LlamaCppBridge
 import com.localagent.app.core.llm.LlmConfig
+import com.localagent.app.core.llm.PerformancePreset
 import com.localagent.app.core.model.*
 import com.localagent.app.core.rag.RagSearchHit
 import com.localagent.app.core.tools.SafFolderGrant
@@ -40,6 +42,8 @@ data class MainUiState(
     val allThreads: List<CheckpointRecord> = emptyList(),
     val streamingText: String = "",
     val thoughtDurationMs: Long = 0L,
+    val lastPerfSummary: String = "",
+    val cpuTopology: CpuTopology = CpuTopology(8, 4, 4, 7),
     val toolActivity: List<ToolActivityItem> = emptyList(),
     val guardrailWarnings: List<String> = emptyList(),
     val multiAgentStatus: Map<SpecialistRole, String> = emptyMap(),
@@ -100,6 +104,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var runStartMs: Long = 0L
 
     init {
+        _uiState.update {
+            it.copy(
+                llmConfig = container.currentLlmConfig,
+                cpuTopology = container.cpuTopology
+            )
+        }
         refreshAllState()
         viewModelScope.launch {
             val tools = container.mcpClientManager.refreshAndRegisterAll()
@@ -113,6 +123,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             .getOrDefault(emptyList())
         _uiState.update {
             it.copy(
+                llmConfig = container.currentLlmConfig,
+                cpuTopology = container.cpuTopology,
                 nativeBackendCompiled = LlamaCppBridge.isBackendCompiled(),
                 loadedGgufPath = LlamaCppBridge.loadedPath(),
                 loadedLoraPath = LlamaCppBridge.loadedLoraPath(),
@@ -221,6 +233,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 pendingApproval = null,
                 streamingText = "",
                 thoughtDurationMs = 0L,
+                lastPerfSummary = "",
                 toolActivity = emptyList(),
                 guardrailWarnings = emptyList(),
                 multiAgentStatus = emptyMap(),
@@ -267,6 +280,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 pendingApproval = null,
                 streamingText = "",
                 thoughtDurationMs = 0L,
+                lastPerfSummary = "",
                 toolActivity = emptyList(),
                 multiAgentStatus = emptyMap(),
                 guardrailWarnings = emptyList(),
@@ -362,8 +376,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     is GraphStreamEvent.GuardrailWarning -> _uiState.update {
                         it.copy(guardrailWarnings = it.guardrailWarnings + ev.message)
                     }
-                    is GraphStreamEvent.SpanRecorded -> _uiState.update {
-                        it.copy(traces = (listOf(ev.span) + it.traces).take(120))
+                    is GraphStreamEvent.SpanRecorded -> _uiState.update { state ->
+                        val perfText = if (ev.span.name == "agent_llm") {
+                            val tps = ev.span.attributes["tokens_per_sec"]?.toDoubleOrNull() ?: 0.0
+                            val prefillMs = ev.span.attributes["prefill_ms"]?.toLongOrNull() ?: 0L
+                            val cached = ev.span.attributes["cached_tokens"]?.toIntOrNull() ?: 0
+                            buildList {
+                                if (tps > 0.0) add("${String.format(java.util.Locale.US, "%.1f", tps)} tok/s")
+                                if (prefillMs > 0L) add("prefill ${prefillMs}ms")
+                                if (cached > 0) add("cache ${cached}t")
+                            }.joinToString(" · ")
+                        } else state.lastPerfSummary
+                        state.copy(
+                            traces = (listOf(ev.span) + state.traces).take(120),
+                            lastPerfSummary = perfText
+                        )
                     }
                     is GraphStreamEvent.MultiAgentUpdate -> _uiState.update {
                         it.copy(multiAgentStatus = it.multiAgentStatus + (ev.role to "${ev.status}: ${ev.summary.take(60)}"))
@@ -613,7 +640,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 val cfg = _uiState.value.llmConfig
                 val ok = withContext(Dispatchers.IO) {
-                    LlamaCppBridge.loadModel(model.filePath, cfg.contextLength, cfg.threads)
+                    LlamaCppBridge.loadModel(model.filePath, cfg.contextLength, cfg.threads, cfg.prefillThreads)
                 }
                 if (ok) {
                     container.modelRegistryStore.setActiveModel(model.id)
@@ -627,6 +654,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update { it.copy(loadingModelId = null) }
                 refreshAllState()
             }
+        }
+    }
+
+    fun applyPerformancePreset(preset: PerformancePreset) {
+        val topo = container.cpuTopology
+        val nextCfg = _uiState.value.llmConfig.copy(
+            performancePreset = preset,
+            contextLength = preset.contextLength,
+            maxTokens = preset.maxTokens,
+            threads = topo.recommendedDecodeThreads,
+            prefillThreads = topo.recommendedPrefillThreads
+        )
+        updateLlmConfig(nextCfg)
+        val loadedPath = _uiState.value.loadedGgufPath
+        if (loadedPath.isNotBlank()) {
+            val loadedModel = _uiState.value.installedModels.firstOrNull { it.filePath == loadedPath }
+            if (loadedModel != null) {
+                loadGgufModel(loadedModel)
+                _uiState.update {
+                    it.copy(statusBanner = "Applied ${preset.label} preset (ctx ${preset.contextLength}, ${nextCfg.threads}/${nextCfg.prefillThreads} threads) — reloading ${loadedModel.name}")
+                }
+                return
+            }
+        }
+        _uiState.update {
+            it.copy(statusBanner = "Applied ${preset.label} preset (ctx ${preset.contextLength}, ${nextCfg.threads}/${nextCfg.prefillThreads} threads)")
         }
     }
 

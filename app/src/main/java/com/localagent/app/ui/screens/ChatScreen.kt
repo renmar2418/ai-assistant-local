@@ -250,11 +250,12 @@ fun ChatScreen(
             }
 
             // Antigravity Thought / Tool Activity Accordion
-            if (state.toolActivity.isNotEmpty() || (state.thoughtDurationMs > 0L && !state.isRunning)) {
+            if (state.toolActivity.isNotEmpty() || (!state.isRunning && (state.thoughtDurationMs > 0L || state.lastPerfSummary.isNotBlank()))) {
                 item {
                     ToolActivityAccordion(
                         items = state.toolActivity,
                         thoughtMs = state.thoughtDurationMs,
+                        perfSummary = state.lastPerfSummary,
                         expanded = toolsAccordionExpanded || state.isRunning,
                         onToggle = { toolsAccordionExpanded = !toolsAccordionExpanded }
                     )
@@ -841,6 +842,7 @@ private fun EditorialAssistantMessage(
 private fun ToolActivityAccordion(
     items: List<ToolActivityItem>,
     thoughtMs: Long,
+    perfSummary: String,
     expanded: Boolean,
     onToggle: () -> Unit
 ) {
@@ -848,6 +850,7 @@ private fun ToolActivityAccordion(
     val ext = LocalAgentColors
     val timeLabel = if (thoughtMs > 0L) "Thought for ${"%.1f".format(thoughtMs / 1000.0)}s" else "Activity"
     val toolsLabel = if (items.isNotEmpty()) " · ${items.size} tool${if (items.size == 1) "" else "s"}" else ""
+    val perfLabel = if (perfSummary.isNotBlank()) " · $perfSummary" else ""
 
     Surface(
         color = cs.surfaceVariant.copy(alpha = 0.45f),
@@ -866,10 +869,12 @@ private fun ToolActivityAccordion(
                 Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = cs.onSurfaceVariant, modifier = Modifier.size(13.dp))
                 Spacer(Modifier.width(6.dp))
                 Text(
-                    "$timeLabel$toolsLabel",
+                    "$timeLabel$toolsLabel$perfLabel",
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Medium,
                     color = cs.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f)
                 )
                 if (items.isNotEmpty()) {

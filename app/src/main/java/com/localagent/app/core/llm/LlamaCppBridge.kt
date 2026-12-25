@@ -30,7 +30,7 @@ object LlamaCppBridge {
     external fun nativeLoadedPath(): String
     external fun nativeLoadedLoraPath(): String
     external fun nativeLastCacheStats(): String
-    external fun nativeLoadModel(modelPath: String, nCtx: Int, nThreads: Int): Boolean
+    external fun nativeLoadModel(modelPath: String, nCtx: Int, nThreads: Int, nThreadsBatch: Int): Boolean
     external fun nativeApplyLora(loraPath: String, scale: Float): Boolean
     external fun nativeClearLora()
     external fun nativeUnloadModel()
@@ -48,8 +48,8 @@ object LlamaCppBridge {
     fun loadedPath(): String = if (libraryLoaded) runCatching { nativeLoadedPath() }.getOrDefault("") else ""
     fun loadedLoraPath(): String = if (libraryLoaded) runCatching { nativeLoadedLoraPath() }.getOrDefault("") else ""
     fun lastCacheStats(): String = if (libraryLoaded) runCatching { nativeLastCacheStats() }.getOrDefault("cached=0,prefill=0") else "cached=0,prefill=0"
-    fun loadModel(modelPath: String, nCtx: Int, nThreads: Int): Boolean =
-        if (libraryLoaded) runCatching { nativeLoadModel(modelPath, nCtx, nThreads) }.getOrDefault(false) else false
+    fun loadModel(modelPath: String, nCtx: Int, nThreads: Int, nThreadsBatch: Int = nThreads): Boolean =
+        if (libraryLoaded) runCatching { nativeLoadModel(modelPath, nCtx, nThreads, nThreadsBatch) }.getOrDefault(false) else false
     fun applyLora(loraPath: String, scale: Float): Boolean =
         if (libraryLoaded) runCatching { nativeApplyLora(loraPath, scale) }.getOrDefault(false) else false
     fun clearLora() { if (libraryLoaded) runCatching { nativeClearLora() } }

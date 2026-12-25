@@ -71,16 +71,20 @@ class LlamaCppClient : LlmClient {
         if (raw.startsWith("ERROR:")) {
             throw IllegalStateException(raw)
         }
-        val (cached, prefill) = parseCacheStats(LlamaCppBridge.lastCacheStats())
+        val perf = parsePerfStats(LlamaCppBridge.lastCacheStats())
         val knownNames = request.tools.map { it.name }.toSet()
         val (cleanText, calls) = ToolSchemaParser.extractToolCalls(raw, knownNames)
         LlmResponse(
             content = cleanText,
             toolCalls = calls,
             promptTokens = TokenBudgetManager.estimateTokens(prompt),
-            completionTokens = TokenBudgetManager.estimateTokens(raw),
-            cachedTokens = cached,
-            prefillTokens = prefill,
+            completionTokens = if (perf.genTokens > 0) perf.genTokens else TokenBudgetManager.estimateTokens(raw),
+            cachedTokens = perf.cachedTokens,
+            prefillTokens = perf.prefillTokens,
+            prefillMs = perf.prefillMs,
+            decodeMs = perf.genMs,
+            tokensPerSec = perf.tokensPerSec,
+            kvMode = perf.kvMode,
             latencyMs = System.currentTimeMillis() - start,
             providerName = "llama.cpp (${LlamaCppBridge.loadedPath().substringAfterLast('/')})"
         )
@@ -119,7 +123,7 @@ class LlamaCppClient : LlmClient {
         if (raw.startsWith("ERROR:")) {
             throw IllegalStateException(raw)
         }
-        val (cached, prefill) = parseCacheStats(LlamaCppBridge.lastCacheStats())
+        val perf = parsePerfStats(LlamaCppBridge.lastCacheStats())
         val knownNames = request.tools.map { it.name }.toSet()
         val (cleanText, calls) = ToolSchemaParser.extractToolCalls(raw, knownNames)
         send(
@@ -129,9 +133,13 @@ class LlamaCppClient : LlmClient {
                     content = cleanText,
                     toolCalls = calls,
                     promptTokens = TokenBudgetManager.estimateTokens(prompt),
-                    completionTokens = TokenBudgetManager.estimateTokens(raw),
-                    cachedTokens = cached,
-                    prefillTokens = prefill,
+                    completionTokens = if (perf.genTokens > 0) perf.genTokens else TokenBudgetManager.estimateTokens(raw),
+                    cachedTokens = perf.cachedTokens,
+                    prefillTokens = perf.prefillTokens,
+                    prefillMs = perf.prefillMs,
+                    decodeMs = perf.genMs,
+                    tokensPerSec = perf.tokensPerSec,
+                    kvMode = perf.kvMode,
                     latencyMs = System.currentTimeMillis() - start,
                     providerName = "llama.cpp"
                 )
@@ -154,11 +162,39 @@ class LlamaCppClient : LlmClient {
         }
     }
 
+    data class NativePerfStats(
+        val cachedTokens: Int = 0,
+        val prefillTokens: Int = 0,
+        val prefillMs: Long = 0L,
+        val genTokens: Int = 0,
+        val genMs: Long = 0L,
+        val tokensPerSec: Double = 0.0,
+        val kvMode: String = ""
+    )
+
     companion object {
-        fun parseCacheStats(stats: String): Pair<Int, Int> {
+        fun parsePerfStats(stats: String): NativePerfStats {
             val cached = Regex("cached=(\\d+)").find(stats)?.groupValues?.get(1)?.toIntOrNull() ?: 0
             val prefill = Regex("prefill=(\\d+)").find(stats)?.groupValues?.get(1)?.toIntOrNull() ?: 0
-            return cached to prefill
+            val prefillMs = Regex("prefill_ms=(\\d+)").find(stats)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+            val genTokens = Regex("gen_tokens=(\\d+)").find(stats)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+            val genMs = Regex("gen_ms=(\\d+)").find(stats)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+            val tps = Regex("tps=([0-9.]+)").find(stats)?.groupValues?.get(1)?.toDoubleOrNull() ?: 0.0
+            val kv = Regex("kv=([a-zA-Z0-9_]+)").find(stats)?.groupValues?.get(1).orEmpty()
+            return NativePerfStats(
+                cachedTokens = cached,
+                prefillTokens = prefill,
+                prefillMs = prefillMs,
+                genTokens = genTokens,
+                genMs = genMs,
+                tokensPerSec = tps,
+                kvMode = kv
+            )
+        }
+
+        fun parseCacheStats(stats: String): Pair<Int, Int> {
+            val p = parsePerfStats(stats)
+            return p.cachedTokens to p.prefillTokens
         }
 
         /**

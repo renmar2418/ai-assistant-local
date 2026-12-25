@@ -19,6 +19,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.localagent.app.core.llm.PerformancePreset
 import com.localagent.app.core.model.ModelProviderType
 import com.localagent.app.ui.MainUiState
 import com.localagent.app.ui.MainViewModel
@@ -187,6 +188,41 @@ fun ModelsScreen(state: MainUiState, vm: MainViewModel) {
                                 Icon(Icons.Default.Link, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(6.dp))
                                 Text("Direct URL", fontSize = 12.sp)
+                            }
+                        }
+                    }
+
+                    // Speed Preset Card (ARMv8.2 SIMD · Flash Attn · Q8 KV)
+                    item {
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = cs.surface),
+                            modifier = Modifier.fillMaxWidth().border(0.75.dp, ext.hairline, RoundedCornerShape(14.dp))
+                        ) {
+                            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text("Speed Preset", style = MaterialTheme.typography.titleMedium, color = cs.onSurface, modifier = Modifier.weight(1f))
+                                    Text(
+                                        "ARMv8.2 SIMD · Flash Attn · Q8 KV",
+                                        fontSize = 10.sp,
+                                        color = ext.success,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    PerformancePreset.entries.forEach { preset ->
+                                        FilterChip(
+                                            selected = state.llmConfig.performancePreset == preset,
+                                            onClick = { vm.applyPerformancePreset(preset) },
+                                            label = { Text(preset.label, fontSize = 12.sp) },
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                    }
+                                }
+                                Text(
+                                    "${state.llmConfig.threads} decode / ${state.llmConfig.prefillThreads} prefill threads · ctx ${state.llmConfig.contextLength}",
+                                    fontSize = 11.sp,
+                                    color = cs.onSurfaceVariant
+                                )
                             }
                         }
                     }
@@ -383,13 +419,32 @@ fun ModelsScreen(state: MainUiState, vm: MainViewModel) {
                         ) {
                             Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Column(modifier = Modifier.weight(1f)) {
+                                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                         Text("${entry.displayName} (${entry.quant})", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = cs.onSurface)
-                                        Text(
-                                            "${entry.approxSizeGb} GB · Rec ${entry.recommendedRamGb}GB+ RAM",
-                                            fontSize = 11.sp,
-                                            color = if (ramWarn) ext.warning else ext.success
-                                        )
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            Text(
+                                                "${entry.approxSizeGb} GB · Rec ${entry.recommendedRamGb}GB+ RAM",
+                                                fontSize = 11.sp,
+                                                color = if (ramWarn) ext.warning else ext.success
+                                            )
+                                            if ("Fast on Phone" in entry.tags) {
+                                                Surface(
+                                                    color = ext.success.copy(alpha = 0.14f),
+                                                    shape = RoundedCornerShape(8.dp)
+                                                ) {
+                                                    Text(
+                                                        "Fast on Phone",
+                                                        fontSize = 10.sp,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        color = ext.success,
+                                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                                    )
+                                                }
+                                            }
+                                        }
                                     }
                                     when {
                                         isInstalled -> {
@@ -489,10 +544,17 @@ fun ModelsScreen(state: MainUiState, vm: MainViewModel) {
                                     valueRange = 1024f..8192f,
                                     steps = 6
                                 )
-                                Text("CPU Threads: ${state.llmConfig.threads}", fontSize = 12.sp, color = cs.onSurfaceVariant)
+                                Text("Decode Threads: ${state.llmConfig.threads}", fontSize = 12.sp, color = cs.onSurfaceVariant)
                                 Slider(
                                     value = state.llmConfig.threads.toFloat(),
                                     onValueChange = { vm.updateLlmConfig(state.llmConfig.copy(threads = it.toInt())) },
+                                    valueRange = 1f..8f,
+                                    steps = 6
+                                )
+                                Text("Prefill Threads: ${state.llmConfig.prefillThreads}", fontSize = 12.sp, color = cs.onSurfaceVariant)
+                                Slider(
+                                    value = state.llmConfig.prefillThreads.toFloat(),
+                                    onValueChange = { vm.updateLlmConfig(state.llmConfig.copy(prefillThreads = it.toInt())) },
                                     valueRange = 1f..8f,
                                     steps = 6
                                 )

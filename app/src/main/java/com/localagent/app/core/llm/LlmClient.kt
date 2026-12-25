@@ -15,8 +15,10 @@ data class LlmConfig(
     val modelName: String = "local-gguf",
     val temperature: Float = 0.2f,
     val maxTokens: Int = 768,
-    val contextLength: Int = 4096,
+    val contextLength: Int = 2048,
     val threads: Int = 4,
+    val prefillThreads: Int = 6,
+    val performancePreset: PerformancePreset = PerformancePreset.BALANCED,
     val promptCacheEnabled: Boolean = true
 )
 
@@ -34,6 +36,10 @@ data class LlmResponse(
     val completionTokens: Int = 0,
     val cachedTokens: Int = 0,
     val prefillTokens: Int = 0,
+    val prefillMs: Long = 0L,
+    val decodeMs: Long = 0L,
+    val tokensPerSec: Double = 0.0,
+    val kvMode: String = "",
     val latencyMs: Long = 0L,
     val providerName: String = "unknown"
 )

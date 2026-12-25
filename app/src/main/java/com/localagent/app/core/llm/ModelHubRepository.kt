@@ -79,7 +79,7 @@ class ModelHubRepository(
             fileName = "google_gemma-3-1b-it-Q4_K_M.gguf",
             downloadUrl = "https://huggingface.co/bartowski/google_gemma-3-1b-it-GGUF/resolve/main/google_gemma-3-1b-it-Q4_K_M.gguf",
             description = "Fast, lightweight Google Gemma 3 ideal for everyday phone RAM.",
-            tags = listOf("Fast", "Low RAM", "Chat")
+            tags = listOf("Fast on Phone", "Fast", "Low RAM", "Chat")
         ),
         ModelCatalogEntry(
             id = "qwen2.5-1.5b-instruct-q4km",
@@ -93,7 +93,7 @@ class ModelHubRepository(
             fileName = "qwen2.5-1.5b-instruct-q4_k_m.gguf",
             downloadUrl = "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_k_m.gguf",
             description = "Great tool-calling accuracy and JSON output for its tiny size.",
-            tags = listOf("Tools", "Low RAM", "Fast")
+            tags = listOf("Fast on Phone", "Tools", "Low RAM", "Fast")
         ),
         ModelCatalogEntry(
             id = "qwen2.5-3b-instruct-q4km",
@@ -107,7 +107,7 @@ class ModelHubRepository(
             fileName = "qwen2.5-3b-instruct-q4_k_m.gguf",
             downloadUrl = "https://huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF/resolve/main/qwen2.5-3b-instruct-q4_k_m.gguf",
             description = "Balanced agentic reasoning, coding, and structured tool calling.",
-            tags = listOf("Recommended", "Agent", "Coding")
+            tags = listOf("Fast on Phone", "Recommended", "Agent", "Coding")
         ),
         ModelCatalogEntry(
             id = "llama-3.2-3b-instruct-q4km",
@@ -121,7 +121,7 @@ class ModelHubRepository(
             fileName = "Llama-3.2-3B-Instruct-Q4_K_M.gguf",
             downloadUrl = "https://huggingface.co/bartowski/Llama-3.2-3B-Instruct-GGUF/resolve/main/Llama-3.2-3B-Instruct-Q4_K_M.gguf",
             description = "Meta's strong mobile-sized assistant with long instruction support.",
-            tags = listOf("Balanced", "General")
+            tags = listOf("Fast on Phone", "Balanced", "General")
         ),
         ModelCatalogEntry(
             id = "phi-4-mini-instruct-q4km",

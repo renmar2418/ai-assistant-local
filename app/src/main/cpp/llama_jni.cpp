@@ -2,6 +2,7 @@
 #include <android/log.h>
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <mutex>
 #include <string>
@@ -37,9 +38,11 @@ llama_context* g_ctx = nullptr;
 const llama_vocab* g_vocab = nullptr;
 llama_adapter_lora* g_lora = nullptr;
 std::vector<llama_token> g_cached_tokens;
-int g_n_ctx = 4096;
+int g_n_ctx = 2048;
 int g_n_batch = 512;
 int g_n_threads = 4;
+int g_n_threads_batch = 6;
+std::string g_kv_mode = "f16_auto";
 
 void clear_kv_locked() {
     if (g_ctx != nullptr) {
@@ -127,7 +130,8 @@ Java_com_localagent_app_core_llm_LlamaCppBridge_nativeLoadModel(
     jobject,
     jstring modelPath,
     jint nCtx,
-    jint nThreads
+    jint nThreads,
+    jint nThreadsBatch
 ) {
 #if HAVE_LLAMA_CPP
     const char* pathChars = env->GetStringUTFChars(modelPath, nullptr);
@@ -145,6 +149,8 @@ Java_com_localagent_app_core_llm_LlamaCppBridge_nativeLoadModel(
     }
 
     llama_model_params mparams = llama_model_default_params();
+    mparams.use_mmap = true;
+    mparams.use_mlock = false;
     g_model = llama_model_load_from_file(path.c_str(), mparams);
     if (!g_model) {
         LOGE("Failed to load model: %s", path.c_str());
@@ -155,15 +161,29 @@ Java_com_localagent_app_core_llm_LlamaCppBridge_nativeLoadModel(
     g_n_ctx = nCtx > 512 ? nCtx : 2048;
     g_n_batch = std::min(512, g_n_ctx);
     g_n_threads = nThreads > 0 ? nThreads : 4;
+    g_n_threads_batch = nThreadsBatch > 0 ? nThreadsBatch : std::max(g_n_threads, 6);
 
     llama_context_params cparams = llama_context_default_params();
     cparams.n_ctx = static_cast<uint32_t>(g_n_ctx);
     cparams.n_batch = static_cast<uint32_t>(g_n_batch);
     cparams.n_ubatch = static_cast<uint32_t>(g_n_batch);
     cparams.n_threads = g_n_threads;
-    cparams.n_threads_batch = g_n_threads;
+    cparams.n_threads_batch = g_n_threads_batch;
 
+    // Prefer Flash Attention + Q8_0 KV cache to cut mobile RAM bandwidth
+    cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    cparams.type_k = GGML_TYPE_Q8_0;
+    cparams.type_v = GGML_TYPE_Q8_0;
     g_ctx = llama_init_from_model(g_model, cparams);
+    g_kv_mode = "q8_fa";
+    if (!g_ctx) {
+        LOGI("Q8_0 KV + Flash Attention unsupported by model; falling back to F16 + Auto FA");
+        cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
+        cparams.type_k = GGML_TYPE_F16;
+        cparams.type_v = GGML_TYPE_F16;
+        g_ctx = llama_init_from_model(g_model, cparams);
+        g_kv_mode = "f16_auto";
+    }
     if (!g_ctx) {
         LOGE("Failed to create llama context for: %s", path.c_str());
         free_locked();
@@ -172,13 +192,15 @@ Java_com_localagent_app_core_llm_LlamaCppBridge_nativeLoadModel(
 
     g_loaded_path = path;
     g_cached_tokens.clear();
-    LOGI("Loaded GGUF model: %s (ctx=%d, batch=%d, threads=%d)", path.c_str(), g_n_ctx, g_n_batch, g_n_threads);
+    LOGI("Loaded GGUF model: %s (ctx=%d, batch=%d, threads=%d, threads_batch=%d, kv=%s)",
+         path.c_str(), g_n_ctx, g_n_batch, g_n_threads, g_n_threads_batch, g_kv_mode.c_str());
     return JNI_TRUE;
 #else
     (void)env;
     (void)modelPath;
     (void)nCtx;
     (void)nThreads;
+    (void)nThreadsBatch;
     LOGI("nativeLoadModel called but compiled without llama.cpp backend (HAVE_LLAMA_CPP=0)");
     return JNI_FALSE;
 #endif
@@ -342,10 +364,12 @@ Java_com_localagent_app_core_llm_LlamaCppBridge_nativeGenerateBytes(
     }
 
     const int prefill_count = n_tokens - common;
-    char statsBuf[96];
-    std::snprintf(statsBuf, sizeof(statsBuf), "cached=%d,prefill=%d", common, prefill_count);
+    char statsBuf[160];
+    std::snprintf(statsBuf, sizeof(statsBuf), "cached=%d,prefill=%d,kv=%s", common, prefill_count, g_kv_mode.c_str());
     g_last_cache_stats = statsBuf;
-    LOGI("Prefill starting: total=%d, cached=%d, prefill=%d, batch=%d", n_tokens, common, prefill_count, g_n_batch);
+    LOGI("Prefill starting: total=%d, cached=%d, prefill=%d, batch=%d, kv=%s", n_tokens, common, prefill_count, g_n_batch, g_kv_mode.c_str());
+
+    const auto prefill_start = std::chrono::steady_clock::now();
 
     // Chunked prompt prefill respecting g_n_batch (fixes llama_decode failed on prompt!)
     for (int pos = common; pos < n_tokens; pos += g_n_batch) {
@@ -369,6 +393,10 @@ Java_com_localagent_app_core_llm_LlamaCppBridge_nativeGenerateBytes(
         }
     }
 
+    const long long prefill_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - prefill_start
+    ).count();
+
     // Track cached tokens for next turn
     g_cached_tokens = tokens;
 
@@ -389,6 +417,8 @@ Java_com_localagent_app_core_llm_LlamaCppBridge_nativeGenerateBytes(
     std::string output;
     const int limit = maxTokens > 0 ? maxTokens : 512;
     char buf[256];
+    int gen_tokens = 0;
+    const auto gen_start = std::chrono::steady_clock::now();
 
     for (int i = 0; i < limit; ++i) {
         if (g_cancel.load()) break;
@@ -396,6 +426,7 @@ Java_com_localagent_app_core_llm_LlamaCppBridge_nativeGenerateBytes(
 
         llama_token next = llama_sampler_sample(smpl, g_ctx, -1);
         if (llama_vocab_is_eog(g_vocab, next)) break;
+        ++gen_tokens;
 
         // special=false avoids emitting raw control tags into user-facing text
         int n = llama_token_to_piece(g_vocab, next, buf, sizeof(buf), 0, false);
@@ -430,6 +461,20 @@ Java_com_localagent_app_core_llm_LlamaCppBridge_nativeGenerateBytes(
         }
         g_cached_tokens.push_back(next);
     }
+
+    const long long gen_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - gen_start
+    ).count();
+    const double tps = (gen_ms > 0 && gen_tokens > 0)
+        ? (static_cast<double>(gen_tokens) * 1000.0 / static_cast<double>(gen_ms))
+        : 0.0;
+    std::snprintf(
+        statsBuf, sizeof(statsBuf),
+        "cached=%d,prefill=%d,prefill_ms=%lld,gen_tokens=%d,gen_ms=%lld,tps=%.2f,kv=%s",
+        common, prefill_count, prefill_ms, gen_tokens, gen_ms, tps, g_kv_mode.c_str()
+    );
+    g_last_cache_stats = statsBuf;
+    LOGI("Generation done: %s", statsBuf);
 
     llama_sampler_free(smpl);
     return to_jbytes(env, output);

@@ -267,6 +267,9 @@ class AgentGraphEngine(
                             "completion_tokens" to resp.completionTokens.toString(),
                             "cached_tokens" to resp.cachedTokens.toString(),
                             "prefill_tokens" to resp.prefillTokens.toString(),
+                            "prefill_ms" to resp.prefillMs.toString(),
+                            "tokens_per_sec" to String.format(java.util.Locale.US, "%.1f", resp.tokensPerSec),
+                            "kv_mode" to resp.kvMode,
                             "tools_attached" to selectedTools.size.toString(),
                             "rag_docs" to ragPack.docCount.toString(),
                             "tool_calls" to resp.toolCalls.size.toString()

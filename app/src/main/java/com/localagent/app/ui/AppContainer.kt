@@ -101,10 +101,17 @@ class AppContainer(val context: Context) {
     val openAiCompatibleClient = OpenAiCompatibleClient()
     val mockLlmClient = MockLlmClient()
 
+    val cpuTopology: CpuTopology = DevicePerfTuner.detectAndroidCpuTopology()
+
     @Volatile
     var currentLlmConfig: LlmConfig = LlmConfig(
         providerType = ModelProviderType.MOCK,
-        modelName = "mock-offline-agent"
+        modelName = "mock-offline-agent",
+        maxTokens = PerformancePreset.BALANCED.maxTokens,
+        contextLength = PerformancePreset.BALANCED.contextLength,
+        threads = cpuTopology.recommendedDecodeThreads,
+        prefillThreads = cpuTopology.recommendedPrefillThreads,
+        performancePreset = PerformancePreset.BALANCED
     )
 
     fun activeLlmClient(): LlmClient {
