@@ -149,8 +149,7 @@ Java_com_localagent_app_core_llm_LlamaCppBridge_nativeLoadModel(
     }
 
     llama_model_params mparams = llama_model_default_params();
-    mparams.use_mmap = true;
-    mparams.use_mlock = false;
+    mparams.load_mode = LLAMA_LOAD_MODE_MMAP;
     g_model = llama_model_load_from_file(path.c_str(), mparams);
     if (!g_model) {
         LOGE("Failed to load model: %s", path.c_str());

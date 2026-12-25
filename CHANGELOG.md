@@ -9,7 +9,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 ### Added
 - **On-Device Native Speed Boost (ARMv8.2 SIMD + Flash Attention + Q8_0 KV Cache):**
   - Enabled `GGML_CPU_ARM_ARCH=armv8.2-a+dotprod+fp16` (strictly guarded to `arm64-v8a` so `x86_64` Universal APK builds cleanly) plus `GGML_CPU_REPACK=ON` in `CMakeLists.txt`.
-  - Enabled `LLAMA_FLASH_ATTN_TYPE_ENABLED` with `GGML_TYPE_Q8_0` K/V cache quantization in `llama_jni.cpp` (gracefully falling back to `F16 + Auto FA` if a model architecture rejects quantized KV cache) and `use_mmap = true`.
+  - Enabled `LLAMA_FLASH_ATTN_TYPE_ENABLED` with `GGML_TYPE_Q8_0` K/V cache quantization in `llama_jni.cpp` (gracefully falling back to `F16 + Auto FA` if a model architecture rejects quantized KV cache) and `load_mode = LLAMA_LOAD_MODE_MMAP`.
 - **Auto Big-Core CPU Topology & Split Prefill/Decode Threads (`DevicePerfTuner.kt`):** Detects mobile big.LITTLE core frequencies to assign performance cores to token decode (`n_threads`) and all-minus-one cores to prompt prefill (`n_threads_batch`). Added a `Prefill Threads` slider in **Models → Providers**.
 - **Performance Presets (`Fast / Balanced / Quality`):** Defaults to **Balanced** (`n_ctx = 2048`, `maxTokens = 768`, auto big-core threads) with one-tap preset switching in **Models → Installed** that seamlessly reloads the active `.gguf` model.
 - **Live Speed Telemetry in Chat & Traces:** Measures native `prefill_ms`, `gen_tokens`, `gen_ms`, `tokens_per_sec`, and `kv_mode`, surfacing live `tok/s · prefill ms · cache` metrics right inside the Chat `Thought` accordion and OpenTelemetry spans.
