@@ -152,4 +152,70 @@ class CloudHubAndFailoverTest {
         val offlineResp = offlineFailover.generate(req)
         assertEquals("Offline GGUF reply", offlineResp.content)
     }
+
+    @Test
+    fun normalizesMisconfiguredBaseUrlsSortsFreeModelsFirstAndRejectsHtmlCleanly() = runTest {
+        assertEquals("https://openrouter.ai/api/v1", OpenAiCompatibleClient.normalizeBaseUrl("https://openrouter.ai"))
+        assertEquals("https://openrouter.ai/api/v1", OpenAiCompatibleClient.normalizeBaseUrl("https://openrouter.ai/v1"))
+        assertEquals("https://openrouter.ai/api/v1", OpenAiCompatibleClient.normalizeBaseUrl("https://openrouter.ai/api/v1/chat/completions"))
+        assertEquals("https://openrouter.ai/api/v1", OpenAiCompatibleClient.normalizeBaseUrl("https://openrouter.ai/nvidia/nemotron-3-ultra-550b-a55b:free"))
+        assertEquals("https://api.groq.com/openai/v1", OpenAiCompatibleClient.normalizeBaseUrl("https://api.groq.com"))
+        assertEquals("https://generativelanguage.googleapis.com/v1beta/openai", OpenAiCompatibleClient.normalizeBaseUrl("https://generativelanguage.googleapis.com"))
+
+        val server = MockWebServer()
+        server.start()
+        try {
+            val client = OpenAiCompatibleClient()
+            val base = server.url("/v1").toString().trimEnd('/')
+
+            // 1) HTML HTTP 200 yields clear diagnostic error (never raw JsonDecodingException)
+            server.enqueue(
+                MockResponse()
+                    .setResponseCode(200)
+                    .setHeader("Content-Type", "text/html; charset=utf-8")
+                    .setBody("<!DOCTYPE html><html data-dpl-id=\"dpl_5dk\"><body>Not an API</body></html>")
+            )
+            val htmlErr = runCatching {
+                client.generate(
+                    LlmRequest(
+                        messages = listOf(ChatMessage("u", ChatRole.USER, "hi")),
+                        config = LlmConfig(ModelProviderType.OPENAI_COMPATIBLE, baseUrl = base, modelName = "test")
+                    )
+                )
+            }.exceptionOrNull()
+            assertNotNull(htmlErr)
+            assertTrue("Expected clear HTML error message, got: ${htmlErr!!.message}", htmlErr.message!!.contains("returned HTML instead of JSON"))
+
+            // 2) Inline SSE error JSON triggers HTTP 429 error cleanly (so FailoverLlmClient rotates!)
+            server.enqueue(
+                MockResponse()
+                    .setResponseCode(200)
+                    .setHeader("Content-Type", "text/event-stream")
+                    .setBody("data: {\"error\":{\"message\":\"Provider rate limited\",\"code\":429}}\n\n")
+            )
+            val sseErr = runCatching {
+                client.streamGenerate(
+                    LlmRequest(
+                        messages = listOf(ChatMessage("u", ChatRole.USER, "hi")),
+                        config = LlmConfig(ModelProviderType.OPENAI_COMPATIBLE, baseUrl = base, modelName = "nvidia/nemotron-3-ultra-550b-a55b:free")
+                    )
+                ).toList()
+            }.exceptionOrNull()
+            assertNotNull(sseErr)
+            assertTrue("SSE inline 429 must be detected as rate limit", FailoverLlmClient.isRateLimitError(sseErr))
+
+            // 3) fetchAvailableModels sorts openrouter/free & :free models FIRST before paid models
+            server.enqueue(
+                MockResponse()
+                    .setResponseCode(200)
+                    .setBody("""{"data":[{"id":"anthropic/claude-sonnet"},{"id":"nvidia/nemotron-3-ultra-550b-a55b:free"},{"id":"openrouter/free"}]}""")
+            )
+            val sorted = client.fetchAvailableModels(base, "k").getOrThrow()
+            assertEquals("openrouter/free", sorted[0])
+            assertEquals("nvidia/nemotron-3-ultra-550b-a55b:free", sorted[1])
+            assertEquals("anthropic/claude-sonnet", sorted[2])
+        } finally {
+            server.shutdown()
+        }
+    }
 }

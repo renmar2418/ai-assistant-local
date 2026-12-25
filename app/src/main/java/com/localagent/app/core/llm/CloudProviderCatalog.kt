@@ -81,21 +81,22 @@ object CloudProviderCatalog {
             id = "openrouter",
             displayName = "OpenRouter (:free)",
             shortName = "OpenRouter",
-            badge = "Free · 20+ Models",
+            badge = "Free · Live :free Models",
             baseUrl = "https://openrouter.ai/api/v1",
-            defaultModel = "meta-llama/llama-3.3-70b-instruct:free",
+            defaultModel = "openrouter/free",
             suggestedModels = listOf(
-                "meta-llama/llama-3.3-70b-instruct:free",
-                "deepseek/deepseek-r1-0528:free",
-                "qwen/qwen3-235b-a22b:free",
-                "google/gemma-3-27b-it:free",
-                "openrouter/free"
+                "openrouter/free",
+                "nvidia/nemotron-3-ultra-550b-a55b:free",
+                "nvidia/nemotron-3.5-lightning:free",
+                "nvidia/nemotron-3.5-super-vl:free",
+                "z-ai/glm-5.3:free",
+                "scaledown/toolcall:free"
             ),
             keySignupUrl = "https://openrouter.ai/settings/keys",
             requiresApiKey = true,
             defaultContextLength = 32768,
             defaultMaxTokens = 4096,
-            notes = "Access dozens of free models using the :free suffix or openrouter/free router."
+            notes = "Use openrouter/free for automatic free routing or tap Models to browse live :free models."
         ),
         CloudProviderPreset(
             id = "cerebras",

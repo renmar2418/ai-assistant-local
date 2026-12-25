@@ -4,6 +4,15 @@ All notable changes to **AI Assistant Local** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and uses [Semantic Versioning](https://semver.org/).
 
+## [1.2.1] - 2026-12-25
+
+### Fixed
+- **OpenRouter & Cloud Base URL Auto-Normalization (`OpenAiCompatibleClient.kt`):** Automatically normalizes misconfigured provider URLs (e.g., `https://openrouter.ai`, `https://openrouter.ai/v1`, trailing `/chat/completions`, or copied model webpage URLs → `https://openrouter.ai/api/v1`; plus Groq, Gemini, and Cerebras shortcuts) so requests never hit Vercel HTML pages (`<!DOCTYPE html>`).
+- **Clear HTML-vs-JSON Error Reporting & OpenRouter Inline SSE Errors:** Replaces raw `JsonDecodingException` on HTML pages with actionable Base URL guidance, and detects inline HTTP 200 SSE `{"error":{"code":429,...}}` frames so `FailoverLlmClient` immediately rotates to your next configured free provider.
+
+### Added
+- **Live OpenRouter `:free` Sorting & Filter (`ModelsScreen.kt`, `CloudProviderCatalog.kt`):** `GET /models` now sorts `openrouter/free` and `:free` models first, adds a **Free only** filter chip (showing up to 40 free models), and updates curated OpenRouter defaults to live free models including `openrouter/free`, `nvidia/nemotron-3-ultra-550b-a55b:free`, `nvidia/nemotron-3.5-lightning:free`, `z-ai/glm-5.3:free`, and `scaledown/toolcall:free`.
+
 ## [1.2.0] - 2026-12-25
 
 ### Added

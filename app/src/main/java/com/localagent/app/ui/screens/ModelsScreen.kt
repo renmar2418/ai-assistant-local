@@ -26,6 +26,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.localagent.app.core.llm.CloudProviderCatalog
+import com.localagent.app.core.llm.OpenAiCompatibleClient
 import com.localagent.app.core.llm.PerformancePreset
 import com.localagent.app.core.llm.SavedCloudProfile
 import com.localagent.app.core.model.ModelProviderType
@@ -58,6 +59,7 @@ fun ModelsScreen(state: MainUiState, vm: MainViewModel) {
     var apiModel by remember(selectedPresetId, savedForSelected.modelName) { mutableStateOf(savedForSelected.modelName) }
     var apiKey by remember(selectedPresetId, savedForSelected.apiKey) { mutableStateOf(savedForSelected.apiKey) }
     var showApiKey by remember { mutableStateOf(false) }
+    var openRouterFreeOnly by remember { mutableStateOf(true) }
     var enableProfileFailover by remember(selectedPresetId, savedForSelected.enabledForFailover) {
         mutableStateOf(savedForSelected.enabledForFailover)
     }
@@ -615,10 +617,34 @@ fun ModelsScreen(state: MainUiState, vm: MainViewModel) {
                                     modifier = Modifier.fillMaxWidth()
                                 )
 
-                                // Curated + Live-fetched quick model chips
-                                val modelSuggestions = remember(selectedPresetId, state.fetchedCloudModels) {
+                                // Curated + Live-fetched quick model chips (with "Free only" filter on OpenRouter!)
+                                val modelSuggestions = remember(selectedPresetId, state.fetchedCloudModels, openRouterFreeOnly) {
                                     val live = state.fetchedCloudModels[selectedPresetId].orEmpty()
-                                    (selectedPreset.suggestedModels + live).distinct().take(18)
+                                    val combined = (selectedPreset.suggestedModels + live).distinct()
+                                    val filtered = if (selectedPresetId == "openrouter" && openRouterFreeOnly) {
+                                        combined.filter { it == "openrouter/free" || it.endsWith(":free") }
+                                    } else {
+                                        combined
+                                    }
+                                    filtered.take(40)
+                                }
+                                if (selectedPresetId == "openrouter") {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        FilterChip(
+                                            selected = openRouterFreeOnly,
+                                            onClick = { openRouterFreeOnly = !openRouterFreeOnly },
+                                            label = { Text("Free only (${modelSuggestions.size})", fontSize = 11.sp) }
+                                        )
+                                        Text(
+                                            "Tap Models to refresh live :free list",
+                                            fontSize = 10.5.sp,
+                                            color = cs.onSurfaceVariant
+                                        )
+                                    }
                                 }
                                 Row(
                                     modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
@@ -658,11 +684,13 @@ fun ModelsScreen(state: MainUiState, vm: MainViewModel) {
                                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     Button(
                                         onClick = {
+                                            val cleanBase = OpenAiCompatibleClient.normalizeBaseUrl(apiBaseUrl)
+                                            apiBaseUrl = cleanBase
                                             vm.saveCloudProfile(
                                                 SavedCloudProfile(
                                                     presetId = selectedPreset.id,
                                                     displayName = selectedPreset.displayName,
-                                                    baseUrl = apiBaseUrl.trim(),
+                                                    baseUrl = cleanBase,
                                                     modelName = apiModel.trim(),
                                                     apiKey = apiKey.trim(),
                                                     contextLength = selectedPreset.defaultContextLength,
@@ -678,7 +706,11 @@ fun ModelsScreen(state: MainUiState, vm: MainViewModel) {
                                         Text("Save & Use", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                                     }
                                     OutlinedButton(
-                                        onClick = { vm.testCloudConnection(selectedPreset.id, apiBaseUrl, apiKey, apiModel) },
+                                        onClick = {
+                                            val cleanBase = OpenAiCompatibleClient.normalizeBaseUrl(apiBaseUrl)
+                                            apiBaseUrl = cleanBase
+                                            vm.testCloudConnection(selectedPreset.id, cleanBase, apiKey, apiModel)
+                                        },
                                         enabled = state.testingCloudPresetId == null,
                                         shape = RoundedCornerShape(12.dp),
                                         modifier = Modifier.weight(0.85f)
@@ -690,7 +722,11 @@ fun ModelsScreen(state: MainUiState, vm: MainViewModel) {
                                         }
                                     }
                                     OutlinedButton(
-                                        onClick = { vm.fetchCloudModels(selectedPreset.id, apiBaseUrl, apiKey) },
+                                        onClick = {
+                                            val cleanBase = OpenAiCompatibleClient.normalizeBaseUrl(apiBaseUrl)
+                                            apiBaseUrl = cleanBase
+                                            vm.fetchCloudModels(selectedPreset.id, cleanBase, apiKey)
+                                        },
                                         enabled = state.fetchingCloudModelsFor == null,
                                         shape = RoundedCornerShape(12.dp),
                                         modifier = Modifier.weight(0.95f)

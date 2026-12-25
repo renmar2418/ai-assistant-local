@@ -77,46 +77,48 @@ class OpenAiCompatibleClient(
     override suspend fun generate(request: LlmRequest): LlmResponse = withContext(Dispatchers.IO) {
         val start = System.currentTimeMillis()
         val cfg = request.config
-        val endpoint = cfg.baseUrl.trimEnd('/') + "/chat/completions"
+        val normalizedBase = normalizeBaseUrl(cfg.baseUrl)
+        val endpoint = "$normalizedBase/chat/completions"
         val compacted = TokenBudgetManager.compactMessages(request.messages, cfg.contextLength)
 
         val reqBuilder = Request.Builder()
             .url(endpoint)
             .post(buildRequestBody(request, stream = false).toRequestBody(jsonMediaType))
-        applyCommonHeaders(reqBuilder, cfg.baseUrl, cfg.apiKey)
+        applyCommonHeaders(reqBuilder, normalizedBase, cfg.apiKey)
 
         httpClient.newCall(reqBuilder.build()).execute().use { resp ->
             val rawBody = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
-                throw IllegalStateException("OpenAI-compatible endpoint HTTP ${resp.code}: ${rawBody.take(300)}")
+                throw IllegalStateException(formatHttpError(endpoint, resp.code, rawBody))
             }
-            parseNonStreamingResponse(rawBody, request, compacted, start)
+            parseNonStreamingResponse(rawBody, endpoint, request, compacted, start)
         }
     }
 
     override fun streamGenerate(request: LlmRequest): Flow<LlmStreamChunk> = channelFlow {
         val start = System.currentTimeMillis()
         val cfg = request.config
-        val endpoint = cfg.baseUrl.trimEnd('/') + "/chat/completions"
+        val normalizedBase = normalizeBaseUrl(cfg.baseUrl)
+        val endpoint = "$normalizedBase/chat/completions"
         val compacted = TokenBudgetManager.compactMessages(request.messages, cfg.contextLength)
 
         val reqBuilder = Request.Builder()
             .url(endpoint)
             .header("Accept", "text/event-stream")
             .post(buildRequestBody(request, stream = true).toRequestBody(jsonMediaType))
-        applyCommonHeaders(reqBuilder, cfg.baseUrl, cfg.apiKey)
+        applyCommonHeaders(reqBuilder, normalizedBase, cfg.apiKey)
 
         withContext(Dispatchers.IO) {
             httpClient.newCall(reqBuilder.build()).execute().use { resp ->
                 if (!resp.isSuccessful) {
                     val errBody = resp.body?.string().orEmpty()
-                    throw IllegalStateException("OpenAI-compatible endpoint HTTP ${resp.code}: ${errBody.take(300)}")
+                    throw IllegalStateException(formatHttpError(endpoint, resp.code, errBody))
                 }
                 val contentType = resp.header("Content-Type").orEmpty().lowercase()
                 if (!contentType.contains("text/event-stream")) {
-                    // Server ignored stream=true and returned normal JSON
+                    // Server ignored stream=true and returned normal JSON (or HTML on wrong URL)
                     val rawBody = resp.body?.string().orEmpty()
-                    val parsed = parseNonStreamingResponse(rawBody, request, compacted, start)
+                    val parsed = parseNonStreamingResponse(rawBody, endpoint, request, compacted, start)
                     if (parsed.thinking.isNotEmpty()) send(LlmStreamChunk(thinkingDelta = parsed.thinking))
                     if (parsed.content.isNotEmpty()) send(LlmStreamChunk(delta = parsed.content))
                     send(LlmStreamChunk(done = true, finalResponse = parsed))
@@ -139,6 +141,13 @@ class OpenAiCompatibleClient(
                     if (payload == "[DONE]" || payload.isEmpty()) break
 
                     val root = runCatching { json.parseToJsonElement(payload).jsonObject }.getOrNull() ?: continue
+                    // Handle OpenRouter/OpenAI inline SSE error frames (often sent over HTTP 200)
+                    root["error"]?.let { errElem ->
+                        val errObj = runCatching { errElem.jsonObject }.getOrNull()
+                        val code = errObj?.get("code")?.jsonPrimitive?.contentOrNull ?: "500"
+                        val msg = errObj?.get("message")?.jsonPrimitive?.contentOrNull ?: errElem.toString().take(240)
+                        throw IllegalStateException("OpenAI-compatible endpoint HTTP $code: $msg")
+                    }
                     root["usage"]?.jsonObject?.let { u ->
                         u["prompt_tokens"]?.jsonPrimitive?.intOrNull?.let { promptTokens = it }
                         u["completion_tokens"]?.jsonPrimitive?.intOrNull?.let { completionTokens = it }
@@ -241,11 +250,26 @@ class OpenAiCompatibleClient(
 
     private fun parseNonStreamingResponse(
         rawBody: String,
+        endpoint: String,
         request: LlmRequest,
         compacted: List<com.localagent.app.core.model.ChatMessage>,
         start: Long
     ): LlmResponse {
-        val root = json.parseToJsonElement(rawBody).jsonObject
+        val trimmed = rawBody.trimStart()
+        if (trimmed.startsWith("<")) {
+            throw IllegalStateException(
+                "Endpoint '$endpoint' returned HTML instead of JSON. Check your Base URL (for OpenRouter use https://openrouter.ai/api/v1) and API key."
+            )
+        }
+        val root = runCatching { json.parseToJsonElement(rawBody).jsonObject }.getOrElse { err ->
+            throw IllegalStateException("Invalid JSON from '$endpoint': ${err.message} | Preview: ${trimmed.take(140)}")
+        }
+        root["error"]?.let { errElem ->
+            val errObj = runCatching { errElem.jsonObject }.getOrNull()
+            val code = errObj?.get("code")?.jsonPrimitive?.contentOrNull ?: "500"
+            val msg = errObj?.get("message")?.jsonPrimitive?.contentOrNull ?: errElem.toString().take(240)
+            throw IllegalStateException("OpenAI-compatible endpoint HTTP $code: $msg")
+        }
         val choice = root["choices"]?.jsonArray?.firstOrNull()?.jsonObject
             ?: throw IllegalStateException("Missing choices in LLM response")
         val message = choice["message"]?.jsonObject
@@ -302,38 +326,51 @@ class OpenAiCompatibleClient(
 
     /**
      * Fetches live model IDs from any OpenAI-compatible `GET /models` endpoint (Gemini, Groq, OpenRouter, Cerebras, Ollama).
+     * Sorts `:free` models and `openrouter/free` first so free tiers are immediately visible.
      */
     suspend fun fetchAvailableModels(baseUrl: String, apiKey: String): Result<List<String>> = withContext(Dispatchers.IO) {
         runCatching {
-            val endpoint = baseUrl.trimEnd('/') + "/models"
+            val normalized = normalizeBaseUrl(baseUrl)
+            val endpoint = "$normalized/models"
             val reqBuilder = Request.Builder().url(endpoint).get()
-            applyCommonHeaders(reqBuilder, baseUrl, apiKey)
+            applyCommonHeaders(reqBuilder, normalized, apiKey)
             httpClient.newCall(reqBuilder.build()).execute().use { resp ->
                 val raw = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
-                    error("HTTP ${resp.code}: ${raw.take(220)}")
+                    error(formatHttpError(endpoint, resp.code, raw))
+                }
+                if (raw.trimStart().startsWith("<")) {
+                    error("Endpoint '$endpoint' returned HTML instead of JSON. Check Base URL (e.g. https://openrouter.ai/api/v1).")
                 }
                 val root = json.parseToJsonElement(raw).jsonObject
                 val dataArr = root["data"]?.jsonArray ?: root["models"]?.jsonArray ?: JsonArray(emptyList())
                 dataArr.mapNotNull { elem ->
                     elem.jsonObject["id"]?.jsonPrimitive?.contentOrNull?.removePrefix("models/")
-                }.distinct().sorted()
+                }
+                    .distinct()
+                    .sortedWith(
+                        compareBy<String>(
+                            { if (it == "openrouter/free") 0 else if (it.endsWith(":free")) 1 else 2 },
+                            { it.lowercase() }
+                        )
+                    )
             }
         }
     }
 
     /**
-     * Verifies a cloud endpoint & API key with a quick ping, returning latency in ms and model count or reply snippet.
+     * Verifies a cloud endpoint & API key with a quick ping, returning latency in ms and model reply snippet.
      */
     suspend fun testEndpoint(baseUrl: String, apiKey: String, modelName: String): Result<String> = withContext(Dispatchers.IO) {
         val start = System.currentTimeMillis()
         runCatching {
+            val normalized = normalizeBaseUrl(baseUrl)
             val resp = generate(
                 LlmRequest(
                     messages = listOf(com.localagent.app.core.model.ChatMessage("ping", ChatRole.USER, "Reply with OK")),
                     config = LlmConfig(
                         providerType = ModelProviderType.OPENAI_COMPATIBLE,
-                        baseUrl = baseUrl.trim(),
+                        baseUrl = normalized,
                         apiKey = apiKey.trim(),
                         modelName = modelName.trim(),
                         maxTokens = 16,
@@ -347,9 +384,45 @@ class OpenAiCompatibleClient(
         }
     }
 
+    private fun formatHttpError(endpoint: String, code: Int, rawBody: String): String {
+        val trimmed = rawBody.trimStart()
+        if (trimmed.startsWith("<")) {
+            return "OpenAI-compatible endpoint HTTP $code (HTML page returned by '$endpoint'). Check Base URL (e.g. https://openrouter.ai/api/v1)."
+        }
+        return "OpenAI-compatible endpoint HTTP $code: ${trimmed.take(300)}"
+    }
+
     private class ToolCallAccumulator {
         var id: String = ""
         val name = StringBuilder()
         val args = StringBuilder()
+    }
+
+    companion object {
+        /**
+         * Auto-normalizes common cloud provider Base URLs so accidentally omitting `/api/v1`
+         * or pasting `/chat/completions` or a model webpage URL never hits HTML pages.
+         */
+        fun normalizeBaseUrl(rawUrl: String): String {
+            var url = rawUrl.trim().trimEnd('/')
+            if (url.isEmpty()) return url
+            if (url.endsWith("/chat/completions", ignoreCase = true)) {
+                url = url.dropLast("/chat/completions".length).trimEnd('/')
+            } else if (url.endsWith("/models", ignoreCase = true)) {
+                url = url.dropLast("/models".length).trimEnd('/')
+            }
+            val lower = url.lowercase()
+            return when {
+                lower.startsWith("https://openrouter.ai") || lower.startsWith("http://openrouter.ai") ->
+                    "https://openrouter.ai/api/v1"
+                lower == "https://api.groq.com" || lower == "https://api.groq.com/v1" ->
+                    "https://api.groq.com/openai/v1"
+                lower == "https://generativelanguage.googleapis.com" || lower == "https://generativelanguage.googleapis.com/v1beta" ->
+                    "https://generativelanguage.googleapis.com/v1beta/openai"
+                lower == "https://api.cerebras.ai" ->
+                    "https://api.cerebras.ai/v1"
+                else -> url
+            }
+        }
     }
 }
