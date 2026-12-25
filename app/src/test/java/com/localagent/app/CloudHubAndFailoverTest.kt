@@ -1,9 +1,13 @@
 package com.localagent.app
 
+import com.localagent.app.core.graph.AgentGraphEngine
 import com.localagent.app.core.llm.*
-import com.localagent.app.core.model.ChatMessage
-import com.localagent.app.core.model.ChatRole
-import com.localagent.app.core.model.ModelProviderType
+import com.localagent.app.core.model.*
+import com.localagent.app.core.storage.InMemoryCheckpointStore
+import com.localagent.app.core.storage.InMemoryTraceStore
+import com.localagent.app.core.tools.FileAccessManager
+import com.localagent.app.core.tools.ToolRegistry
+import com.localagent.app.core.tools.createFileTools
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.toList
@@ -14,7 +18,9 @@ import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.Assert.*
 import org.junit.Test
+import java.io.File
 import java.io.IOException
+import java.nio.file.Files
 
 class CloudHubAndFailoverTest {
 
@@ -216,6 +222,111 @@ class CloudHubAndFailoverTest {
             assertEquals("anthropic/claude-sonnet", sorted[2])
         } finally {
             server.shutdown()
+        }
+    }
+
+    @Test
+    fun detectsCloudProviderFromApiKeyPrefixAndFailsOverOnUpstream404() = runTest {
+        assertEquals("openrouter", CloudProviderCatalog.detectFromApiKey("sk-or-v1-abc123456")?.id)
+        assertEquals("gemini", CloudProviderCatalog.detectFromApiKey("AIzaSyD-1234567890")?.id)
+        assertEquals("groq", CloudProviderCatalog.detectFromApiKey("gsk_abcdef123456")?.id)
+        assertEquals("cerebras", CloudProviderCatalog.detectFromApiKey("csk-abcdef123456")?.id)
+        assertEquals("github", CloudProviderCatalog.detectFromApiKey("ghp_1234567890")?.id)
+        assertEquals("github", CloudProviderCatalog.detectFromApiKey("github_pat_1234567890")?.id)
+        assertEquals("nvidia", CloudProviderCatalog.detectFromApiKey("nvapi-1234567890")?.id)
+        assertEquals("openai", CloudProviderCatalog.detectFromApiKey("sk-proj-1234567890")?.id)
+        assertNull(CloudProviderCatalog.detectFromApiKey("custom-unknown-token"))
+
+        // Upstream Nvidia HTTP 404 "Provider returned error" triggers same-key openrouter/free failover!
+        val nvidia404 = object : LlmClient {
+            override val providerType = ModelProviderType.OPENAI_COMPATIBLE
+            override suspend fun generate(request: LlmRequest): LlmResponse {
+                throw IllegalStateException("""OpenAI-compatible endpoint HTTP 404: {"error":{"message":"Provider returned error","code":404,"metadata":{"provider_name":"Nvidia"}}}""")
+            }
+        }
+        val openRouterAuto = MockLlmClient { LlmResponse("Recovered via openrouter/free") }
+        val failover = FailoverLlmClient(
+            primaryClient = nvidia404,
+            fallbackCandidatesProvider = {
+                listOf(
+                    FailoverCandidate(
+                        id = "openrouter_fallback_openrouter/free",
+                        label = "OpenRouter (openrouter/free)",
+                        client = openRouterAuto,
+                        config = LlmConfig(ModelProviderType.OPENAI_COMPATIBLE, "https://openrouter.ai/api/v1", "sk-or-v1-test", "openrouter/free")
+                    )
+                )
+            }
+        )
+        val resp = failover.generate(
+            LlmRequest(
+                messages = listOf(ChatMessage("u", ChatRole.USER, "hello")),
+                config = LlmConfig(ModelProviderType.OPENAI_COMPATIBLE, "https://openrouter.ai/api/v1", "sk-or-v1-test", "nvidia/nemotron-3-ultra-550b-a55b:free")
+            )
+        )
+        assertEquals("Recovered via openrouter/free", resp.content)
+    }
+
+    @Test
+    fun fullHarnessRewindRestoresEditedAndDeletesNewlyCreatedFilesAndExportsMarkdown() = runTest {
+        val ws = Files.createTempDirectory("la_rewind_").toFile()
+        try {
+            val existingFile = File(ws, "notes.txt").apply { writeText("ORIGINAL_CONTENT", Charsets.UTF_8) }
+            val fm = FileAccessManager(null, ws)
+            val registry = ToolRegistry().apply { registerAll(createFileTools(fm)) }
+            val cpStore = InMemoryCheckpointStore()
+            val traceStore = InMemoryTraceStore()
+
+            // Turn 1 edits notes.txt; Turn 2 creates brand_new.txt
+            var turn = 0
+            val mock = MockLlmClient { req ->
+                val hasToolResultInLatestTurn = req.messages.lastOrNull()?.role == ChatRole.TOOL
+                if (hasToolResultInLatestTurn) {
+                    LlmResponse("Done turn $turn")
+                } else {
+                    turn++
+                    if (turn == 1) {
+                        LlmResponse("", listOf(ToolCallRequest("tc-edit", "file_edit", """{"path":"notes.txt","target":"ORIGINAL_CONTENT","replacement":"MODIFIED_V2"}""", "k1")))
+                    } else {
+                        LlmResponse("", listOf(ToolCallRequest("tc-new", "file_write", """{"path":"brand_new.txt","content":"hello"}""", "k2")))
+                    }
+                }
+            }
+
+            val engine = AgentGraphEngine({ mock }, { LlmConfig(ModelProviderType.MOCK) }, registry, cpStore, traceStore, workspaceDir = ws, fileAccessManager = fm)
+            val policy = PermissionPolicy(mode = PermissionMode.UNRESTRICTED)
+
+            engine.startRun("t-rw", "Edit notes.txt", policy).toList()
+            assertEquals("MODIFIED_V2", existingFile.readText())
+
+            engine.startRun("t-rw", "Create brand_new.txt", policy).toList()
+            val createdFile = File(ws, "brand_new.txt")
+            assertTrue(createdFile.exists())
+
+            val latest = engine.getLatestState("t-rw")!!
+            val userMsgs = latest.messages.filter { it.role == ChatRole.USER }
+            assertEquals(2, userMsgs.size)
+
+            // Verify Markdown export includes both turns
+            val md = AgentGraphEngine.exportMessagesAsMarkdown("Rewind Test", latest.messages)
+            assertTrue(md.contains("# Rewind Test"))
+            assertTrue(md.contains("Edit notes.txt"))
+            assertTrue(md.contains("Create brand_new.txt"))
+
+            // Rewind Turn 2 with restoreFiles=true -> brand_new.txt is deleted, notes.txt remains MODIFIED_V2
+            assertEquals(listOf("brand_new.txt"), engine.getRollbackFilesFromMessage("t-rw", userMsgs[1].id))
+            val rw2 = engine.rewindToMessage("t-rw", userMsgs[1].id, restoreFiles = true)!!
+            assertFalse("Newly created file should be removed on rewind", createdFile.exists())
+            assertEquals("MODIFIED_V2", existingFile.readText())
+            assertTrue("brand_new.txt" in rw2.restoredFiles)
+
+            // Rewind Turn 1 with restoreFiles=true -> notes.txt is restored back to ORIGINAL_CONTENT!
+            val rw1 = engine.rewindToMessage("t-rw", userMsgs[0].id, restoreFiles = true)!!
+            assertEquals("ORIGINAL_CONTENT", existingFile.readText())
+            assertTrue(rw1.newState.messages.isEmpty())
+            assertTrue("notes.txt" in rw1.restoredFiles)
+        } finally {
+            ws.deleteRecursively()
         }
     }
 }

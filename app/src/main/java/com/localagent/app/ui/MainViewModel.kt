@@ -44,6 +44,8 @@ data class MainUiState(
     val pendingQuestion: PendingUserQuestion? = null,
     val resumableThreads: List<CheckpointRecord> = emptyList(),
     val allThreads: List<CheckpointRecord> = emptyList(),
+    val threadMetadata: Map<String, ThreadMetadata> = emptyMap(),
+    val quickConnecting: Boolean = false,
     val streamingText: String = "",
     val streamingThinking: String = "",
     val draftingToolName: String? = null,
@@ -162,7 +164,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 themePreference = container.getThemePreference(),
                 resumableThreads = container.graphEngine.listThreads()
                     .filter { cp -> cp.status == GraphRunStatus.WAITING_APPROVAL || cp.status == GraphRunStatus.RUNNING },
-                allThreads = container.graphEngine.listThreads().take(30)
+                threadMetadata = container.listThreadMetadata(),
+                allThreads = run {
+                    val meta = container.listThreadMetadata()
+                    container.graphEngine.listThreads()
+                        .sortedWith(
+                            compareByDescending<CheckpointRecord> { meta[it.threadId]?.pinned == true }
+                                .thenByDescending { it.updatedAtMs }
+                        )
+                        .take(50)
+                }
             )
         }
     }
@@ -349,6 +360,167 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         AgentRuntimeService.startOrUpdate(getApplication(), "Thinking...")
         runJob = viewModelScope.launch {
             collectGraphEvents(flow)
+        }
+    }
+
+    // --- Conversation Management, Rewind & File Rollback ---
+    fun getRollbackFilesForMessage(messageId: String): List<String> =
+        container.graphEngine.getRollbackFilesFromMessage(_uiState.value.threadId, messageId)
+
+    fun rewindToMessage(
+        messageId: String,
+        restoreFiles: Boolean,
+        onRemovedPrompt: ((String) -> Unit)? = null
+    ) {
+        if (_uiState.value.isRunning) stopRun()
+        val tid = _uiState.value.threadId
+        val result = container.graphEngine.rewindToMessage(tid, messageId, restoreFiles = restoreFiles)
+        if (result == null) {
+            // Fallback for unsaved in-memory messages before checkpoint
+            val cur = _uiState.value.messages
+            val idx = cur.indexOfFirst { it.id == messageId }
+            if (idx >= 0) {
+                val cut = if (cur[idx].role == ChatRole.USER) idx else cur.take(idx).indexOfLast { it.role == ChatRole.USER }.coerceAtLeast(0)
+                val removedPrompt = cur.drop(cut).firstOrNull { it.role == ChatRole.USER }?.content
+                _uiState.update { it.copy(messages = cur.take(cut), statusBanner = "Rewound conversation") }
+                if (!removedPrompt.isNullOrBlank()) onRemovedPrompt?.invoke(removedPrompt)
+            }
+            return
+        }
+        val restoredNote = if (result.restoredFiles.isNotEmpty()) {
+            " · Restored ${result.restoredFiles.size} file(s): ${result.restoredFiles.joinToString(", ")}"
+        } else ""
+        _uiState.update {
+            it.copy(
+                messages = result.newState.messages.filter { m -> m.role != ChatRole.SYSTEM },
+                currentPlan = result.newState.plan,
+                pendingApproval = null,
+                pendingQuestion = null,
+                streamingText = "",
+                streamingThinking = "",
+                draftingToolName = null,
+                activeNodeLabel = "READY",
+                statusBanner = "Rewound conversation$restoredNote"
+            )
+        }
+        refreshAllState()
+        if (!result.removedPrompt.isNullOrBlank()) {
+            onRemovedPrompt?.invoke(result.removedPrompt)
+        }
+    }
+
+    fun undoLastTurn(restoreFiles: Boolean = true) {
+        val lastUser = _uiState.value.messages.lastOrNull { it.role == ChatRole.USER } ?: return
+        rewindToMessage(lastUser.id, restoreFiles = restoreFiles)
+    }
+
+    fun retryFromMessage(messageId: String) {
+        if (_uiState.value.isRunning) stopRun()
+        var promptToResend: String? = null
+        rewindToMessage(messageId, restoreFiles = false) { removed ->
+            promptToResend = removed
+        }
+        promptToResend?.takeIf { it.isNotBlank() }?.let { sendMessage(it) }
+    }
+
+    fun renameThread(threadId: String, newTitle: String) {
+        container.renameThread(threadId, newTitle)
+        refreshAllState()
+        _uiState.update { it.copy(statusBanner = "Renamed chat") }
+    }
+
+    fun togglePinThread(threadId: String) {
+        container.togglePinThread(threadId)
+        refreshAllState()
+    }
+
+    fun deleteThread(threadId: String) {
+        val isCurrent = _uiState.value.threadId == threadId
+        container.graphEngine.deleteThread(threadId)
+        container.deleteThreadMetadata(threadId)
+        if (isCurrent) {
+            newThread()
+        }
+        refreshAllState()
+        _uiState.update { it.copy(statusBanner = "Deleted conversation") }
+    }
+
+    fun exportThreadMarkdown(threadId: String = _uiState.value.threadId): String {
+        val metaTitle = container.listThreadMetadata()[threadId]?.customTitle.orEmpty()
+        val msgs = if (threadId == _uiState.value.threadId) {
+            _uiState.value.messages
+        } else {
+            container.graphEngine.getLatestState(threadId)?.messages.orEmpty()
+        }
+        val title = metaTitle.ifBlank {
+            msgs.firstOrNull { it.role == ChatRole.USER }?.content?.take(60) ?: "AI Assistant Local Chat"
+        }
+        return com.localagent.app.core.graph.AgentGraphEngine.exportMessagesAsMarkdown(title, msgs)
+    }
+
+    fun copyThreadAsMarkdown(threadId: String = _uiState.value.threadId) {
+        val md = exportThreadMarkdown(threadId)
+        val cm = getApplication<Application>().getSystemService(android.content.ClipboardManager::class.java)
+        cm?.setPrimaryClip(android.content.ClipData.newPlainText("Chat Transcript", md))
+        _uiState.update { it.copy(statusBanner = "Copied full conversation as Markdown") }
+    }
+
+    fun shareThreadAsMarkdown(threadId: String = _uiState.value.threadId) {
+        val md = exportThreadMarkdown(threadId)
+        runCatching {
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_SUBJECT, "AI Assistant Local Conversation")
+                putExtra(Intent.EXTRA_TEXT, md)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            val chooser = Intent.createChooser(intent, "Share conversation").apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            getApplication<Application>().startActivity(chooser)
+        }
+    }
+
+    fun quickConnectApiKey(rawKey: String, overridePresetId: String? = null) {
+        val key = rawKey.trim()
+        if (key.isBlank()) return
+        val preset = overridePresetId?.let { CloudProviderCatalog.byId(it) }
+            ?: CloudProviderCatalog.detectFromApiKey(key)
+        if (preset == null) {
+            _uiState.update { it.copy(statusBanner = "Unrecognized key prefix — pick a provider chip below.") }
+            return
+        }
+        val profile = SavedCloudProfile(
+            presetId = preset.id,
+            displayName = preset.displayName,
+            baseUrl = preset.baseUrl,
+            modelName = preset.defaultModel,
+            apiKey = key,
+            contextLength = preset.defaultContextLength,
+            maxTokens = preset.defaultMaxTokens,
+            enabledForFailover = true
+        )
+        saveCloudProfile(profile, activate = true)
+        viewModelScope.launch {
+            _uiState.update { it.copy(quickConnecting = true, cloudTestStatus = "Connecting to ${preset.shortName} (${preset.defaultModel})...") }
+            val res = container.openAiCompatibleClient.testEndpoint(profile.baseUrl, profile.apiKey, profile.modelName)
+            res.onSuccess { okMsg ->
+                _uiState.update {
+                    it.copy(
+                        quickConnecting = false,
+                        cloudTestStatus = "OK: $okMsg",
+                        statusBanner = "Connected: ${preset.shortName} · ${preset.defaultModel}"
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        quickConnecting = false,
+                        cloudTestStatus = "Saved key, ping warning: ${err.message}",
+                        statusBanner = "Saved ${preset.shortName} key (${err.message?.take(80)})"
+                    )
+                }
+            }
         }
     }
 

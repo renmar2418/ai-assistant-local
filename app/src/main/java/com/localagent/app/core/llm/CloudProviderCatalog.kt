@@ -3,8 +3,8 @@ package com.localagent.app.core.llm
 import kotlinx.serialization.Serializable
 
 /**
- * Curated catalog of free-tier OpenAI-compatible cloud providers so users on mobile
- * can get 100-1,500+ tok/s frontier reasoning & tool calling with a free API key.
+ * Curated catalog of free-tier & major OpenAI-compatible cloud providers with
+ * automatic API-key prefix detection (Paste-Key-Only UX) and same-key smart fallback models.
  */
 @Serializable
 data class CloudProviderPreset(
@@ -15,6 +15,7 @@ data class CloudProviderPreset(
     val baseUrl: String,
     val defaultModel: String,
     val suggestedModels: List<String>,
+    val fallbackModels: List<String> = emptyList(),
     val keySignupUrl: String,
     val requiresApiKey: Boolean = true,
     val defaultContextLength: Int = 32768,
@@ -52,11 +53,12 @@ object CloudProviderCatalog {
                 "gemini-2.5-pro",
                 "gemini-2.0-flash"
             ),
+            fallbackModels = listOf("gemini-2.5-flash-lite", "gemini-2.0-flash"),
             keySignupUrl = "https://aistudio.google.com/apikey",
             requiresApiKey = true,
             defaultContextLength = 65536,
             defaultMaxTokens = 4096,
-            notes = "Free API key (no card). Fast reasoning, huge context & top-tier tool calling."
+            notes = "Free API key (starts with AIza). Fast reasoning, huge context & top-tier tool calling."
         ),
         CloudProviderPreset(
             id = "groq",
@@ -71,32 +73,38 @@ object CloudProviderCatalog {
                 "qwen/qwen3-32b",
                 "llama-3.1-8b-instant"
             ),
+            fallbackModels = listOf("llama-3.1-8b-instant", "meta-llama/llama-4-scout-17b-16e-instruct"),
             keySignupUrl = "https://console.groq.com/keys",
             requiresApiKey = true,
             defaultContextLength = 32768,
             defaultMaxTokens = 4096,
-            notes = "Ultra-fast free tier powered by LPU chips — instant mobile chat responses."
+            notes = "Ultra-fast free tier (starts with gsk_). Instant mobile responses."
         ),
         CloudProviderPreset(
             id = "openrouter",
             displayName = "OpenRouter (:free)",
             shortName = "OpenRouter",
-            badge = "Free · Live :free Models",
+            badge = "Free · Auto Router",
             baseUrl = "https://openrouter.ai/api/v1",
             defaultModel = "openrouter/free",
             suggestedModels = listOf(
                 "openrouter/free",
-                "nvidia/nemotron-3-ultra-550b-a55b:free",
                 "nvidia/nemotron-3.5-lightning:free",
                 "nvidia/nemotron-3.5-super-vl:free",
                 "z-ai/glm-5.3:free",
-                "scaledown/toolcall:free"
+                "scaledown/toolcall:free",
+                "nvidia/nemotron-3-ultra-550b-a55b:free"
+            ),
+            fallbackModels = listOf(
+                "openrouter/free",
+                "nvidia/nemotron-3.5-lightning:free",
+                "z-ai/glm-5.3:free"
             ),
             keySignupUrl = "https://openrouter.ai/settings/keys",
             requiresApiKey = true,
             defaultContextLength = 32768,
             defaultMaxTokens = 4096,
-            notes = "Use openrouter/free for automatic free routing or tap Models to browse live :free models."
+            notes = "Paste sk-or-v1-... key. Defaults to openrouter/free so dead upstream models auto-recover."
         ),
         CloudProviderPreset(
             id = "cerebras",
@@ -110,11 +118,12 @@ object CloudProviderCatalog {
                 "qwen-3-32b",
                 "llama3.1-8b"
             ),
+            fallbackModels = listOf("llama3.1-8b", "qwen-3-32b"),
             keySignupUrl = "https://cloud.cerebras.ai/",
             requiresApiKey = true,
             defaultContextLength = 32768,
             defaultMaxTokens = 4096,
-            notes = "Blazing-fast wafer-scale inference with a generous free developer tier."
+            notes = "Blazing-fast wafer-scale inference (starts with csk-)."
         ),
         CloudProviderPreset(
             id = "github",
@@ -129,11 +138,50 @@ object CloudProviderCatalog {
                 "Llama-3.3-70B-Instruct",
                 "DeepSeek-R1"
             ),
+            fallbackModels = listOf("gpt-4o-mini", "Llama-3.3-70B-Instruct"),
             keySignupUrl = "https://github.com/settings/tokens",
             requiresApiKey = true,
             defaultContextLength = 32768,
             defaultMaxTokens = 4096,
-            notes = "Works with your free GitHub Personal Access Token (models:read scope)."
+            notes = "Free with a GitHub Personal Access Token (ghp_ or github_pat_)."
+        ),
+        CloudProviderPreset(
+            id = "nvidia",
+            displayName = "NVIDIA NIM Direct",
+            shortName = "NVIDIA",
+            badge = "Free Credits",
+            baseUrl = "https://integrate.api.nvidia.com/v1",
+            defaultModel = "meta/llama-3.3-70b-instruct",
+            suggestedModels = listOf(
+                "meta/llama-3.3-70b-instruct",
+                "nvidia/llama-3.3-nemotron-super-49b-v1",
+                "qwen/qwen2.5-coder-32b-instruct"
+            ),
+            fallbackModels = listOf("meta/llama-3.3-70b-instruct"),
+            keySignupUrl = "https://build.nvidia.com/",
+            requiresApiKey = true,
+            defaultContextLength = 32768,
+            defaultMaxTokens = 4096,
+            notes = "Direct NVIDIA API key (starts with nvapi-)."
+        ),
+        CloudProviderPreset(
+            id = "openai",
+            displayName = "OpenAI API",
+            shortName = "OpenAI",
+            badge = "Direct API",
+            baseUrl = "https://api.openai.com/v1",
+            defaultModel = "gpt-4o-mini",
+            suggestedModels = listOf(
+                "gpt-4o-mini",
+                "gpt-4.1-mini",
+                "gpt-4.1"
+            ),
+            fallbackModels = listOf("gpt-4o-mini"),
+            keySignupUrl = "https://platform.openai.com/api-keys",
+            requiresApiKey = true,
+            defaultContextLength = 65536,
+            defaultMaxTokens = 4096,
+            notes = "Direct OpenAI API key (starts with sk-proj- or sk-)."
         ),
         CloudProviderPreset(
             id = "custom",
@@ -156,6 +204,25 @@ object CloudProviderCatalog {
     )
 
     fun byId(id: String): CloudProviderPreset? = presets.firstOrNull { it.id == id }
+
+    /**
+     * Zero-config Paste-Key-Only provider auto-detector: identifies the cloud provider
+     * immediately from standard API key prefixes so the user never has to type a Base URL or model ID.
+     */
+    fun detectFromApiKey(rawKey: String): CloudProviderPreset? {
+        val k = rawKey.trim()
+        if (k.length < 6) return null
+        return when {
+            k.startsWith("sk-or-v1-", ignoreCase = true) || k.startsWith("sk-or-", ignoreCase = true) -> byId("openrouter")
+            k.startsWith("AIza") -> byId("gemini")
+            k.startsWith("gsk_") -> byId("groq")
+            k.startsWith("csk-") -> byId("cerebras")
+            k.startsWith("ghp_") || k.startsWith("github_pat_") -> byId("github")
+            k.startsWith("nvapi-") -> byId("nvidia")
+            k.startsWith("sk-proj-") || (k.startsWith("sk-") && !k.startsWith("sk-ant-")) -> byId("openai")
+            else -> null
+        }
+    }
 
     fun defaultProfileFor(preset: CloudProviderPreset, fallbackApiKey: String = ""): SavedCloudProfile =
         SavedCloudProfile(

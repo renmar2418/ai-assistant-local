@@ -18,6 +18,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.HelpOutline
+import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -30,6 +31,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -63,6 +65,23 @@ fun ChatScreen(
     var showPlusSheet by remember { mutableStateOf(false) }
     var showModeSheet by remember { mutableStateOf(false) }
     var showModelSheet by remember { mutableStateOf(false) }
+    var expandedUserMsgId by remember { mutableStateOf<String?>(null) }
+    var rewindDialogMsgId by remember { mutableStateOf<String?>(null) }
+    var rewindDialogFiles by remember { mutableStateOf<List<String>>(emptyList()) }
+    var rewindDialogEditPrefill by remember { mutableStateOf(false) }
+
+    val requestRewind: (String, Boolean) -> Unit = { msgId, prefillEdit ->
+        val files = vm.getRollbackFilesForMessage(msgId)
+        if (files.isNotEmpty()) {
+            rewindDialogMsgId = msgId
+            rewindDialogFiles = files
+            rewindDialogEditPrefill = prefillEdit
+        } else {
+            vm.rewindToMessage(msgId, restoreFiles = false) { removed ->
+                if (prefillEdit) inputText = removed
+            }
+        }
+    }
 
     val attachFileLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
@@ -199,11 +218,16 @@ fun ChatScreen(
             items(state.messages, key = { it.id }) { msg ->
                 when (msg.role) {
                     ChatRole.USER -> {
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                        val actionsOpen = expandedUserMsgId == msg.id
+                        Column(modifier = Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
                             Surface(
                                 color = ext.userBubbleBg,
                                 shape = RoundedCornerShape(20.dp, 20.dp, 6.dp, 20.dp),
-                                modifier = Modifier.widthIn(max = 310.dp)
+                                modifier = Modifier
+                                    .widthIn(max = 310.dp)
+                                    .clickable {
+                                        expandedUserMsgId = if (actionsOpen) null else msg.id
+                                    }
                             ) {
                                 Text(
                                     msg.content,
@@ -212,6 +236,43 @@ fun ChatScreen(
                                     lineHeight = 21.sp,
                                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
                                 )
+                            }
+                            AnimatedVisibility(visible = actionsOpen && !state.isRunning) {
+                                Row(
+                                    modifier = Modifier.padding(top = 4.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        "Copy",
+                                        fontSize = 11.sp,
+                                        color = cs.onSurfaceVariant,
+                                        modifier = Modifier.clickable {
+                                            copyToClipboard(msg.content)
+                                            expandedUserMsgId = null
+                                        }
+                                    )
+                                    Text(
+                                        "Edit & Re-run",
+                                        fontSize = 11.sp,
+                                        color = cs.primary,
+                                        fontWeight = FontWeight.Medium,
+                                        modifier = Modifier.clickable {
+                                            expandedUserMsgId = null
+                                            requestRewind(msg.id, true)
+                                        }
+                                    )
+                                    Text(
+                                        "Rewind",
+                                        fontSize = 11.sp,
+                                        color = ext.warning,
+                                        fontWeight = FontWeight.Medium,
+                                        modifier = Modifier.clickable {
+                                            expandedUserMsgId = null
+                                            requestRewind(msg.id, false)
+                                        }
+                                    )
+                                }
                             }
                         }
                     }
@@ -239,7 +300,13 @@ fun ChatScreen(
                                     content = msg.content,
                                     label = msg.specialistRole?.label ?: activeModelShort,
                                     isStreaming = false,
-                                    onCopy = copyToClipboard
+                                    onCopy = copyToClipboard,
+                                    onRetry = if (!state.isRunning) {
+                                        { vm.retryFromMessage(msg.id) }
+                                    } else null,
+                                    onRewind = if (!state.isRunning) {
+                                        { requestRewind(msg.id, false) }
+                                    } else null
                                 )
                             }
                         }
@@ -698,8 +765,10 @@ fun ChatScreen(
         }
     }
 
-    // [✦ Model ▾] Instant Model Switcher Sheet (Free Cloud Presets + Local GGUF + Providers)
+    // [✦ Model ▾] Instant Model Switcher Sheet (Paste-Key-Only Quick Connect + Free Cloud + Local GGUF)
     if (showModelSheet) {
+        var sheetQuickKey by remember { mutableStateOf("") }
+        val sheetDetected = remember(sheetQuickKey) { CloudProviderCatalog.detectFromApiKey(sheetQuickKey) }
         val readyCloudProfiles = remember(state.cloudProfiles) {
             state.cloudProfiles.filter { p ->
                 val preset = CloudProviderCatalog.byId(p.presetId)
@@ -726,12 +795,58 @@ fun ChatScreen(
                         },
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
                     ) {
-                        Text("Configure Cloud", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+                        Text("Advanced", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+
+                // Zero-config Paste API Key Only bar right inside the chat switcher!
+                Surface(
+                    color = cs.primaryContainer.copy(alpha = 0.25f),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(0.75.dp, cs.primary.copy(alpha = 0.35f), RoundedCornerShape(14.dp))
+                ) {
+                    Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("Quick Connect (Paste API Key Only)", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = cs.onSurface)
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            OutlinedTextField(
+                                value = sheetQuickKey,
+                                onValueChange = { sheetQuickKey = it },
+                                placeholder = { Text("sk-or-v1-..., AIza..., gsk_...", fontSize = 11.5.sp) },
+                                visualTransformation = PasswordVisualTransformation(),
+                                singleLine = true,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Button(
+                                onClick = {
+                                    vm.quickConnectApiKey(sheetQuickKey)
+                                    sheetQuickKey = ""
+                                    showModelSheet = false
+                                },
+                                enabled = sheetDetected != null,
+                                shape = RoundedCornerShape(10.dp)
+                            ) { Text("Use", fontSize = 12.sp) }
+                        }
+                        if (sheetDetected != null) {
+                            Text(
+                                "✓ Detected ${sheetDetected.displayName} · ${sheetDetected.defaultModel}",
+                                fontSize = 11.sp,
+                                color = ext.success,
+                                fontWeight = FontWeight.Medium
+                            )
+                        } else if (sheetQuickKey.length >= 6) {
+                            Text(
+                                "Unknown key prefix — tap Advanced to pick a custom provider.",
+                                fontSize = 11.sp,
+                                color = ext.warning
+                            )
+                        }
                     }
                 }
 
                 // 1-tap Free Cloud Presets
-                Text("Free Cloud APIs (Fast)", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = cs.onSurfaceVariant)
+                Text("Connected Cloud APIs", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = cs.onSurfaceVariant)
                 if (readyCloudProfiles.isNotEmpty()) {
                     readyCloudProfiles.forEach { prof ->
                         val isActive = state.llmConfig.providerType == ModelProviderType.OPENAI_COMPATIBLE &&
@@ -853,6 +968,52 @@ fun ChatScreen(
                 }
             }
         }
+    }
+
+    // Full Harness Rewind + File Rollback Dialog (Claude Code /rewind style)
+    rewindDialogMsgId?.let { targetId ->
+        AlertDialog(
+            onDismissRequest = { rewindDialogMsgId = null },
+            title = { Text("Rewind Conversation") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        "This turn modified ${rewindDialogFiles.size} workspace file(s):",
+                        fontSize = 13.sp,
+                        color = cs.onSurface
+                    )
+                    rewindDialogFiles.take(6).forEach { p ->
+                        Text("• $p", fontFamily = FontFamily.Monospace, fontSize = 11.5.sp, color = cs.primary)
+                    }
+                    Text(
+                        "Restore those files to their pre-edit state, or rewind chat messages only?",
+                        fontSize = 12.sp,
+                        color = cs.onSurfaceVariant
+                    )
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    val prefill = rewindDialogEditPrefill
+                    rewindDialogMsgId = null
+                    vm.rewindToMessage(targetId, restoreFiles = true) { removed ->
+                        if (prefill) inputText = removed
+                    }
+                }) { Text("Rewind & Restore Files", fontSize = 12.sp) }
+            },
+            dismissButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(onClick = {
+                        val prefill = rewindDialogEditPrefill
+                        rewindDialogMsgId = null
+                        vm.rewindToMessage(targetId, restoreFiles = false) { removed ->
+                            if (prefill) inputText = removed
+                        }
+                    }) { Text("Chat Only", fontSize = 12.sp) }
+                    TextButton(onClick = { rewindDialogMsgId = null }) { Text("Cancel", fontSize = 12.sp) }
+                }
+            }
+        )
     }
 }
 
@@ -1154,7 +1315,9 @@ private fun EditorialAssistantMessage(
     content: String,
     label: String,
     isStreaming: Boolean,
-    onCopy: (String) -> Unit
+    onCopy: (String) -> Unit,
+    onRetry: (() -> Unit)? = null,
+    onRewind: (() -> Unit)? = null
 ) {
     val cs = MaterialTheme.colorScheme
     val ext = LocalAgentColors
@@ -1188,7 +1351,7 @@ private fun EditorialAssistantMessage(
             Row(
                 modifier = Modifier.padding(top = 2.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                horizontalArrangement = Arrangement.spacedBy(14.dp)
             ) {
                 Row(
                     modifier = Modifier
@@ -1212,6 +1375,34 @@ private fun EditorialAssistantMessage(
                         fontSize = 11.sp,
                         color = if (copied) ext.success else cs.onSurfaceVariant
                     )
+                }
+
+                if (onRetry != null) {
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable { onRetry() }
+                            .padding(horizontal = 4.dp, vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(Icons.Default.Refresh, contentDescription = "Retry", tint = cs.onSurfaceVariant, modifier = Modifier.size(13.dp))
+                        Text("Retry", fontSize = 11.sp, color = cs.onSurfaceVariant)
+                    }
+                }
+
+                if (onRewind != null) {
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable { onRewind() }
+                            .padding(horizontal = 4.dp, vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(Icons.AutoMirrored.Filled.Undo, contentDescription = "Rewind", tint = cs.onSurfaceVariant, modifier = Modifier.size(13.dp))
+                        Text("Rewind", fontSize = 11.sp, color = cs.onSurfaceVariant)
+                    }
                 }
             }
         }

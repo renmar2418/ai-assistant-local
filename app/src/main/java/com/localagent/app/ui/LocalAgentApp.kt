@@ -10,6 +10,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Chat
+import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -25,6 +26,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.localagent.app.BuildConfig
+import com.localagent.app.core.model.ChatRole
 import com.localagent.app.core.model.GraphRunStatus
 import com.localagent.app.core.model.ModelProviderType
 import com.localagent.app.ui.screens.*
@@ -49,6 +51,10 @@ fun LocalAgentApp(vm: MainViewModel = viewModel()) {
     val snackbarHostState = remember { SnackbarHostState() }
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
+    var chatSearchQuery by remember { mutableStateOf("") }
+    var renameTargetThreadId by remember { mutableStateOf<String?>(null) }
+    var renameInputText by remember { mutableStateOf("") }
+    var showChatTopMenu by remember { mutableStateOf(false) }
 
     LaunchedEffect(state.statusBanner) {
         state.statusBanner?.let { msg ->
@@ -167,22 +173,56 @@ fun LocalAgentApp(vm: MainViewModel = viewModel()) {
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                         )
 
+                        OutlinedTextField(
+                            value = chatSearchQuery,
+                            onValueChange = { chatSearchQuery = it },
+                            placeholder = { Text("Search chats...", fontSize = 11.5.sp) },
+                            leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                            trailingIcon = {
+                                if (chatSearchQuery.isNotEmpty()) {
+                                    IconButton(onClick = { chatSearchQuery = "" }, modifier = Modifier.size(24.dp)) {
+                                        Icon(Icons.Default.Close, contentDescription = "Clear", modifier = Modifier.size(14.dp))
+                                    }
+                                }
+                            },
+                            singleLine = true,
+                            shape = RoundedCornerShape(12.dp),
+                            textStyle = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 4.dp, vertical = 4.dp)
+                        )
+
+                        val filteredThreads = remember(state.allThreads, state.threadMetadata, chatSearchQuery) {
+                            val q = chatSearchQuery.trim().lowercase()
+                            if (q.isEmpty()) state.allThreads
+                            else state.allThreads.filter { cp ->
+                                val title = state.threadMetadata[cp.threadId]?.customTitle.orEmpty()
+                                title.lowercase().contains(q) || cp.state.userPrompt.lowercase().contains(q)
+                            }
+                        }
+
                         LazyColumn(
                             modifier = Modifier.weight(1f),
                             verticalArrangement = Arrangement.spacedBy(2.dp)
                         ) {
-                            if (state.allThreads.isEmpty()) {
+                            if (filteredThreads.isEmpty()) {
                                 item {
                                     Text(
-                                        "No saved chats yet",
+                                        if (chatSearchQuery.isBlank()) "No saved chats yet" else "No matching chats",
                                         fontSize = 12.sp,
                                         color = cs.onSurfaceVariant,
                                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
                                     )
                                 }
                             } else {
-                                items(state.allThreads, key = { it.threadId }) { cp ->
+                                items(filteredThreads, key = { it.threadId }) { cp ->
                                     val isCurrent = cp.threadId == state.threadId && activeTab == AppTab.CHAT
+                                    val meta = state.threadMetadata[cp.threadId]
+                                    val displayTitle = meta?.customTitle?.takeIf { it.isNotBlank() }
+                                        ?: cp.state.userPrompt.ifBlank { cp.threadId }
+                                    val isPinned = meta?.pinned == true
+                                    var rowMenuExpanded by remember(cp.threadId) { mutableStateOf(false) }
                                     val dotColor = when (cp.status) {
                                         GraphRunStatus.WAITING_APPROVAL -> ext.warning
                                         GraphRunStatus.FAILED -> ext.danger
@@ -199,19 +239,69 @@ fun LocalAgentApp(vm: MainViewModel = viewModel()) {
                                                 activeTab = AppTab.CHAT
                                                 scope.launch { drawerState.close() }
                                             }
-                                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                                            .padding(start = 10.dp, end = 2.dp, top = 6.dp, bottom = 6.dp),
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(dotColor))
+                                        if (isPinned) {
+                                            Icon(Icons.Default.PushPin, contentDescription = "Pinned", tint = cs.primary, modifier = Modifier.size(12.dp))
+                                        } else {
+                                            Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(dotColor))
+                                        }
                                         Spacer(Modifier.width(8.dp))
                                         Text(
-                                            cp.state.userPrompt.ifBlank { cp.threadId },
+                                            displayTitle,
                                             fontSize = 12.sp,
                                             color = if (isCurrent) cs.onSurface else cs.onSurfaceVariant,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
                                             modifier = Modifier.weight(1f)
                                         )
+                                        Box {
+                                            IconButton(
+                                                onClick = { rowMenuExpanded = true },
+                                                modifier = Modifier.size(28.dp)
+                                            ) {
+                                                Icon(Icons.Default.MoreVert, contentDescription = "Chat actions", tint = cs.onSurfaceVariant, modifier = Modifier.size(16.dp))
+                                            }
+                                            DropdownMenu(
+                                                expanded = rowMenuExpanded,
+                                                onDismissRequest = { rowMenuExpanded = false }
+                                            ) {
+                                                DropdownMenuItem(
+                                                    text = { Text(if (isPinned) "Unpin" else "Pin", fontSize = 13.sp) },
+                                                    leadingIcon = { Icon(Icons.Default.PushPin, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                                                    onClick = {
+                                                        rowMenuExpanded = false
+                                                        vm.togglePinThread(cp.threadId)
+                                                    }
+                                                )
+                                                DropdownMenuItem(
+                                                    text = { Text("Rename", fontSize = 13.sp) },
+                                                    leadingIcon = { Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                                                    onClick = {
+                                                        rowMenuExpanded = false
+                                                        renameTargetThreadId = cp.threadId
+                                                        renameInputText = displayTitle
+                                                    }
+                                                )
+                                                DropdownMenuItem(
+                                                    text = { Text("Copy Markdown", fontSize = 13.sp) },
+                                                    leadingIcon = { Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                                                    onClick = {
+                                                        rowMenuExpanded = false
+                                                        vm.copyThreadAsMarkdown(cp.threadId)
+                                                    }
+                                                )
+                                                DropdownMenuItem(
+                                                    text = { Text("Delete", fontSize = 13.sp, color = ext.danger) },
+                                                    leadingIcon = { Icon(Icons.Default.Delete, contentDescription = null, tint = ext.danger, modifier = Modifier.size(16.dp)) },
+                                                    onClick = {
+                                                        rowMenuExpanded = false
+                                                        vm.deleteThread(cp.threadId)
+                                                    }
+                                                )
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -328,6 +418,69 @@ fun LocalAgentApp(vm: MainViewModel = viewModel()) {
                                 IconButton(onClick = { vm.newThread() }) {
                                     Icon(Icons.Default.EditNote, contentDescription = "New Chat", tint = cs.onSurfaceVariant)
                                 }
+                                Box {
+                                    IconButton(onClick = { showChatTopMenu = true }) {
+                                        Icon(Icons.Default.MoreVert, contentDescription = "Conversation actions", tint = cs.onSurfaceVariant)
+                                    }
+                                    DropdownMenu(
+                                        expanded = showChatTopMenu,
+                                        onDismissRequest = { showChatTopMenu = false }
+                                    ) {
+                                        if (state.messages.any { it.role == ChatRole.USER }) {
+                                            DropdownMenuItem(
+                                                text = { Text("Undo Last Turn", fontSize = 13.sp) },
+                                                leadingIcon = { Icon(Icons.AutoMirrored.Filled.Undo, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                                                onClick = {
+                                                    showChatTopMenu = false
+                                                    vm.undoLastTurn(restoreFiles = true)
+                                                }
+                                            )
+                                            DropdownMenuItem(
+                                                text = { Text("Copy Full Chat (.md)", fontSize = 13.sp) },
+                                                leadingIcon = { Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                                                onClick = {
+                                                    showChatTopMenu = false
+                                                    vm.copyThreadAsMarkdown()
+                                                }
+                                            )
+                                            DropdownMenuItem(
+                                                text = { Text("Share Chat", fontSize = 13.sp) },
+                                                leadingIcon = { Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                                                onClick = {
+                                                    showChatTopMenu = false
+                                                    vm.shareThreadAsMarkdown()
+                                                }
+                                            )
+                                            DropdownMenuItem(
+                                                text = { Text("Rename Chat", fontSize = 13.sp) },
+                                                leadingIcon = { Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                                                onClick = {
+                                                    showChatTopMenu = false
+                                                    renameTargetThreadId = state.threadId
+                                                    renameInputText = state.threadMetadata[state.threadId]?.customTitle
+                                                        ?: state.messages.firstOrNull { it.role == ChatRole.USER }?.content?.take(60).orEmpty()
+                                                }
+                                            )
+                                            DropdownMenuItem(
+                                                text = { Text("Delete Chat", fontSize = 13.sp, color = ext.danger) },
+                                                leadingIcon = { Icon(Icons.Default.Delete, contentDescription = null, tint = ext.danger, modifier = Modifier.size(16.dp)) },
+                                                onClick = {
+                                                    showChatTopMenu = false
+                                                    vm.deleteThread(state.threadId)
+                                                }
+                                            )
+                                        } else {
+                                            DropdownMenuItem(
+                                                text = { Text("New Chat", fontSize = 13.sp) },
+                                                leadingIcon = { Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                                                onClick = {
+                                                    showChatTopMenu = false
+                                                    vm.newThread()
+                                                }
+                                            )
+                                        }
+                                    }
+                                }
                             } else {
                                 Surface(
                                     color = cs.surfaceVariant,
@@ -365,6 +518,33 @@ fun LocalAgentApp(vm: MainViewModel = viewModel()) {
                         AppTab.LAB -> ControlLabScreen(state, vm)
                     }
                 }
+            }
+
+            renameTargetThreadId?.let { tid ->
+                AlertDialog(
+                    onDismissRequest = { renameTargetThreadId = null },
+                    title = { Text("Rename Conversation") },
+                    text = {
+                        OutlinedTextField(
+                            value = renameInputText,
+                            onValueChange = { renameInputText = it },
+                            label = { Text("Chat title") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    },
+                    confirmButton = {
+                        Button(onClick = {
+                            if (renameInputText.isNotBlank()) {
+                                vm.renameThread(tid, renameInputText)
+                            }
+                            renameTargetThreadId = null
+                        }) { Text("Save") }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { renameTargetThreadId = null }) { Text("Cancel") }
+                    }
+                )
             }
         }
     }

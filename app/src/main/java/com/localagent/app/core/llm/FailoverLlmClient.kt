@@ -117,6 +117,9 @@ class FailoverLlmClient(
             if (err is IOException) return true
             val msg = err.message.orEmpty().lowercase()
             return isRateLimitError(err) ||
+                msg.contains("http 404") ||
+                msg.contains("provider returned error") ||
+                msg.contains("model not found") ||
                 msg.contains("http 500") ||
                 msg.contains("http 502") ||
                 msg.contains("http 503") ||
@@ -135,6 +138,7 @@ class FailoverLlmClient(
             val msg = err?.message.orEmpty()
             return when {
                 isRateLimitError(err) -> "rate limit 429"
+                msg.contains("HTTP 404", ignoreCase = true) || msg.contains("Provider returned error", ignoreCase = true) -> "upstream 404/unavailable"
                 msg.contains("HTTP 5", ignoreCase = true) -> "server 5xx"
                 err is IOException || msg.contains("resolve host", ignoreCase = true) || msg.contains("connect", ignoreCase = true) -> "offline/network"
                 else -> "primary error"

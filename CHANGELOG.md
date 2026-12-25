@@ -4,6 +4,24 @@ All notable changes to **AI Assistant Local** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and uses [Semantic Versioning](https://semver.org/).
 
+## [1.3.0] - 2026-12-25
+
+### Added
+- **Paste-Key-Only Quick Connect (`CloudProviderCatalog.kt`, `ModelsScreen.kt`, `ChatScreen.kt`):**
+  - Paste **only an API key** (no Base URL or Model ID required!) in **Models → Providers** or right inside the chatbox **`[✦ Model ▾]`** sheet.
+  - Auto-detects provider from key prefix (`sk-or-v1-` OpenRouter, `AIza` Google Gemini, `gsk_` Groq, `csk-` Cerebras, `ghp_`/`github_pat_` GitHub Models, `nvapi-` NVIDIA NIM Direct, `sk-proj-`/`sk-` OpenAI), auto-configures the best working model & URL, tests live, and tucks Model/Base URL/LAN fields cleanly under a collapsible **Advanced** section.
+- **Same-Key Smart `404`/`429` Auto-Recovery (`FailoverLlmClient.kt`, `AppContainer.kt`):**
+  - Treats upstream `HTTP 404` / `"Provider returned error"` (such as dropped upstream `:free` backends) as failover-worthy.
+  - Automatically falls back to healthy backup models on the **same API key first** (e.g., `openrouter/free`, `gemini-2.5-flash-lite`, `llama-3.1-8b-instant`) before rotating to other connected providers or offline local GGUF.
+- **Full Harness Rewind with File-Edit Rollback (`AgentGraphEngine.kt`, `ChatScreen.kt`):**
+  - Captures lightweight pre-edit workspace snapshots before `file_edit`, `file_write`, and `file_delete` mutations.
+  - Rewinding any turn lets you choose **Rewind Chat & Restore File(s)** (restoring modified files and removing newly created ones, like Claude Code `/rewind`) or **Rewind Chat Only**.
+- **Complete Conversation Management & Per-Message Controls (`LocalAgentApp.kt`, `ChatScreen.kt`, `MainViewModel.kt`):**
+  - **Assistant Replies:** Compact `Copy · Retry · Rewind` action row underneath every reply.
+  - **User Bubbles:** Tap any user bubble to reveal `Copy · Edit & Re-run · Rewind`.
+  - **Chat Top Bar (`⋮`):** `Undo Last Turn`, `Copy Full Chat (.md)`, `Share Chat`, `Rename Chat`, and `Delete Chat`.
+  - **Sidebar (`Recent Chats`):** Live search filter, **Pin / Unpin** (pinned chats float to top), **Rename**, **Copy Markdown**, and **Delete**.
+
 ## [1.2.1] - 2026-12-25
 
 ### Fixed

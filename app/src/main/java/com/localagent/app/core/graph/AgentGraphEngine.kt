@@ -12,13 +12,23 @@ import com.localagent.app.core.model.*
 import com.localagent.app.core.rag.HybridRagEngine
 import com.localagent.app.core.storage.CheckpointStore
 import com.localagent.app.core.storage.TraceStore
+import com.localagent.app.core.tools.FileAccessManager
 import com.localagent.app.core.tools.ToolExecutionContext
 import com.localagent.app.core.tools.ToolRegistry
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import java.io.File
 import java.util.UUID
+
+data class RewindResult(
+    val newState: AgentGraphState,
+    val removedPrompt: String?,
+    val restoredFiles: List<String> = emptyList()
+)
 
 /**
  * Unified Dual-Tier Crash-Proof Stateful Harness Loop:
@@ -36,7 +46,8 @@ class AgentGraphEngine(
     private val traceStore: TraceStore,
     private val controlsNode: ControlsNode = ControlsNode(toolRegistry),
     private val ragEngine: HybridRagEngine? = null,
-    private val workspaceDir: File? = null
+    private val workspaceDir: File? = null,
+    private val fileAccessManager: FileAccessManager? = null
 ) {
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
@@ -44,6 +55,96 @@ class AgentGraphEngine(
         checkpointStore.getLatestCheckpoint(threadId)?.state
 
     fun listThreads(): List<CheckpointRecord> = checkpointStore.listThreads()
+
+    fun deleteThread(threadId: String) = checkpointStore.deleteThread(threadId)
+
+    /**
+     * Returns unique workspace file paths that have rollback snapshots from [targetMessageId] onward.
+     */
+    fun getRollbackFilesFromMessage(threadId: String, targetMessageId: String): List<String> {
+        val state = checkpointStore.getLatestCheckpoint(threadId)?.state ?: return emptyList()
+        val idx = state.messages.indexOfFirst { it.id == targetMessageId }
+        if (idx < 0) return emptyList()
+        val removedUserIds = state.messages.drop(idx)
+            .filter { it.role == ChatRole.USER }
+            .map { it.id }
+            .toSet()
+        // If target itself is an assistant/tool message, include its owning turn user message too
+        val owningUserId = if (state.messages[idx].role != ChatRole.USER) {
+            state.messages.take(idx).lastOrNull { it.role == ChatRole.USER }?.id
+        } else null
+        val affectedIds = if (owningUserId != null) removedUserIds + owningUserId else removedUserIds
+        return state.fileSnapshots
+            .filter { it.turnUserMessageId in affectedIds }
+            .map { it.path }
+            .distinct()
+    }
+
+    /**
+     * Full Harness Rewind (Claude Code /rewind style):
+     * Rewinds the thread to strictly before [targetMessageId] (or its turn if targeting an assistant reply)
+     * and optionally restores every workspace file modified during or after that turn from pre-edit snapshots.
+     */
+    fun rewindToMessage(
+        threadId: String,
+        targetMessageId: String,
+        restoreFiles: Boolean = false
+    ): RewindResult? {
+        val latest = checkpointStore.getLatestCheckpoint(threadId) ?: return null
+        val state = latest.state
+        val rawIdx = state.messages.indexOfFirst { it.id == targetMessageId }
+        if (rawIdx < 0) return null
+
+        // If user clicked Rewind on an assistant/tool item, rewind to the user message that started that turn
+        val cutIdx = if (state.messages[rawIdx].role == ChatRole.USER) {
+            rawIdx
+        } else {
+            val prevUserIdx = state.messages.take(rawIdx).indexOfLast { it.role == ChatRole.USER }
+            if (prevUserIdx >= 0) prevUserIdx else rawIdx
+        }
+
+        val kept = state.messages.take(cutIdx)
+        val removed = state.messages.drop(cutIdx)
+        val removedUserPrompt = removed.firstOrNull { it.role == ChatRole.USER }?.content
+        val removedUserIds = removed.filter { it.role == ChatRole.USER }.map { it.id }.toSet()
+
+        val snapshotsToUndo = state.fileSnapshots.filter { it.turnUserMessageId in removedUserIds }
+        val keptSnapshots = state.fileSnapshots.filterNot { it.turnUserMessageId in removedUserIds }
+        val restoredFiles = mutableListOf<String>()
+
+        if (restoreFiles && fileAccessManager != null && snapshotsToUndo.isNotEmpty()) {
+            for (snap in snapshotsToUndo.asReversed()) {
+                fileAccessManager.resolveLocalFile(snap.path, state.policy.allFilesAccessEnabled).onSuccess { file ->
+                    runCatching {
+                        if (snap.existedBefore && snap.previousContent != null) {
+                            file.parentFile?.mkdirs()
+                            file.writeText(snap.previousContent, Charsets.UTF_8)
+                            restoredFiles.add(snap.path)
+                        } else if (!snap.existedBefore && file.exists()) {
+                            if (file.delete()) restoredFiles.add(snap.path)
+                        }
+                    }
+                }
+            }
+        }
+
+        val newState = state.copy(
+            messages = kept,
+            userPrompt = kept.lastOrNull { it.role == ChatRole.USER }?.content.orEmpty(),
+            finalAnswer = kept.lastOrNull { it.role == ChatRole.ASSISTANT }?.content,
+            plan = if (kept.isEmpty()) null else state.plan,
+            pendingApproval = null,
+            pendingQuestion = null,
+            pendingToolCalls = emptyList(),
+            fileSnapshots = keptSnapshots,
+            status = GraphRunStatus.COMPLETED,
+            currentNode = GraphNodeName.END,
+            errorMessage = null,
+            updatedAtMs = System.currentTimeMillis()
+        )
+        saveCheckpoint(newState, parentId = latest.checkpointId)
+        return RewindResult(newState = newState, removedPrompt = removedUserPrompt, restoredFiles = restoredFiles.distinct())
+    }
 
     fun startRun(
         threadId: String,
@@ -87,6 +188,7 @@ class AgentGraphEngine(
             messages = initialMessages,
             plan = previousState?.plan,
             sessionAllowedTools = inheritedSessionAllowed,
+            fileSnapshots = previousState?.fileSnapshots.orEmpty(),
             currentNode = startNode,
             status = GraphRunStatus.RUNNING,
             guardrailWarnings = warnings,
@@ -449,6 +551,8 @@ class AgentGraphEngine(
                     var inlinePlanUpdate: ExecutionPlan? = null
                     var askedQuestion: PendingUserQuestion? = null
                     var toolDiagnosticHint: String? = null
+                    val turnUserMsgId = state.messages.lastOrNull { it.role == ChatRole.USER }?.id.orEmpty()
+                    val preEditSnapshot = captureFileSnapshotBeforeMutation(call, state.policy, turnUserMsgId)
 
                     val rawResult = if (tool == null) {
                         ToolCallResult(call.id, call.name, false, "", "Tool not found: ${call.name}", idempotencyKey = idemKey)
@@ -533,6 +637,7 @@ class AgentGraphEngine(
                         pendingToolCalls = remaining,
                         messages = state.messages + toolMsg,
                         lastToolResults = listOf(rawResult),
+                        fileSnapshots = if (rawResult.success && preEditSnapshot != null) state.fileSnapshots + preEditSnapshot else state.fileSnapshots,
                         completedIdempotencyKeys = if (rawResult.success) state.completedIdempotencyKeys + idemKey else state.completedIdempotencyKeys,
                         consecutiveFailures = if (rawResult.success) 0 else state.consecutiveFailures + 1,
                         toolCallSignatures = state.toolCallSignatures + signature,
@@ -671,6 +776,32 @@ class AgentGraphEngine(
         )
     }
 
+    private fun captureFileSnapshotBeforeMutation(
+        call: ToolCallRequest,
+        policy: PermissionPolicy,
+        turnUserMessageId: String
+    ): FileRollbackSnapshot? {
+        val fm = fileAccessManager ?: return null
+        if (call.name !in setOf("file_edit", "file_write", "file_delete")) return null
+        val path = runCatching {
+            json.parseToJsonElement(call.argumentsJson).jsonObject["path"]?.jsonPrimitive?.contentOrNull
+        }.getOrNull()?.takeIf { it.isNotBlank() } ?: return null
+
+        val file = fm.resolveLocalFile(path, policy.allFilesAccessEnabled).getOrNull() ?: return null
+        val existed = file.exists() && file.isFile
+        val prevContent = if (existed && file.length() <= 512_000L) {
+            runCatching { file.readText(Charsets.UTF_8) }.getOrNull()
+        } else null
+
+        return FileRollbackSnapshot(
+            id = "snap-${UUID.randomUUID().toString().take(8)}",
+            path = fm.relativizeIfWorkspace(file),
+            existedBefore = existed,
+            previousContent = prevContent,
+            turnUserMessageId = turnUserMessageId
+        )
+    }
+
     private fun allowedToolsFor(policy: PermissionPolicy, specialistRole: SpecialistRole?) =
         toolRegistry.listDefinitions(policy).filter { def ->
             specialistRole == null || def.category in specialistRole.categories || def.category == ToolCategory.HARNESS
@@ -727,5 +858,40 @@ class AgentGraphEngine(
             if (lower.length > 120) return true
             return planningKeywords.any { lower.contains(it) }
         }
+
+        fun exportMessagesAsMarkdown(title: String, messages: List<ChatMessage>): String = buildString {
+            appendLine("# ${title.ifBlank { "AI Assistant Local Conversation" }}")
+            appendLine()
+            for (m in messages) {
+                when (m.role) {
+                    ChatRole.USER -> {
+                        appendLine("## User")
+                        appendLine(m.content)
+                        appendLine()
+                    }
+                    ChatRole.ASSISTANT -> {
+                        if (m.content.isNotBlank()) {
+                            appendLine("## Assistant")
+                            appendLine(m.content)
+                            appendLine()
+                        }
+                    }
+                    ChatRole.TOOL -> {
+                        appendLine("### Tool `${m.toolName ?: "tool"}` (${if (m.toolSuccess) "OK" else "ERR"})")
+                        if (!m.diffPreview.isNullOrBlank()) {
+                            appendLine("```diff")
+                            appendLine(m.diffPreview)
+                            appendLine("```")
+                        } else {
+                            appendLine("```")
+                            appendLine(m.content.take(1000))
+                            appendLine("```")
+                        }
+                        appendLine()
+                    }
+                    ChatRole.SYSTEM -> Unit
+                }
+            }
+        }.trim()
     }
 }

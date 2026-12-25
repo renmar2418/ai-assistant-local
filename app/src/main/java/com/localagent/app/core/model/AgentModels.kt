@@ -111,6 +111,27 @@ data class PendingUserQuestion(
     val options: List<String> = emptyList()
 )
 
+/**
+ * Pre-edit workspace file snapshot captured before file_edit / file_write / file_delete
+ * so Full Harness Rewind can restore files cleanly (like Claude Code /rewind).
+ */
+@Serializable
+data class FileRollbackSnapshot(
+    val id: String,
+    val path: String,
+    val existedBefore: Boolean,
+    val previousContent: String? = null,
+    val turnUserMessageId: String = "",
+    val timestampMs: Long = System.currentTimeMillis()
+)
+
+@Serializable
+data class ThreadMetadata(
+    val threadId: String,
+    val customTitle: String = "",
+    val pinned: Boolean = false
+)
+
 @Serializable
 enum class GraphNodeName {
     PLAN,
@@ -160,6 +181,7 @@ data class AgentGraphState(
     val lastToolResults: List<ToolCallResult> = emptyList(),
     val pendingApproval: PendingApproval? = null,
     val pendingQuestion: PendingUserQuestion? = null,
+    val fileSnapshots: List<FileRollbackSnapshot> = emptyList(),
     val currentNode: GraphNodeName = GraphNodeName.PLAN,
     val status: GraphRunStatus = GraphRunStatus.RUNNING,
     val stepCount: Int = 0,

@@ -2,6 +2,7 @@ package com.localagent.app.ui.screens
 
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -59,6 +60,9 @@ fun ModelsScreen(state: MainUiState, vm: MainViewModel) {
     var apiModel by remember(selectedPresetId, savedForSelected.modelName) { mutableStateOf(savedForSelected.modelName) }
     var apiKey by remember(selectedPresetId, savedForSelected.apiKey) { mutableStateOf(savedForSelected.apiKey) }
     var showApiKey by remember { mutableStateOf(false) }
+    var quickApiKey by remember { mutableStateOf("") }
+    var quickOverridePresetId by remember { mutableStateOf<String?>(null) }
+    var advancedExpanded by remember { mutableStateOf(false) }
     var openRouterFreeOnly by remember { mutableStateOf(true) }
     var enableProfileFailover by remember(selectedPresetId, savedForSelected.enabledForFailover) {
         mutableStateOf(savedForSelected.enabledForFailover)
@@ -493,19 +497,23 @@ fun ModelsScreen(state: MainUiState, vm: MainViewModel) {
                     }
                 }
 
-                // --- PROVIDERS TAB (Free Cloud Hub + Smart Auto-Failover + Tuning) ---
+                // --- PROVIDERS TAB (Paste-Key-Only Quick Connect + Collapsible Advanced + Smart Auto-Failover) ---
                 2 -> {
                     item {
+                        val detectedPreset = remember(quickApiKey, quickOverridePresetId) {
+                            CloudProviderCatalog.detectFromApiKey(quickApiKey)
+                                ?: quickOverridePresetId?.let { CloudProviderCatalog.byId(it) }
+                        }
                         Card(
                             colors = CardDefaults.cardColors(containerColor = cs.surface),
-                            modifier = Modifier.fillMaxWidth().border(0.75.dp, ext.hairline, RoundedCornerShape(14.dp))
+                            modifier = Modifier.fillMaxWidth().border(1.dp, cs.primary.copy(alpha = 0.45f), RoundedCornerShape(16.dp))
                         ) {
                             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Column(modifier = Modifier.weight(1f)) {
-                                        Text("Free Cloud Hub (Fast API)", style = MaterialTheme.typography.titleMedium, color = cs.onSurface)
+                                        Text("Quick Connect (Paste API Key Only)", style = MaterialTheme.typography.titleMedium, color = cs.onSurface)
                                         Text(
-                                            "Run 100–1,500 tok/s frontier models on your phone with a free API key.",
+                                            "No Base URL or Model ID needed — paste any free key and tap Connect.",
                                             fontSize = 11.5.sp,
                                             color = cs.onSurfaceVariant
                                         )
@@ -528,73 +536,15 @@ fun ModelsScreen(state: MainUiState, vm: MainViewModel) {
                                     }
                                 }
 
-                                // Horizontal 1-tap preset selector chips
-                                Row(
-                                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    CloudProviderCatalog.presets.forEach { preset ->
-                                        val prof = state.cloudProfiles.firstOrNull { it.presetId == preset.id }
-                                        val isReady = prof?.isReady(preset.requiresApiKey) == true
-                                        val isSelected = selectedPresetId == preset.id
-                                        val isActive = state.llmConfig.providerType == ModelProviderType.OPENAI_COMPATIBLE &&
-                                            state.llmConfig.activeCloudPresetId == preset.id
-                                        FilterChip(
-                                            selected = isSelected,
-                                            onClick = { selectedPresetId = preset.id },
-                                            label = {
-                                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                                                    if (isReady) {
-                                                        Box(
-                                                            modifier = Modifier.size(6.dp).clip(CircleShape)
-                                                                .background(if (isActive) ext.success else cs.primary)
-                                                        )
-                                                    }
-                                                    Text(preset.shortName, fontSize = 12.sp)
-                                                }
-                                            }
-                                        )
-                                    }
-                                }
-
-                                // Selected Preset Header + Get Free Key link
-                                Surface(
-                                    color = cs.surfaceVariant.copy(alpha = 0.45f),
-                                    shape = RoundedCornerShape(12.dp),
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                        Row(verticalAlignment = Alignment.CenterVertically) {
-                                            Column(modifier = Modifier.weight(1f)) {
-                                                Text(selectedPreset.displayName, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = cs.onSurface)
-                                                Text(selectedPreset.badge, fontSize = 11.sp, color = ext.success, fontWeight = FontWeight.Medium)
-                                            }
-                                            if (selectedPreset.keySignupUrl.isNotBlank()) {
-                                                TextButton(
-                                                    onClick = { vm.openExternalUrl(selectedPreset.keySignupUrl) },
-                                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
-                                                ) {
-                                                    Text("Get Free Key", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
-                                                    Spacer(Modifier.width(3.dp))
-                                                    Icon(Icons.Default.ArrowOutward, contentDescription = null, modifier = Modifier.size(13.dp))
-                                                }
-                                            }
-                                        }
-                                        if (selectedPreset.notes.isNotBlank()) {
-                                            Text(selectedPreset.notes, fontSize = 11.sp, color = cs.onSurfaceVariant)
-                                        }
-                                    }
-                                }
-
                                 OutlinedTextField(
-                                    value = apiKey,
-                                    onValueChange = { apiKey = it },
-                                    label = {
-                                        Text(
-                                            if (selectedPreset.requiresApiKey) "${selectedPreset.shortName} Free API Key"
-                                            else "API Key (optional for LAN)"
-                                        )
+                                    value = quickApiKey,
+                                    onValueChange = {
+                                        quickApiKey = it
+                                        if (CloudProviderCatalog.detectFromApiKey(it) != null) {
+                                            quickOverridePresetId = null
+                                        }
                                     },
+                                    label = { Text("Paste API Key (sk-or-v1-..., AIza..., gsk_..., csk-...)") },
                                     singleLine = true,
                                     visualTransformation = if (showApiKey) VisualTransformation.None else PasswordVisualTransformation(),
                                     trailingIcon = {
@@ -609,143 +559,321 @@ fun ModelsScreen(state: MainUiState, vm: MainViewModel) {
                                     modifier = Modifier.fillMaxWidth()
                                 )
 
-                                OutlinedTextField(
-                                    value = apiModel,
-                                    onValueChange = { apiModel = it },
-                                    label = { Text("Model ID") },
-                                    singleLine = true,
-                                    modifier = Modifier.fillMaxWidth()
-                                )
-
-                                // Curated + Live-fetched quick model chips (with "Free only" filter on OpenRouter!)
-                                val modelSuggestions = remember(selectedPresetId, state.fetchedCloudModels, openRouterFreeOnly) {
-                                    val live = state.fetchedCloudModels[selectedPresetId].orEmpty()
-                                    val combined = (selectedPreset.suggestedModels + live).distinct()
-                                    val filtered = if (selectedPresetId == "openrouter" && openRouterFreeOnly) {
-                                        combined.filter { it == "openrouter/free" || it.endsWith(":free") }
-                                    } else {
-                                        combined
-                                    }
-                                    filtered.take(40)
-                                }
-                                if (selectedPresetId == "openrouter") {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                if (detectedPreset != null) {
+                                    Surface(
+                                        color = ext.success.copy(alpha = 0.12f),
+                                        shape = RoundedCornerShape(10.dp),
+                                        modifier = Modifier.fillMaxWidth()
                                     ) {
-                                        FilterChip(
-                                            selected = openRouterFreeOnly,
-                                            onClick = { openRouterFreeOnly = !openRouterFreeOnly },
-                                            label = { Text("Free only (${modelSuggestions.size})", fontSize = 11.sp) }
-                                        )
-                                        Text(
-                                            "Tap Models to refresh live :free list",
-                                            fontSize = 10.5.sp,
-                                            color = cs.onSurfaceVariant
-                                        )
-                                    }
-                                }
-                                Row(
-                                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    modelSuggestions.forEach { mId ->
-                                        AssistChip(
-                                            onClick = { apiModel = mId },
-                                            label = {
-                                                Text(
-                                                    mId.substringAfterLast('/'),
-                                                    fontSize = 11.sp,
-                                                    color = if (apiModel == mId) cs.primary else cs.onSurfaceVariant
-                                                )
-                                            }
-                                        )
-                                    }
-                                }
-
-                                OutlinedTextField(
-                                    value = apiBaseUrl,
-                                    onValueChange = { apiBaseUrl = it },
-                                    label = { Text("Base URL") },
-                                    singleLine = true,
-                                    modifier = Modifier.fillMaxWidth()
-                                )
-
-                                Row(
-                                    modifier = Modifier.fillMaxWidth().clickable { enableProfileFailover = !enableProfileFailover },
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text("Include in Auto-Failover Pool", fontSize = 12.sp, color = cs.onSurface, modifier = Modifier.weight(1f))
-                                    Switch(checked = enableProfileFailover, onCheckedChange = { enableProfileFailover = it })
-                                }
-
-                                // Action buttons: Save & Activate | Test | Fetch /models
-                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Button(
-                                        onClick = {
-                                            val cleanBase = OpenAiCompatibleClient.normalizeBaseUrl(apiBaseUrl)
-                                            apiBaseUrl = cleanBase
-                                            vm.saveCloudProfile(
-                                                SavedCloudProfile(
-                                                    presetId = selectedPreset.id,
-                                                    displayName = selectedPreset.displayName,
-                                                    baseUrl = cleanBase,
-                                                    modelName = apiModel.trim(),
-                                                    apiKey = apiKey.trim(),
-                                                    contextLength = selectedPreset.defaultContextLength,
-                                                    maxTokens = selectedPreset.defaultMaxTokens,
-                                                    enabledForFailover = enableProfileFailover
-                                                ),
-                                                activate = true
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            Icon(Icons.Default.CheckCircle, contentDescription = null, tint = ext.success, modifier = Modifier.size(15.dp))
+                                            Text(
+                                                "Detected: ${detectedPreset.displayName} · ${detectedPreset.defaultModel}",
+                                                fontSize = 11.5.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = ext.success
                                             )
-                                        },
-                                        shape = RoundedCornerShape(12.dp),
-                                        modifier = Modifier.weight(1.3f)
-                                    ) {
-                                        Text("Save & Use", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                                    }
-                                    OutlinedButton(
-                                        onClick = {
-                                            val cleanBase = OpenAiCompatibleClient.normalizeBaseUrl(apiBaseUrl)
-                                            apiBaseUrl = cleanBase
-                                            vm.testCloudConnection(selectedPreset.id, cleanBase, apiKey, apiModel)
-                                        },
-                                        enabled = state.testingCloudPresetId == null,
-                                        shape = RoundedCornerShape(12.dp),
-                                        modifier = Modifier.weight(0.85f)
-                                    ) {
-                                        if (state.testingCloudPresetId == selectedPreset.id) {
-                                            CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
-                                        } else {
-                                            Text("Test", fontSize = 12.sp)
                                         }
                                     }
-                                    OutlinedButton(
-                                        onClick = {
-                                            val cleanBase = OpenAiCompatibleClient.normalizeBaseUrl(apiBaseUrl)
-                                            apiBaseUrl = cleanBase
-                                            vm.fetchCloudModels(selectedPreset.id, cleanBase, apiKey)
-                                        },
-                                        enabled = state.fetchingCloudModelsFor == null,
-                                        shape = RoundedCornerShape(12.dp),
-                                        modifier = Modifier.weight(0.95f)
+                                } else if (quickApiKey.trim().length >= 6) {
+                                    Text(
+                                        "Key prefix not recognized — pick its provider:",
+                                        fontSize = 11.sp,
+                                        color = ext.warning
+                                    )
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                                     ) {
-                                        if (state.fetchingCloudModelsFor == selectedPreset.id) {
-                                            CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
-                                        } else {
-                                            Text("Models", fontSize = 12.sp)
+                                        CloudProviderCatalog.presets.filter { it.id != "custom" }.forEach { pr ->
+                                            FilterChip(
+                                                selected = quickOverridePresetId == pr.id,
+                                                onClick = { quickOverridePresetId = pr.id },
+                                                label = { Text(pr.shortName, fontSize = 11.sp) }
+                                            )
+                                        }
+                                    }
+                                }
+
+                                Button(
+                                    onClick = {
+                                        vm.quickConnectApiKey(quickApiKey, overridePresetId = quickOverridePresetId)
+                                        quickApiKey = ""
+                                        quickOverridePresetId = null
+                                    },
+                                    enabled = detectedPreset != null && !state.quickConnecting,
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    if (state.quickConnecting) {
+                                        CircularProgressIndicator(modifier = Modifier.size(15.dp), strokeWidth = 2.dp, color = cs.onPrimary)
+                                        Spacer(Modifier.width(8.dp))
+                                        Text("Connecting...", fontSize = 12.5.sp)
+                                    } else {
+                                        Icon(Icons.Default.Bolt, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(
+                                            if (detectedPreset != null) "Connect ${detectedPreset.shortName}" else "Paste Key to Connect",
+                                            fontSize = 12.5.sp,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    }
+                                }
+
+                                // 1-tap Get Free Key shortcuts
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text("Get Free Key:", fontSize = 11.sp, color = cs.onSurfaceVariant)
+                                    CloudProviderCatalog.presets.filter { it.keySignupUrl.isNotBlank() }.take(5).forEach { pr ->
+                                        AssistChip(
+                                            onClick = { vm.openExternalUrl(pr.keySignupUrl) },
+                                            label = { Text(pr.shortName, fontSize = 11.sp) },
+                                            trailingIcon = { Icon(Icons.Default.ArrowOutward, contentDescription = null, modifier = Modifier.size(12.dp)) }
+                                        )
+                                    }
+                                }
+
+                                // Connected Cloud Keys quick switcher
+                                val readyClouds = state.cloudProfiles.filter { p ->
+                                    val pr = CloudProviderCatalog.byId(p.presetId)
+                                    p.isReady(pr?.requiresApiKey ?: true) && p.presetId != "custom"
+                                }
+                                if (readyClouds.isNotEmpty()) {
+                                    HorizontalDivider(color = ext.hairline)
+                                    Text("Connected Free Keys", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = cs.onSurfaceVariant)
+                                    readyClouds.forEach { prof ->
+                                        val isActive = state.llmConfig.providerType == ModelProviderType.OPENAI_COMPATIBLE &&
+                                            state.llmConfig.activeCloudPresetId == prof.presetId
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .border(0.75.dp, if (isActive) ext.success else ext.hairline, RoundedCornerShape(10.dp))
+                                                .clickable { vm.activateCloudProfile(prof) }
+                                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(if (isActive) ext.success else cs.primary))
+                                            Spacer(Modifier.width(8.dp))
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(prof.displayName, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = cs.onSurface)
+                                                Text(prof.modelName, fontSize = 11.sp, color = cs.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            }
+                                            Text(
+                                                if (isActive) "Active" else "Use",
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = if (isActive) ext.success else cs.primary
+                                            )
                                         }
                                     }
                                 }
 
                                 state.cloudTestStatus?.let { status ->
                                     val isOk = status.startsWith("OK:") || status.startsWith("Loaded")
-                                    Text(
-                                        status,
-                                        fontSize = 11.5.sp,
-                                        color = if (isOk) ext.success else ext.danger
+                                    Text(status, fontSize = 11.5.sp, color = if (isOk) ext.success else ext.danger)
+                                }
+                            }
+                        }
+                    }
+
+                    // Collapsible Advanced: Pick Specific Model, Base URL, Live /models Fetch, or Custom LAN/Ollama
+                    item {
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = cs.surface),
+                            modifier = Modifier.fillMaxWidth().border(0.75.dp, ext.hairline, RoundedCornerShape(14.dp))
+                        ) {
+                            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().clickable { advancedExpanded = !advancedExpanded },
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text("Advanced · Change Model, Base URL & LAN", style = MaterialTheme.typography.titleMedium, color = cs.onSurface)
+                                        Text("Customize model ID, browse live /models, or connect Ollama / LM Studio.", fontSize = 11.sp, color = cs.onSurfaceVariant)
+                                    }
+                                    Icon(
+                                        if (advancedExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                                        contentDescription = "Toggle Advanced",
+                                        tint = cs.onSurfaceVariant
                                     )
+                                }
+
+                                AnimatedVisibility(visible = advancedExpanded) {
+                                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                        // Horizontal 1-tap preset selector chips
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            CloudProviderCatalog.presets.forEach { preset ->
+                                                val prof = state.cloudProfiles.firstOrNull { it.presetId == preset.id }
+                                                val isReady = prof?.isReady(preset.requiresApiKey) == true
+                                                val isSelected = selectedPresetId == preset.id
+                                                val isActive = state.llmConfig.providerType == ModelProviderType.OPENAI_COMPATIBLE &&
+                                                    state.llmConfig.activeCloudPresetId == preset.id
+                                                FilterChip(
+                                                    selected = isSelected,
+                                                    onClick = { selectedPresetId = preset.id },
+                                                    label = {
+                                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                                            if (isReady) {
+                                                                Box(
+                                                                    modifier = Modifier.size(6.dp).clip(CircleShape)
+                                                                        .background(if (isActive) ext.success else cs.primary)
+                                                                )
+                                                            }
+                                                            Text(preset.shortName, fontSize = 12.sp)
+                                                        }
+                                                    }
+                                                )
+                                            }
+                                        }
+
+                                        OutlinedTextField(
+                                            value = apiKey,
+                                            onValueChange = { apiKey = it },
+                                            label = {
+                                                Text(
+                                                    if (selectedPreset.requiresApiKey) "${selectedPreset.shortName} API Key"
+                                                    else "API Key (optional for LAN)"
+                                                )
+                                            },
+                                            singleLine = true,
+                                            visualTransformation = if (showApiKey) VisualTransformation.None else PasswordVisualTransformation(),
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+
+                                        OutlinedTextField(
+                                            value = apiModel,
+                                            onValueChange = { apiModel = it },
+                                            label = { Text("Model ID") },
+                                            singleLine = true,
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+
+                                        val modelSuggestions = remember(selectedPresetId, state.fetchedCloudModels, openRouterFreeOnly) {
+                                            val live = state.fetchedCloudModels[selectedPresetId].orEmpty()
+                                            val combined = (selectedPreset.suggestedModels + live).distinct()
+                                            val filtered = if (selectedPresetId == "openrouter" && openRouterFreeOnly) {
+                                                combined.filter { it == "openrouter/free" || it.endsWith(":free") }
+                                            } else {
+                                                combined
+                                            }
+                                            filtered.take(40)
+                                        }
+                                        if (selectedPresetId == "openrouter") {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                            ) {
+                                                FilterChip(
+                                                    selected = openRouterFreeOnly,
+                                                    onClick = { openRouterFreeOnly = !openRouterFreeOnly },
+                                                    label = { Text("Free only (${modelSuggestions.size})", fontSize = 11.sp) }
+                                                )
+                                                Text("Tap Models to refresh live :free list", fontSize = 10.5.sp, color = cs.onSurfaceVariant)
+                                            }
+                                        }
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            modelSuggestions.forEach { mId ->
+                                                AssistChip(
+                                                    onClick = { apiModel = mId },
+                                                    label = {
+                                                        Text(
+                                                            mId.substringAfterLast('/'),
+                                                            fontSize = 11.sp,
+                                                            color = if (apiModel == mId) cs.primary else cs.onSurfaceVariant
+                                                        )
+                                                    }
+                                                )
+                                            }
+                                        }
+
+                                        OutlinedTextField(
+                                            value = apiBaseUrl,
+                                            onValueChange = { apiBaseUrl = it },
+                                            label = { Text("Base URL") },
+                                            singleLine = true,
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth().clickable { enableProfileFailover = !enableProfileFailover },
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text("Include in Auto-Failover Pool", fontSize = 12.sp, color = cs.onSurface, modifier = Modifier.weight(1f))
+                                            Switch(checked = enableProfileFailover, onCheckedChange = { enableProfileFailover = it })
+                                        }
+
+                                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            Button(
+                                                onClick = {
+                                                    val cleanBase = OpenAiCompatibleClient.normalizeBaseUrl(apiBaseUrl)
+                                                    apiBaseUrl = cleanBase
+                                                    vm.saveCloudProfile(
+                                                        SavedCloudProfile(
+                                                            presetId = selectedPreset.id,
+                                                            displayName = selectedPreset.displayName,
+                                                            baseUrl = cleanBase,
+                                                            modelName = apiModel.trim(),
+                                                            apiKey = apiKey.trim(),
+                                                            contextLength = selectedPreset.defaultContextLength,
+                                                            maxTokens = selectedPreset.defaultMaxTokens,
+                                                            enabledForFailover = enableProfileFailover
+                                                        ),
+                                                        activate = true
+                                                    )
+                                                },
+                                                shape = RoundedCornerShape(12.dp),
+                                                modifier = Modifier.weight(1.3f)
+                                            ) {
+                                                Text("Save & Use", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                            }
+                                            OutlinedButton(
+                                                onClick = {
+                                                    val cleanBase = OpenAiCompatibleClient.normalizeBaseUrl(apiBaseUrl)
+                                                    apiBaseUrl = cleanBase
+                                                    vm.testCloudConnection(selectedPreset.id, cleanBase, apiKey, apiModel)
+                                                },
+                                                enabled = state.testingCloudPresetId == null,
+                                                shape = RoundedCornerShape(12.dp),
+                                                modifier = Modifier.weight(0.85f)
+                                            ) {
+                                                if (state.testingCloudPresetId == selectedPreset.id) {
+                                                    CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                                                } else {
+                                                    Text("Test", fontSize = 12.sp)
+                                                }
+                                            }
+                                            OutlinedButton(
+                                                onClick = {
+                                                    val cleanBase = OpenAiCompatibleClient.normalizeBaseUrl(apiBaseUrl)
+                                                    apiBaseUrl = cleanBase
+                                                    vm.fetchCloudModels(selectedPreset.id, cleanBase, apiKey)
+                                                },
+                                                enabled = state.fetchingCloudModelsFor == null,
+                                                shape = RoundedCornerShape(12.dp),
+                                                modifier = Modifier.weight(0.95f)
+                                            ) {
+                                                if (state.fetchingCloudModelsFor == selectedPreset.id) {
+                                                    CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                                                } else {
+                                                    Text("Models", fontSize = 12.sp)
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }

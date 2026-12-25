@@ -172,11 +172,33 @@ class AppContainer(val context: Context) {
 
     fun buildFailoverCandidates(activeConfig: LlmConfig): List<FailoverCandidate> {
         val list = mutableListOf<FailoverCandidate>()
+
+        // 1) Same-Key Smart Model Fallback FIRST (e.g. dead Nvidia :free 404 -> openrouter/free on same key!)
+        val activePreset = CloudProviderCatalog.byId(activeConfig.activeCloudPresetId)
+            ?: CloudProviderCatalog.detectFromApiKey(activeConfig.apiKey)
+        if (activePreset != null && activeConfig.providerType == ModelProviderType.OPENAI_COMPATIBLE && activeConfig.apiKey.isNotBlank()) {
+            for (fallbackModel in activePreset.fallbackModels) {
+                if (fallbackModel.equals(activeConfig.modelName, ignoreCase = true)) continue
+                list.add(
+                    FailoverCandidate(
+                        id = "${activePreset.id}_fallback_$fallbackModel",
+                        label = "${activePreset.shortName} ($fallbackModel)",
+                        client = openAiCompatibleClient,
+                        config = activeConfig.copy(
+                            baseUrl = activePreset.baseUrl,
+                            modelName = fallbackModel,
+                            activeCloudPresetId = activePreset.id
+                        )
+                    )
+                )
+            }
+        }
+
+        // 2) Cross-Provider Failover across all other ready saved cloud profiles
         for (profile in listSavedCloudProfiles()) {
             val preset = CloudProviderCatalog.byId(profile.presetId)
             val requiresKey = preset?.requiresApiKey ?: true
             if (!profile.enabledForFailover || !profile.isReady(requiresKey)) continue
-            // Skip custom localhost unless explicitly chosen as primary
             if (profile.presetId == "custom" && profile.baseUrl.contains("127.0.0.1")) continue
             list.add(
                 FailoverCandidate(
@@ -195,6 +217,8 @@ class AppContainer(val context: Context) {
                 )
             )
         }
+
+        // 3) Offline Local GGUF Fallback when phone has no network
         if (activeConfig.offlineLocalFallbackEnabled && LlamaCppBridge.isModelLoaded()) {
             val localName = LlamaCppBridge.loadedPath().substringAfterLast('/').ifBlank { "Local GGUF" }
             list.add(
@@ -212,6 +236,42 @@ class AppContainer(val context: Context) {
             )
         }
         return list
+    }
+
+    // --- Thread Metadata (Rename / Pin / Delete) ---
+    fun listThreadMetadata(): Map<String, com.localagent.app.core.model.ThreadMetadata> {
+        val raw = llmPrefs.getString("thread_metadata", null) ?: return emptyMap()
+        return runCatching {
+            prefsJson.decodeFromString<List<com.localagent.app.core.model.ThreadMetadata>>(raw)
+                .associateBy { it.threadId }
+        }.getOrDefault(emptyMap())
+    }
+
+    private fun saveThreadMetadataMap(map: Map<String, com.localagent.app.core.model.ThreadMetadata>) {
+        runCatching {
+            llmPrefs.edit().putString("thread_metadata", prefsJson.encodeToString(map.values.toList())).apply()
+        }
+    }
+
+    fun renameThread(threadId: String, newTitle: String) {
+        val map = listThreadMetadata().toMutableMap()
+        val cur = map[threadId] ?: com.localagent.app.core.model.ThreadMetadata(threadId)
+        map[threadId] = cur.copy(customTitle = newTitle.trim())
+        saveThreadMetadataMap(map)
+    }
+
+    fun togglePinThread(threadId: String) {
+        val map = listThreadMetadata().toMutableMap()
+        val cur = map[threadId] ?: com.localagent.app.core.model.ThreadMetadata(threadId)
+        map[threadId] = cur.copy(pinned = !cur.pinned)
+        saveThreadMetadataMap(map)
+    }
+
+    fun deleteThreadMetadata(threadId: String) {
+        val map = listThreadMetadata().toMutableMap()
+        if (map.remove(threadId) != null) {
+            saveThreadMetadataMap(map)
+        }
     }
 
     fun activeLlmClient(): LlmClient {
@@ -237,7 +297,8 @@ class AppContainer(val context: Context) {
         traceStore = traceStore,
         controlsNode = controlsNode,
         ragEngine = ragEngine,
-        workspaceDir = workspaceDir
+        workspaceDir = workspaceDir,
+        fileAccessManager = fileAccessManager
     )
     val multiAgentCoordinator = com.localagent.app.core.multiagent.MultiAgentCoordinator(
         graphEngine = graphEngine,
