@@ -1,0 +1,71 @@
+package com.localagent.app.core.model
+
+import kotlinx.serialization.Serializable
+
+@Serializable
+enum class PermissionMode(val label: String, val shortDescription: String) {
+    SANDBOXED(
+        label = "Sandboxed",
+        shortDescription = "Least privilege. Read-only auto; writes, terminal & browser actions need approval."
+    ),
+    BALANCED(
+        label = "Balanced",
+        shortDescription = "Auto-allows safe local reads/writes & utility commands; guards deletes, shell mutations & risky compositions."
+    ),
+    UNRESTRICTED(
+        label = "Unrestricted",
+        shortDescription = "Power mode. Enabled tools execute directly with full trace logging & recursion limits."
+    )
+}
+
+@Serializable
+enum class ToolCategory(val label: String) {
+    FILES("Files"),
+    TERMINAL("Terminal"),
+    BROWSER("Browser"),
+    GITHUB("GitHub"),
+    MCP("MCP"),
+    RAG("RAG")
+}
+
+@Serializable
+data class ToolToggles(
+    val filesEnabled: Boolean = true,
+    val terminalEnabled: Boolean = true,
+    val browserEnabled: Boolean = true,
+    val githubEnabled: Boolean = true,
+    val mcpEnabled: Boolean = true,
+    val ragEnabled: Boolean = true
+) {
+    fun isEnabled(category: ToolCategory): Boolean = when (category) {
+        ToolCategory.FILES -> filesEnabled
+        ToolCategory.TERMINAL -> terminalEnabled
+        ToolCategory.BROWSER -> browserEnabled
+        ToolCategory.GITHUB -> githubEnabled
+        ToolCategory.MCP -> mcpEnabled
+        ToolCategory.RAG -> ragEnabled
+    }
+
+    fun toggle(category: ToolCategory): ToolToggles = when (category) {
+        ToolCategory.FILES -> copy(filesEnabled = !filesEnabled)
+        ToolCategory.TERMINAL -> copy(terminalEnabled = !terminalEnabled)
+        ToolCategory.BROWSER -> copy(browserEnabled = !browserEnabled)
+        ToolCategory.GITHUB -> copy(githubEnabled = !githubEnabled)
+        ToolCategory.MCP -> copy(mcpEnabled = !mcpEnabled)
+        ToolCategory.RAG -> copy(ragEnabled = !ragEnabled)
+    }
+}
+
+@Serializable
+data class PermissionPolicy(
+    val mode: PermissionMode = PermissionMode.SANDBOXED,
+    val toggles: ToolToggles = ToolToggles(),
+    val allFilesAccessEnabled: Boolean = false,
+    val allowedDomains: List<String> = emptyList(),
+    val blockedDomains: List<String> = listOf("169.254.169.254", "metadata.google.internal"),
+    val dualLlmGuardEnabled: Boolean = false,
+    val maxSteps: Int = 12,
+    val recursionLimit: Int = 24,
+    val tokenBudget: Int = 4096,
+    val ownerActorId: String = "local-owner"
+)

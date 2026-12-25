@@ -1,0 +1,34 @@
+# Android / Gradle build outputs
+.gradle/
+build/
+app/build/
+app/.cxx/
+captures/
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+
+# Local machine config & signing secrets (NEVER commit!)
+local.properties
+keystore/
+*.jks
+*.keystore
+*.p12
+*.pepk
+
+# Cloned native llama.cpp source (fetched via scripts/setup-llama-cpp.ps1 or CI)
+app/src/main/cpp/llama.cpp/
+
+# Local LLM model weights
+*.gguf
+*.bin
+*.safetensors
+
+# IDE & OS files
+.idea/
+*.iml
+.vscode/
+.DS_Store
+Thumbs.db

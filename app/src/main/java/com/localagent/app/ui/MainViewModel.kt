@@ -1,0 +1,609 @@
+package com.localagent.app.ui
+
+import android.app.Application
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.localagent.app.core.evals.EvalReport
+import com.localagent.app.core.llm.LlamaCppBridge
+import com.localagent.app.core.llm.LlmConfig
+import com.localagent.app.core.model.*
+import com.localagent.app.core.rag.RagSearchHit
+import com.localagent.app.core.tools.SafFolderGrant
+import com.localagent.app.core.tools.UnifiedFileEntry
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.launch
+import java.io.File
+import java.util.UUID
+
+data class ToolActivityItem(
+    val id: String,
+    val toolName: String,
+    val status: String,
+    val preview: String
+)
+
+data class MainUiState(
+    val threadId: String = "thread-${UUID.randomUUID().toString().take(8)}",
+    val messages: List<ChatMessage> = emptyList(),
+    val currentPlan: ExecutionPlan? = null,
+    val pendingApproval: PendingApproval? = null,
+    val resumableThreads: List<CheckpointRecord> = emptyList(),
+    val toolActivity: List<ToolActivityItem> = emptyList(),
+    val guardrailWarnings: List<String> = emptyList(),
+    val multiAgentStatus: Map<SpecialistRole, String> = emptyMap(),
+    val isRunning: Boolean = false,
+    val activeNodeLabel: String = "IDLE",
+    val policy: PermissionPolicy = PermissionPolicy(),
+    val agentMode: AgentMode = AgentMode.SINGLE,
+    val llmConfig: LlmConfig = LlmConfig(providerType = ModelProviderType.MOCK, modelName = "mock-offline-agent"),
+    val nativeBackendCompiled: Boolean = false,
+    val loadedGgufPath: String = "",
+    val installedModels: List<LocalModelInfo> = emptyList(),
+    val curatedModels: List<ModelCatalogEntry> = emptyList(),
+    val hfSearchResults: List<HfModelSearchResult> = emptyList(),
+    val hfRepoFiles: Map<String, List<HfRepoFile>> = emptyMap(),
+    val hfSearching: Boolean = false,
+    val activeDownload: DownloadProgress? = null,
+    val totalRamBytes: Long = 0L,
+    val availRamBytes: Long = 0L,
+    val workspaceEntries: List<UnifiedFileEntry> = emptyList(),
+    val safGrants: List<SafFolderGrant> = emptyList(),
+    val allFilesPermissionGranted: Boolean = false,
+    val ragDocs: List<RagDocumentRecord> = emptyList(),
+    val ragSearchResults: List<RagSearchHit> = emptyList(),
+    val notes: List<NoteRecord> = emptyList(),
+    val tasks: List<TaskRecord> = emptyList(),
+    val mcpServers: List<McpServerConfig> = emptyList(),
+    val discoveredMcpTools: List<String> = emptyList(),
+    val traces: List<TraceSpan> = emptyList(),
+    val evalReport: EvalReport? = null,
+    val evalRunning: Boolean = false,
+    val githubDefaultRepo: String = com.localagent.app.core.github.AppUpdater.DEFAULT_REPO,
+    val githubPatSet: Boolean = false,
+    val latestRelease: GitHubReleaseInfo? = null,
+    val updateAvailable: Boolean = false,
+    val checkingUpdate: Boolean = false,
+    val updateDownloadProgress: DownloadProgress? = null,
+    val statusBanner: String? = null
+)
+
+class MainViewModel(application: Application) : AndroidViewModel(application) {
+    val container = AppContainer(application.applicationContext)
+
+    private val _uiState = MutableStateFlow(MainUiState())
+    val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
+
+    val terminalLines = container.terminalManager.lines
+    val browserUiState = container.browserController.uiState
+
+    private var runJob: Job? = null
+    private var downloadJob: Job? = null
+
+    init {
+        refreshAllState()
+        viewModelScope.launch {
+            val tools = container.mcpClientManager.refreshAndRegisterAll()
+            _uiState.update { it.copy(discoveredMcpTools = tools) }
+        }
+    }
+
+    fun refreshAllState() {
+        val (totalRam, availRam) = container.modelHub.getDeviceMemoryInfo()
+        val entries = container.fileAccessManager.listEntries(".", _uiState.value.policy.allFilesAccessEnabled)
+            .getOrDefault(emptyList())
+        _uiState.update {
+            it.copy(
+                nativeBackendCompiled = LlamaCppBridge.isBackendCompiled(),
+                loadedGgufPath = LlamaCppBridge.loadedPath(),
+                installedModels = container.modelRegistryStore.listModels(),
+                curatedModels = container.modelHub.curatedCatalog(),
+                totalRamBytes = totalRam,
+                availRamBytes = availRam,
+                workspaceEntries = entries,
+                safGrants = container.fileAccessManager.listSafGrants(),
+                allFilesPermissionGranted = container.fileAccessManager.isAllFilesAccessGranted(),
+                ragDocs = container.ragEngine.listDocuments(),
+                notes = container.notesTasksStore.listNotes(),
+                tasks = container.notesTasksStore.listTasks(),
+                mcpServers = container.mcpServerConfigStore.listServers(),
+                traces = container.traceStore.listSpans(limit = 120),
+                githubDefaultRepo = container.getGitHubDefaultRepo(),
+                githubPatSet = !container.getGitHubPat().isNullOrBlank(),
+                resumableThreads = container.graphEngine.listThreads()
+                    .filter { cp -> cp.status == GraphRunStatus.WAITING_APPROVAL || cp.status == GraphRunStatus.RUNNING }
+            )
+        }
+    }
+
+    // --- Chatbox Permission Controls ---
+    fun setPermissionMode(mode: PermissionMode) {
+        _uiState.update { it.copy(policy = it.policy.copy(mode = mode)) }
+    }
+
+    fun toggleToolCategory(category: ToolCategory) {
+        _uiState.update { it.copy(policy = it.policy.copy(toggles = it.policy.toggles.toggle(category))) }
+    }
+
+    fun setAgentMode(mode: AgentMode) {
+        _uiState.update { it.copy(agentMode = mode) }
+    }
+
+    fun updatePolicy(transform: (PermissionPolicy) -> PermissionPolicy) {
+        _uiState.update { it.copy(policy = transform(it.policy)) }
+        refreshAllState()
+    }
+
+    // --- Chat & Graph Execution ---
+    fun newThread() {
+        runJob?.cancel()
+        _uiState.update {
+            it.copy(
+                threadId = "thread-${UUID.randomUUID().toString().take(8)}",
+                messages = emptyList(),
+                currentPlan = null,
+                pendingApproval = null,
+                toolActivity = emptyList(),
+                guardrailWarnings = emptyList(),
+                multiAgentStatus = emptyMap(),
+                isRunning = false,
+                activeNodeLabel = "IDLE"
+            )
+        }
+    }
+
+    fun sendMessage(prompt: String) {
+        val text = prompt.trim()
+        if (text.isEmpty() || _uiState.value.isRunning) return
+        val s = _uiState.value
+
+        val userMsg = ChatMessage(
+            id = "u-${UUID.randomUUID().toString().take(8)}",
+            role = ChatRole.USER,
+            content = text
+        )
+        _uiState.update {
+            it.copy(
+                messages = it.messages + userMsg,
+                isRunning = true,
+                pendingApproval = null,
+                toolActivity = emptyList(),
+                multiAgentStatus = emptyMap(),
+                guardrailWarnings = emptyList(),
+                activeNodeLabel = "PLAN"
+            )
+        }
+
+        val flow = if (s.agentMode == AgentMode.MULTI_AGENT) {
+            container.multiAgentCoordinator.runTeam(s.threadId, text, s.policy)
+        } else {
+            container.graphEngine.startRun(s.threadId, text, s.policy, s.agentMode, s.messages)
+        }
+
+        runJob = viewModelScope.launch {
+            collectGraphEvents(flow)
+        }
+    }
+
+    fun stopRun() {
+        runJob?.cancel()
+        LlamaCppBridge.cancel()
+        _uiState.update { it.copy(isRunning = false, activeNodeLabel = "STOPPED") }
+    }
+
+    fun submitApproval(decision: ApprovalDecision) {
+        val s = _uiState.value
+        val pending = s.pendingApproval ?: return
+        _uiState.update { it.copy(pendingApproval = null, isRunning = true, activeNodeLabel = "RESUME") }
+        runJob = viewModelScope.launch {
+            val flow = container.graphEngine.resumeRun(pending.threadId, decision, actorId = s.policy.ownerActorId)
+            collectGraphEvents(flow)
+        }
+    }
+
+    fun resumeThread(record: CheckpointRecord) {
+        val st = record.state
+        _uiState.update {
+            it.copy(
+                threadId = record.threadId,
+                messages = st.messages.filter { m -> m.role == ChatRole.USER || m.role == ChatRole.ASSISTANT },
+                currentPlan = st.plan,
+                pendingApproval = st.pendingApproval,
+                guardrailWarnings = st.guardrailWarnings,
+                statusBanner = "Restored checkpoint (${st.status.name})"
+            )
+        }
+        if (st.status == GraphRunStatus.RUNNING) {
+            runJob = viewModelScope.launch {
+                collectGraphEvents(container.graphEngine.resumeRun(record.threadId, null, st.policy.ownerActorId))
+            }
+        }
+    }
+
+    private suspend fun collectGraphEvents(flow: Flow<GraphStreamEvent>) {
+        try {
+            flow.collect { ev ->
+                when (ev) {
+                    is GraphStreamEvent.NodeEntered -> _uiState.update { it.copy(activeNodeLabel = ev.node.name) }
+                    is GraphStreamEvent.PlanUpdated -> _uiState.update { it.copy(currentPlan = ev.plan) }
+                    is GraphStreamEvent.AssistantMessage -> {
+                        if (ev.message.content.isNotBlank()) {
+                            _uiState.update { it.copy(messages = it.messages + ev.message) }
+                        }
+                    }
+                    is GraphStreamEvent.TokenDelta -> {}
+                    is GraphStreamEvent.ToolStarted -> _uiState.update {
+                        it.copy(toolActivity = it.toolActivity + ToolActivityItem(ev.request.id, ev.request.name, "RUNNING", ev.request.argumentsJson.take(90)))
+                    }
+                    is GraphStreamEvent.ToolFinished -> _uiState.update { state ->
+                        val updated = state.toolActivity.map { item ->
+                            if (item.id == ev.result.toolCallId) {
+                                item.copy(
+                                    status = if (ev.result.success) "OK ${ev.result.latencyMs}ms" else "ERR",
+                                    preview = (if (ev.result.success) ev.result.output else ev.result.errorMessage.orEmpty()).take(140)
+                                )
+                            } else item
+                        }
+                        state.copy(toolActivity = updated)
+                    }
+                    is GraphStreamEvent.ApprovalRequired -> _uiState.update {
+                        it.copy(pendingApproval = ev.approval, isRunning = false, activeNodeLabel = "HITL_PAUSE")
+                    }
+                    is GraphStreamEvent.GuardrailWarning -> _uiState.update {
+                        it.copy(guardrailWarnings = it.guardrailWarnings + ev.message)
+                    }
+                    is GraphStreamEvent.SpanRecorded -> _uiState.update {
+                        it.copy(traces = (listOf(ev.span) + it.traces).take(120))
+                    }
+                    is GraphStreamEvent.MultiAgentUpdate -> _uiState.update {
+                        it.copy(multiAgentStatus = it.multiAgentStatus + (ev.role to "${ev.status}: ${ev.summary.take(60)}"))
+                    }
+                    is GraphStreamEvent.RunCompleted -> {
+                        _uiState.update { it.copy(isRunning = false, activeNodeLabel = "DONE") }
+                        refreshAllState()
+                    }
+                    is GraphStreamEvent.RunFailed -> {
+                        _uiState.update {
+                            it.copy(
+                                isRunning = false,
+                                activeNodeLabel = "FAILED",
+                                messages = it.messages + ChatMessage("err-${System.currentTimeMillis()}", ChatRole.ASSISTANT, "Run stopped: ${ev.error}")
+                            )
+                        }
+                        refreshAllState()
+                    }
+                }
+            }
+        } catch (t: Throwable) {
+            _uiState.update {
+                it.copy(
+                    isRunning = false,
+                    activeNodeLabel = "ERROR",
+                    statusBanner = t.message ?: "Execution error"
+                )
+            }
+        }
+    }
+
+    // --- Terminal ---
+    fun runTerminalCommand(cmd: String) {
+        viewModelScope.launch {
+            container.terminalManager.runCommand(cmd, source = "user")
+            refreshAllState()
+        }
+    }
+
+    fun clearTerminal() = container.terminalManager.clear()
+
+    fun launchTermux(cmd: String) {
+        val res = container.terminalManager.launchTermuxCommand(cmd)
+        _uiState.update { it.copy(statusBanner = res.getOrElse { e -> e.message }) }
+    }
+
+    // --- Browser ---
+    fun openBrowserUrl(rawInput: String) {
+        val url = if (rawInput.startsWith("http://") || rawInput.startsWith("https://")) rawInput
+        else if (rawInput.contains(".") && !rawInput.contains(" ")) "https://$rawInput"
+        else "https://duckduckgo.com/?q=${java.net.URLEncoder.encode(rawInput, "UTF-8")}"
+        viewModelScope.launch {
+            container.browserController.navigate(url, _uiState.value.policy)
+        }
+    }
+
+    fun ingestCurrentBrowserPageToRag() {
+        viewModelScope.launch {
+            val res = container.browserController.readPageText()
+            res.onSuccess { content ->
+                val state = container.browserController.uiState.value
+                val doc = container.ragEngine.ingestText(
+                    title = state.title.ifBlank { state.currentUrl },
+                    content = content,
+                    sourceUri = state.currentUrl
+                )
+                refreshAllState()
+                _uiState.update { it.copy(statusBanner = "Ingested webpage '${doc.title}' (${doc.chunkCount} chunks)") }
+            }.onFailure { err ->
+                _uiState.update { it.copy(statusBanner = "Failed to read page: ${err.message}") }
+            }
+        }
+    }
+
+    // --- Files & RAG ---
+    fun addSafFolder(treeUri: Uri) {
+        container.fileAccessManager.addSafGrant(treeUri)
+        refreshAllState()
+    }
+
+    fun removeSafFolder(uriString: String) {
+        container.fileAccessManager.removeSafGrant(uriString)
+        refreshAllState()
+    }
+
+    fun openAllFilesSettings(ctx: Context) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            runCatching {
+                val intent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION).apply {
+                    data = Uri.parse("package:${ctx.packageName}")
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                ctx.startActivity(intent)
+            }.onFailure {
+                val fallback = Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                ctx.startActivity(fallback)
+            }
+        }
+    }
+
+    fun createWorkspaceFile(name: String, content: String) {
+        container.fileAccessManager.resolveLocalFile(name, _uiState.value.policy.allFilesAccessEnabled)
+            .onSuccess { f ->
+                f.parentFile?.mkdirs()
+                f.writeText(content, Charsets.UTF_8)
+                refreshAllState()
+                _uiState.update { it.copy(statusBanner = "Saved ${f.name}") }
+            }
+            .onFailure { e -> _uiState.update { it.copy(statusBanner = e.message) } }
+    }
+
+    fun ingestWorkspaceFile(entry: UnifiedFileEntry) {
+        viewModelScope.launch {
+            container.fileAccessManager.readTextFromSafOrLocal(entry.path, _uiState.value.policy.allFilesAccessEnabled)
+                .onSuccess { text ->
+                    val doc = container.ragEngine.ingestText(entry.name, text, entry.path)
+                    refreshAllState()
+                    _uiState.update { it.copy(statusBanner = "Indexed '${doc.title}' (${doc.chunkCount} chunks)") }
+                }
+                .onFailure { e -> _uiState.update { it.copy(statusBanner = "Ingest error: ${e.message}") } }
+        }
+    }
+
+    fun searchRag(query: String) {
+        val hits = container.ragEngine.search(query, topK = 6)
+        _uiState.update { it.copy(ragSearchResults = hits) }
+    }
+
+    fun deleteRagDoc(docId: String) {
+        container.ragEngine.deleteDocument(docId)
+        refreshAllState()
+    }
+
+    // --- Models & Hugging Face Hub ---
+    fun updateLlmConfig(config: LlmConfig) {
+        container.currentLlmConfig = config
+        _uiState.update { it.copy(llmConfig = config) }
+    }
+
+    fun searchHuggingFace(query: String) {
+        if (query.isBlank()) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(hfSearching = true) }
+            val res = container.modelHub.searchHuggingFace(query)
+            res.onSuccess { list ->
+                _uiState.update { it.copy(hfSearchResults = list, hfSearching = false) }
+            }.onFailure { err ->
+                _uiState.update { it.copy(hfSearching = false, statusBanner = "HF search failed: ${err.message}") }
+            }
+        }
+    }
+
+    fun loadRepoFiles(repoId: String) {
+        viewModelScope.launch {
+            val res = container.modelHub.listRepoGgufFiles(repoId)
+            res.onSuccess { files ->
+                _uiState.update { it.copy(hfRepoFiles = it.hfRepoFiles + (repoId to files)) }
+            }.onFailure { err ->
+                _uiState.update { it.copy(statusBanner = "Failed listing files: ${err.message}") }
+            }
+        }
+    }
+
+    fun downloadModel(id: String, displayName: String, fileName: String, url: String) {
+        downloadJob?.cancel()
+        downloadJob = viewModelScope.launch {
+            container.modelHub.downloadModel(id, displayName, fileName, url).collect { prog ->
+                _uiState.update { it.copy(activeDownload = prog) }
+                if (prog.isComplete) {
+                    refreshAllState()
+                    _uiState.update { it.copy(statusBanner = "Downloaded $displayName!") }
+                } else if (prog.error != null) {
+                    _uiState.update { it.copy(statusBanner = "Download error: ${prog.error}") }
+                }
+            }
+        }
+    }
+
+    fun cancelDownload() {
+        downloadJob?.cancel()
+        _uiState.update { it.copy(activeDownload = null, statusBanner = "Download paused (resumable)") }
+    }
+
+    fun importLocalGguf(uri: Uri) {
+        viewModelScope.launch {
+            container.modelHub.importLocalGguf(uri)
+                .onSuccess { info ->
+                    refreshAllState()
+                    _uiState.update { it.copy(statusBanner = "Imported ${info.name} (${info.quant})") }
+                }
+                .onFailure { err -> _uiState.update { it.copy(statusBanner = "Import failed: ${err.message}") } }
+        }
+    }
+
+    fun loadGgufModel(model: LocalModelInfo) {
+        viewModelScope.launch {
+            val ok = LlamaCppBridge.loadModel(model.filePath, _uiState.value.llmConfig.contextLength, _uiState.value.llmConfig.threads)
+            if (ok) {
+                container.modelRegistryStore.setActiveModel(model.id)
+                updateLlmConfig(_uiState.value.llmConfig.copy(providerType = ModelProviderType.LOCAL_GGUF, modelName = model.name))
+                _uiState.update { it.copy(statusBanner = "Loaded ${model.name} on-device!") }
+            } else {
+                val hint = if (!LlamaCppBridge.isBackendCompiled()) " (Native llama.cpp backend not compiled yet; run scripts/setup-llama-cpp.ps1)" else ""
+                _uiState.update { it.copy(statusBanner = "Could not load ${model.name}$hint") }
+            }
+            refreshAllState()
+        }
+    }
+
+    fun unloadGgufModel() {
+        LlamaCppBridge.unloadModel()
+        refreshAllState()
+    }
+
+    fun deleteLocalModel(model: LocalModelInfo) {
+        container.modelHub.deleteInstalledModel(model)
+        refreshAllState()
+    }
+
+    // --- MCP, Notes, Tasks, Traces & Evals ---
+    fun addNote(title: String, content: String) {
+        container.notesTasksStore.upsertNote(NoteRecord("note-${UUID.randomUUID().toString().take(8)}", title, content))
+        refreshAllState()
+    }
+
+    fun addTask(title: String) {
+        container.notesTasksStore.upsertTask(TaskRecord("task-${UUID.randomUUID().toString().take(8)}", title))
+        refreshAllState()
+    }
+
+    fun completeTask(id: String) {
+        container.notesTasksStore.completeTask(id)
+        refreshAllState()
+    }
+
+    fun addMcpServer(name: String, url: String) {
+        container.mcpServerConfigStore.upsertServer(
+            McpServerConfig("srv-${UUID.randomUUID().toString().take(6)}", name, "HTTP", url, true)
+        )
+        viewModelScope.launch {
+            val tools = container.mcpClientManager.refreshAndRegisterAll()
+            _uiState.update { it.copy(discoveredMcpTools = tools, statusBanner = "Synced ${tools.size} MCP tools") }
+            refreshAllState()
+        }
+    }
+
+    fun removeMcpServer(id: String) {
+        container.mcpServerConfigStore.deleteServer(id)
+        viewModelScope.launch {
+            val tools = container.mcpClientManager.refreshAndRegisterAll()
+            _uiState.update { it.copy(discoveredMcpTools = tools) }
+            refreshAllState()
+        }
+    }
+
+    fun runEvalSuite() {
+        if (_uiState.value.evalRunning) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(evalRunning = true) }
+            val report = container.evalSuite.runFullSuite()
+            _uiState.update {
+                it.copy(
+                    evalRunning = false,
+                    evalReport = report,
+                    statusBanner = "Evals complete: ${(report.goldenPassRate * 100).toInt()}% golden, ${report.reliabilityPassedRuns}/${report.reliabilityTotalRuns} reliability"
+                )
+            }
+        }
+    }
+
+    fun exportTraces() {
+        val file: File = container.tracingRecorder.exportJsonl(container.tracesDir)
+        _uiState.update { it.copy(statusBanner = "Exported traces to ${file.name}") }
+    }
+
+    // --- GitHub & Self-Updater ---
+    fun saveGitHubConfig(repo: String, pat: String?) {
+        container.saveGitHubConfig(repo, pat)
+        _uiState.update {
+            it.copy(
+                githubDefaultRepo = container.getGitHubDefaultRepo(),
+                githubPatSet = !container.getGitHubPat().isNullOrBlank(),
+                statusBanner = "GitHub config saved (${container.getGitHubDefaultRepo()})"
+            )
+        }
+    }
+
+    fun clearGitHubPat() {
+        container.clearGitHubPat()
+        _uiState.update { it.copy(githubPatSet = false, statusBanner = "GitHub PAT cleared") }
+    }
+
+    fun checkForUpdates() {
+        if (_uiState.value.checkingUpdate) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(checkingUpdate = true) }
+            val res = container.appUpdater.checkForUpdate(
+                repoSlug = container.getGitHubDefaultRepo(),
+                currentVersion = com.localagent.app.BuildConfig.VERSION_NAME
+            )
+            res.onSuccess { check ->
+                _uiState.update {
+                    it.copy(
+                        checkingUpdate = false,
+                        latestRelease = check.release,
+                        updateAvailable = check.isUpdateAvailable,
+                        statusBanner = if (check.isUpdateAvailable) {
+                            "Update available: ${check.release.tagName}!"
+                        } else {
+                            "Up to date (v${com.localagent.app.BuildConfig.VERSION_NAME})"
+                        }
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        checkingUpdate = false,
+                        statusBanner = "Update check failed: ${err.message}"
+                    )
+                }
+            }
+        }
+    }
+
+    fun downloadAndInstallUpdate(ctx: Context) {
+        val rel = _uiState.value.latestRelease ?: return
+        viewModelScope.launch {
+            runCatching {
+                container.appUpdater.downloadApk(ctx, rel).collect { prog ->
+                    _uiState.update { it.copy(updateDownloadProgress = prog) }
+                    if (prog.isComplete) {
+                        _uiState.update { it.copy(statusBanner = "Launching installer for ${rel.tagName}...") }
+                    } else if (prog.error != null) {
+                        _uiState.update { it.copy(statusBanner = "Update download failed: ${prog.error}") }
+                    }
+                }
+            }.onFailure { err ->
+                _uiState.update { it.copy(statusBanner = "Update error: ${err.message}") }
+            }
+        }
+    }
+
+    fun clearBanner() {
+        _uiState.update { it.copy(statusBanner = null) }
+    }
+}

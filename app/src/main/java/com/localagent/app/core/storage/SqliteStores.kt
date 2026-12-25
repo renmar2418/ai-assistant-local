@@ -1,0 +1,522 @@
+package com.localagent.app.core.storage
+
+import android.content.ContentValues
+import android.database.sqlite.SQLiteDatabase
+import com.localagent.app.core.model.*
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+
+internal val storeJson = Json {
+    ignoreUnknownKeys = true
+    encodeDefaults = true
+}
+
+class SqliteCheckpointStore(private val dbHelper: LocalAgentDbHelper) : CheckpointStore {
+    override fun saveCheckpoint(record: CheckpointRecord) {
+        val cv = ContentValues().apply {
+            put("checkpoint_id", record.checkpointId)
+            put("thread_id", record.threadId)
+            put("parent_checkpoint_id", record.parentCheckpointId)
+            put("state_json", storeJson.encodeToString(record.state))
+            put("status", record.status.name)
+            put("updated_at", record.updatedAtMs)
+        }
+        dbHelper.writableDatabase.insertWithOnConflict(
+            "checkpoints", null, cv, SQLiteDatabase.CONFLICT_REPLACE
+        )
+    }
+
+    override fun getLatestCheckpoint(threadId: String): CheckpointRecord? {
+        val db = dbHelper.readableDatabase
+        db.rawQuery(
+            "SELECT checkpoint_id, thread_id, parent_checkpoint_id, state_json, status, updated_at " +
+                "FROM checkpoints WHERE thread_id = ? ORDER BY updated_at DESC LIMIT 1",
+            arrayOf(threadId)
+        ).use { c ->
+            if (!c.moveToFirst()) return null
+            return CheckpointRecord(
+                checkpointId = c.getString(0),
+                threadId = c.getString(1),
+                parentCheckpointId = c.getString(2),
+                state = storeJson.decodeFromString(c.getString(3)),
+                status = GraphRunStatus.valueOf(c.getString(4)),
+                updatedAtMs = c.getLong(5)
+            )
+        }
+    }
+
+    override fun getCheckpoints(threadId: String): List<CheckpointRecord> {
+        val list = mutableListOf<CheckpointRecord>()
+        dbHelper.readableDatabase.rawQuery(
+            "SELECT checkpoint_id, thread_id, parent_checkpoint_id, state_json, status, updated_at " +
+                "FROM checkpoints WHERE thread_id = ? ORDER BY updated_at ASC",
+            arrayOf(threadId)
+        ).use { c ->
+            while (c.moveToNext()) {
+                list.add(
+                    CheckpointRecord(
+                        checkpointId = c.getString(0),
+                        threadId = c.getString(1),
+                        parentCheckpointId = c.getString(2),
+                        state = storeJson.decodeFromString(c.getString(3)),
+                        status = GraphRunStatus.valueOf(c.getString(4)),
+                        updatedAtMs = c.getLong(5)
+                    )
+                )
+            }
+        }
+        return list
+    }
+
+    override fun listThreads(): List<CheckpointRecord> {
+        val latest = LinkedHashMap<String, CheckpointRecord>()
+        dbHelper.readableDatabase.rawQuery(
+            "SELECT checkpoint_id, thread_id, parent_checkpoint_id, state_json, status, updated_at " +
+                "FROM checkpoints ORDER BY updated_at DESC",
+            null
+        ).use { c ->
+            while (c.moveToNext()) {
+                val threadId = c.getString(1)
+                if (!latest.containsKey(threadId)) {
+                    latest[threadId] = CheckpointRecord(
+                        checkpointId = c.getString(0),
+                        threadId = threadId,
+                        parentCheckpointId = c.getString(2),
+                        state = storeJson.decodeFromString(c.getString(3)),
+                        status = GraphRunStatus.valueOf(c.getString(4)),
+                        updatedAtMs = c.getLong(5)
+                    )
+                }
+            }
+        }
+        return latest.values.toList()
+    }
+
+    override fun deleteThread(threadId: String) {
+        dbHelper.writableDatabase.delete("checkpoints", "thread_id = ?", arrayOf(threadId))
+    }
+}
+
+class SqliteRagStore(private val dbHelper: LocalAgentDbHelper) : RagStore {
+    override fun upsertDocument(doc: RagDocumentRecord, chunks: List<RagChunkRecord>) {
+        val db = dbHelper.writableDatabase
+        db.beginTransaction()
+        try {
+            deleteDocumentInternal(db, doc.docId)
+            val docCv = ContentValues().apply {
+                put("doc_id", doc.docId)
+                put("title", doc.title)
+                put("source_uri", doc.sourceUri)
+                put("mime_type", doc.mimeType)
+                put("chunk_count", chunks.size)
+                put("created_at", doc.createdAtMs)
+            }
+            db.insertWithOnConflict("rag_documents", null, docCv, SQLiteDatabase.CONFLICT_REPLACE)
+
+            for (ch in chunks) {
+                val cv = ContentValues().apply {
+                    put("chunk_id", ch.chunkId)
+                    put("doc_id", ch.docId)
+                    put("chunk_index", ch.chunkIndex)
+                    put("content", ch.content)
+                    put("embedding_json", storeJson.encodeToString(ch.embedding))
+                    put("token_count", ch.tokenCount)
+                }
+                db.insertWithOnConflict("rag_chunks", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+                try {
+                    val ftsCv = ContentValues().apply {
+                        put("chunk_id", ch.chunkId)
+                        put("content", ch.content)
+                    }
+                    db.insert("rag_chunks_fts", null, ftsCv)
+                } catch (_: Throwable) {
+                    // FTS5 optional fallback
+                }
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    override fun listDocuments(): List<RagDocumentRecord> {
+        val list = mutableListOf<RagDocumentRecord>()
+        dbHelper.readableDatabase.rawQuery(
+            "SELECT doc_id, title, source_uri, mime_type, chunk_count, created_at FROM rag_documents ORDER BY created_at DESC",
+            null
+        ).use { c ->
+            while (c.moveToNext()) {
+                list.add(
+                    RagDocumentRecord(
+                        docId = c.getString(0),
+                        title = c.getString(1),
+                        sourceUri = c.getString(2),
+                        mimeType = c.getString(3),
+                        chunkCount = c.getInt(4),
+                        createdAtMs = c.getLong(5)
+                    )
+                )
+            }
+        }
+        return list
+    }
+
+    override fun deleteDocument(docId: String) {
+        val db = dbHelper.writableDatabase
+        db.beginTransaction()
+        try {
+            deleteDocumentInternal(db, docId)
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    private fun deleteDocumentInternal(db: SQLiteDatabase, docId: String) {
+        try {
+            db.execSQL(
+                "DELETE FROM rag_chunks_fts WHERE chunk_id IN (SELECT chunk_id FROM rag_chunks WHERE doc_id = ?)",
+                arrayOf(docId)
+            )
+        } catch (_: Throwable) {
+        }
+        db.delete("rag_chunks", "doc_id = ?", arrayOf(docId))
+        db.delete("rag_documents", "doc_id = ?", arrayOf(docId))
+    }
+
+    override fun getAllChunks(): List<RagChunkRecord> {
+        val list = mutableListOf<RagChunkRecord>()
+        dbHelper.readableDatabase.rawQuery(
+            "SELECT chunk_id, doc_id, chunk_index, content, embedding_json, token_count FROM rag_chunks",
+            null
+        ).use { c ->
+            while (c.moveToNext()) {
+                list.add(
+                    RagChunkRecord(
+                        chunkId = c.getString(0),
+                        docId = c.getString(1),
+                        chunkIndex = c.getInt(2),
+                        content = c.getString(3),
+                        embedding = storeJson.decodeFromString(c.getString(4)),
+                        tokenCount = c.getInt(5)
+                    )
+                )
+            }
+        }
+        return list
+    }
+
+    override fun searchKeyword(query: String, limit: Int): List<Pair<RagChunkRecord, Double>> {
+        val safeTerms = query.lowercase().split(Regex("\\W+")).filter { it.length >= 2 }
+        if (safeTerms.isEmpty()) return emptyList()
+        val matchQuery = safeTerms.joinToString(" OR ") { "\"$it\"*" }
+
+        try {
+            val ftsResults = mutableListOf<Pair<RagChunkRecord, Double>>()
+            dbHelper.readableDatabase.rawQuery(
+                """
+                SELECT rc.chunk_id, rc.doc_id, rc.chunk_index, rc.content, rc.embedding_json, rc.token_count,
+                       bm25(rag_chunks_fts) AS rank
+                FROM rag_chunks_fts
+                JOIN rag_chunks rc ON rc.chunk_id = rag_chunks_fts.chunk_id
+                WHERE rag_chunks_fts MATCH ?
+                ORDER BY rank ASC
+                LIMIT ?
+                """.trimIndent(),
+                arrayOf(matchQuery, limit.toString())
+            ).use { c ->
+                while (c.moveToNext()) {
+                    val chunk = RagChunkRecord(
+                        chunkId = c.getString(0),
+                        docId = c.getString(1),
+                        chunkIndex = c.getInt(2),
+                        content = c.getString(3),
+                        embedding = storeJson.decodeFromString(c.getString(4)),
+                        tokenCount = c.getInt(5)
+                    )
+                    // bm25() returns lower-is-better negative numbers; invert for score
+                    ftsResults.add(chunk to (-c.getDouble(6) + 1.0))
+                }
+            }
+            if (ftsResults.isNotEmpty()) return ftsResults
+        } catch (_: Throwable) {
+            // Fall through to Kotlin scan if FTS5 unsupported
+        }
+
+        val termSet = safeTerms.toSet()
+        return getAllChunks().mapNotNull { chunk ->
+            val lower = chunk.content.lowercase()
+            val hits = termSet.count { lower.contains(it) }
+            if (hits > 0) chunk to hits.toDouble() else null
+        }.sortedByDescending { it.second }.take(limit)
+    }
+}
+
+class SqliteNotesTasksStore(private val dbHelper: LocalAgentDbHelper) : NotesTasksStore {
+    override fun upsertNote(note: NoteRecord) {
+        val cv = ContentValues().apply {
+            put("id", note.id)
+            put("title", note.title)
+            put("content", note.content)
+            put("tags_json", storeJson.encodeToString(note.tags))
+            put("updated_at", note.updatedAtMs)
+        }
+        dbHelper.writableDatabase.insertWithOnConflict("notes", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    override fun listNotes(): List<NoteRecord> {
+        val list = mutableListOf<NoteRecord>()
+        dbHelper.readableDatabase.rawQuery(
+            "SELECT id, title, content, tags_json, updated_at FROM notes ORDER BY updated_at DESC", null
+        ).use { c ->
+            while (c.moveToNext()) {
+                list.add(
+                    NoteRecord(
+                        id = c.getString(0),
+                        title = c.getString(1),
+                        content = c.getString(2),
+                        tags = storeJson.decodeFromString(c.getString(3)),
+                        updatedAtMs = c.getLong(4)
+                    )
+                )
+            }
+        }
+        return list
+    }
+
+    override fun searchNotes(query: String): List<NoteRecord> {
+        val q = query.lowercase()
+        return listNotes().filter {
+            it.title.lowercase().contains(q) || it.content.lowercase().contains(q) ||
+                it.tags.any { t -> t.lowercase().contains(q) }
+        }
+    }
+
+    override fun deleteNote(id: String) {
+        dbHelper.writableDatabase.delete("notes", "id = ?", arrayOf(id))
+    }
+
+    override fun upsertTask(task: TaskRecord) {
+        val cv = ContentValues().apply {
+            put("id", task.id)
+            put("title", task.title)
+            put("details", task.details)
+            put("completed", if (task.completed) 1 else 0)
+            put("priority", task.priority)
+            put("updated_at", task.updatedAtMs)
+        }
+        dbHelper.writableDatabase.insertWithOnConflict("tasks", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    override fun listTasks(): List<TaskRecord> {
+        val list = mutableListOf<TaskRecord>()
+        dbHelper.readableDatabase.rawQuery(
+            "SELECT id, title, details, completed, priority, updated_at FROM tasks ORDER BY completed ASC, priority ASC, updated_at DESC",
+            null
+        ).use { c ->
+            while (c.moveToNext()) {
+                list.add(
+                    TaskRecord(
+                        id = c.getString(0),
+                        title = c.getString(1),
+                        details = c.getString(2),
+                        completed = c.getInt(3) == 1,
+                        priority = c.getInt(4),
+                        updatedAtMs = c.getLong(5)
+                    )
+                )
+            }
+        }
+        return list
+    }
+
+    override fun completeTask(id: String): Boolean {
+        val cv = ContentValues().apply {
+            put("completed", 1)
+            put("updated_at", System.currentTimeMillis())
+        }
+        return dbHelper.writableDatabase.update("tasks", cv, "id = ?", arrayOf(id)) > 0
+    }
+
+    override fun deleteTask(id: String) {
+        dbHelper.writableDatabase.delete("tasks", "id = ?", arrayOf(id))
+    }
+
+    override fun setPreference(key: String, value: String) {
+        val cv = ContentValues().apply {
+            put("pref_key", key)
+            put("pref_value", value)
+            put("updated_at", System.currentTimeMillis())
+        }
+        dbHelper.writableDatabase.insertWithOnConflict("preferences", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    override fun getPreference(key: String): String? {
+        dbHelper.readableDatabase.rawQuery(
+            "SELECT pref_value FROM preferences WHERE pref_key = ?", arrayOf(key)
+        ).use { c ->
+            return if (c.moveToFirst()) c.getString(0) else null
+        }
+    }
+
+    override fun listPreferences(): Map<String, String> {
+        val map = LinkedHashMap<String, String>()
+        dbHelper.readableDatabase.rawQuery(
+            "SELECT pref_key, pref_value FROM preferences ORDER BY pref_key ASC", null
+        ).use { c ->
+            while (c.moveToNext()) {
+                map[c.getString(0)] = c.getString(1)
+            }
+        }
+        return map
+    }
+}
+
+class SqliteTraceStore(private val dbHelper: LocalAgentDbHelper) : TraceStore {
+    override fun recordSpan(span: TraceSpan) {
+        val cv = ContentValues().apply {
+            put("span_id", span.spanId)
+            put("trace_id", span.traceId)
+            put("parent_span_id", span.parentSpanId)
+            put("thread_id", span.threadId)
+            put("name", span.name)
+            put("node_name", span.nodeName)
+            put("status", span.status)
+            put("start_ms", span.startMs)
+            put("end_ms", span.endMs)
+            put("attributes_json", storeJson.encodeToString(span.attributes))
+        }
+        dbHelper.writableDatabase.insertWithOnConflict("traces", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    override fun listSpans(threadId: String?, limit: Int): List<TraceSpan> {
+        val list = mutableListOf<TraceSpan>()
+        val sql = if (threadId == null) {
+            "SELECT span_id, trace_id, parent_span_id, thread_id, name, node_name, status, start_ms, end_ms, attributes_json FROM traces ORDER BY start_ms DESC LIMIT ?"
+        } else {
+            "SELECT span_id, trace_id, parent_span_id, thread_id, name, node_name, status, start_ms, end_ms, attributes_json FROM traces WHERE thread_id = ? ORDER BY start_ms DESC LIMIT ?"
+        }
+        val args = if (threadId == null) arrayOf(limit.toString()) else arrayOf(threadId, limit.toString())
+        dbHelper.readableDatabase.rawQuery(sql, args).use { c ->
+            while (c.moveToNext()) {
+                list.add(
+                    TraceSpan(
+                        spanId = c.getString(0),
+                        traceId = c.getString(1),
+                        parentSpanId = c.getString(2),
+                        threadId = c.getString(3),
+                        name = c.getString(4),
+                        nodeName = c.getString(5),
+                        status = c.getString(6),
+                        startMs = c.getLong(7),
+                        endMs = c.getLong(8),
+                        attributes = storeJson.decodeFromString(c.getString(9))
+                    )
+                )
+            }
+        }
+        return list
+    }
+
+    override fun clear() {
+        dbHelper.writableDatabase.delete("traces", null, null)
+    }
+}
+
+class SqliteModelRegistryStore(private val dbHelper: LocalAgentDbHelper) : ModelRegistryStore {
+    override fun upsertModel(model: LocalModelInfo) {
+        val cv = ContentValues().apply {
+            put("id", model.id)
+            put("name", model.name)
+            put("file_path", model.filePath)
+            put("size_bytes", model.sizeBytes)
+            put("quant", model.quant)
+            put("context_length", model.contextLength)
+            put("source_url", model.sourceUrl)
+            put("is_active", if (model.isActive) 1 else 0)
+        }
+        dbHelper.writableDatabase.insertWithOnConflict("local_models", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    override fun listModels(): List<LocalModelInfo> {
+        val list = mutableListOf<LocalModelInfo>()
+        dbHelper.readableDatabase.rawQuery(
+            "SELECT id, name, file_path, size_bytes, quant, context_length, source_url, is_active FROM local_models ORDER BY name ASC",
+            null
+        ).use { c ->
+            while (c.moveToNext()) {
+                list.add(
+                    LocalModelInfo(
+                        id = c.getString(0),
+                        name = c.getString(1),
+                        filePath = c.getString(2),
+                        sizeBytes = c.getLong(3),
+                        quant = c.getString(4),
+                        contextLength = c.getInt(5),
+                        sourceUrl = c.getString(6),
+                        isActive = c.getInt(7) == 1
+                    )
+                )
+            }
+        }
+        return list
+    }
+
+    override fun getActiveModel(): LocalModelInfo? = listModels().firstOrNull { it.isActive }
+
+    override fun setActiveModel(id: String?) {
+        val db = dbHelper.writableDatabase
+        db.beginTransaction()
+        try {
+            db.execSQL("UPDATE local_models SET is_active = 0")
+            if (id != null) {
+                db.execSQL("UPDATE local_models SET is_active = 1 WHERE id = ?", arrayOf(id))
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    override fun deleteModel(id: String) {
+        dbHelper.writableDatabase.delete("local_models", "id = ?", arrayOf(id))
+    }
+}
+
+class SqliteMcpServerConfigStore(private val dbHelper: LocalAgentDbHelper) : McpServerConfigStore {
+    override fun upsertServer(server: McpServerConfig) {
+        val cv = ContentValues().apply {
+            put("id", server.id)
+            put("name", server.name)
+            put("transport_type", server.transportType)
+            put("endpoint_url", server.endpointUrl)
+            put("enabled", if (server.enabled) 1 else 0)
+        }
+        dbHelper.writableDatabase.insertWithOnConflict("mcp_servers", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    override fun listServers(): List<McpServerConfig> {
+        val list = mutableListOf<McpServerConfig>()
+        dbHelper.readableDatabase.rawQuery(
+            "SELECT id, name, transport_type, endpoint_url, enabled FROM mcp_servers ORDER BY name ASC",
+            null
+        ).use { c ->
+            while (c.moveToNext()) {
+                list.add(
+                    McpServerConfig(
+                        id = c.getString(0),
+                        name = c.getString(1),
+                        transportType = c.getString(2),
+                        endpointUrl = c.getString(3),
+                        enabled = c.getInt(4) == 1
+                    )
+                )
+            }
+        }
+        return list
+    }
+
+    override fun deleteServer(id: String) {
+        dbHelper.writableDatabase.delete("mcp_servers", "id = ?", arrayOf(id))
+    }
+}

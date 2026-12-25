@@ -1,0 +1,1 @@
+# Keep project classes unobfuscated

@@ -1,0 +1,346 @@
+package com.localagent.app.core.llm
+
+import android.app.ActivityManager
+import android.content.Context
+import android.net.Uri
+import com.localagent.app.core.model.*
+import com.localagent.app.core.storage.ModelRegistryStore
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.*
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import java.io.File
+import java.io.FileOutputStream
+import java.io.RandomAccessFile
+import java.util.UUID
+import java.util.concurrent.TimeUnit
+
+/**
+ * Built-in Offline Model Library:
+ * - Curated starter picks (Gemma, Qwen, Llama, Phi, Mistral)
+ * - Live Hugging Face GGUF repository search & file listing (choose ANY community .gguf!)
+ * - Resumable HTTP Range downloader
+ * - Bring-your-own .gguf importer via SAF
+ */
+class ModelHubRepository(
+    private val context: Context?,
+    private val modelsDir: File,
+    private val registry: ModelRegistryStore,
+    private val httpClient: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .build()
+) {
+    private val json = Json { ignoreUnknownKeys = true }
+
+    init {
+        if (!modelsDir.exists()) modelsDir.mkdirs()
+    }
+
+    fun getDeviceMemoryInfo(): Pair<Long, Long> {
+        val ctx = context ?: return (8L * 1024 * 1024 * 1024) to (4L * 1024 * 1024 * 1024)
+        val am = ctx.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        val mi = ActivityManager.MemoryInfo()
+        am.getMemoryInfo(mi)
+        return mi.totalMem to mi.availMem
+    }
+
+    fun curatedCatalog(): List<ModelCatalogEntry> = listOf(
+        ModelCatalogEntry(
+            id = "gemma-3-1b-it-q4km",
+            displayName = "Gemma 3 1B Instruct",
+            family = "Gemma",
+            parameterSize = "1B",
+            quant = "Q4_K_M",
+            approxSizeGb = 0.81,
+            recommendedRamGb = 4,
+            repoId = "bartowski/google_gemma-3-1b-it-GGUF",
+            fileName = "google_gemma-3-1b-it-Q4_K_M.gguf",
+            downloadUrl = "https://huggingface.co/bartowski/google_gemma-3-1b-it-GGUF/resolve/main/google_gemma-3-1b-it-Q4_K_M.gguf",
+            description = "Fast, lightweight Google Gemma 3 ideal for everyday phone RAM.",
+            tags = listOf("Fast", "Low RAM", "Chat")
+        ),
+        ModelCatalogEntry(
+            id = "qwen2.5-1.5b-instruct-q4km",
+            displayName = "Qwen 2.5 1.5B Instruct",
+            family = "Qwen",
+            parameterSize = "1.5B",
+            quant = "Q4_K_M",
+            approxSizeGb = 0.99,
+            recommendedRamGb = 4,
+            repoId = "Qwen/Qwen2.5-1.5B-Instruct-GGUF",
+            fileName = "qwen2.5-1.5b-instruct-q4_k_m.gguf",
+            downloadUrl = "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_k_m.gguf",
+            description = "Great tool-calling accuracy and JSON output for its tiny size.",
+            tags = listOf("Tools", "Low RAM", "Fast")
+        ),
+        ModelCatalogEntry(
+            id = "qwen2.5-3b-instruct-q4km",
+            displayName = "Qwen 2.5 3B Instruct",
+            family = "Qwen",
+            parameterSize = "3B",
+            quant = "Q4_K_M",
+            approxSizeGb = 1.93,
+            recommendedRamGb = 6,
+            repoId = "Qwen/Qwen2.5-3B-Instruct-GGUF",
+            fileName = "qwen2.5-3b-instruct-q4_k_m.gguf",
+            downloadUrl = "https://huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF/resolve/main/qwen2.5-3b-instruct-q4_k_m.gguf",
+            description = "Balanced agentic reasoning, coding, and structured tool calling.",
+            tags = listOf("Recommended", "Agent", "Coding")
+        ),
+        ModelCatalogEntry(
+            id = "llama-3.2-3b-instruct-q4km",
+            displayName = "Llama 3.2 3B Instruct",
+            family = "Llama",
+            parameterSize = "3B",
+            quant = "Q4_K_M",
+            approxSizeGb = 2.02,
+            recommendedRamGb = 6,
+            repoId = "bartowski/Llama-3.2-3B-Instruct-GGUF",
+            fileName = "Llama-3.2-3B-Instruct-Q4_K_M.gguf",
+            downloadUrl = "https://huggingface.co/bartowski/Llama-3.2-3B-Instruct-GGUF/resolve/main/Llama-3.2-3B-Instruct-Q4_K_M.gguf",
+            description = "Meta's strong mobile-sized assistant with long instruction support.",
+            tags = listOf("Balanced", "General")
+        ),
+        ModelCatalogEntry(
+            id = "phi-4-mini-instruct-q4km",
+            displayName = "Phi-4 Mini 3.8B Instruct",
+            family = "Phi",
+            parameterSize = "3.8B",
+            quant = "Q4_K_M",
+            approxSizeGb = 2.49,
+            recommendedRamGb = 8,
+            repoId = "bartowski/microsoft_Phi-4-mini-instruct-GGUF",
+            fileName = "microsoft_Phi-4-mini-instruct-Q4_K_M.gguf",
+            downloadUrl = "https://huggingface.co/bartowski/microsoft_Phi-4-mini-instruct-GGUF/resolve/main/microsoft_Phi-4-mini-instruct-Q4_K_M.gguf",
+            description = "Strong reasoning and code quality for 8 GB+ devices.",
+            tags = listOf("Reasoning", "Coding")
+        ),
+        ModelCatalogEntry(
+            id = "gemma-3-4b-it-q4km",
+            displayName = "Gemma 3 4B Instruct",
+            family = "Gemma",
+            parameterSize = "4B",
+            quant = "Q4_K_M",
+            approxSizeGb = 2.49,
+            recommendedRamGb = 8,
+            repoId = "bartowski/google_gemma-3-4b-it-GGUF",
+            fileName = "google_gemma-3-4b-it-Q4_K_M.gguf",
+            downloadUrl = "https://huggingface.co/bartowski/google_gemma-3-4b-it-GGUF/resolve/main/google_gemma-3-4b-it-Q4_K_M.gguf",
+            description = "High-quality multilingual Gemma 3 for flagship phones.",
+            tags = listOf("Quality", "8GB+ RAM")
+        ),
+        ModelCatalogEntry(
+            id = "qwen3-4b-q4km",
+            displayName = "Qwen 3 4B",
+            family = "Qwen",
+            parameterSize = "4B",
+            quant = "Q4_K_M",
+            approxSizeGb = 2.50,
+            recommendedRamGb = 8,
+            repoId = "Qwen/Qwen3-4B-GGUF",
+            fileName = "Qwen3-4B-Q4_K_M.gguf",
+            downloadUrl = "https://huggingface.co/Qwen/Qwen3-4B-GGUF/resolve/main/Qwen3-4B-Q4_K_M.gguf",
+            description = "Next-gen Qwen 3 with strong planning and tool calling.",
+            tags = listOf("Agent", "8GB+ RAM")
+        ),
+        ModelCatalogEntry(
+            id = "qwen2.5-7b-instruct-q4km",
+            displayName = "Qwen 2.5 7B Instruct",
+            family = "Qwen",
+            parameterSize = "7B",
+            quant = "Q4_K_M",
+            approxSizeGb = 4.68,
+            recommendedRamGb = 12,
+            repoId = "Qwen/Qwen2.5-7B-Instruct-GGUF",
+            fileName = "qwen2.5-7b-instruct-q4_k_m.gguf",
+            downloadUrl = "https://huggingface.co/Qwen/Qwen2.5-7B-Instruct-GGUF/resolve/main/qwen2.5-7b-instruct-q4_k_m.gguf",
+            description = "Desktop-class local intelligence for 12 GB+ RAM devices.",
+            tags = listOf("Flagship", "12GB+ RAM")
+        )
+    )
+
+    suspend fun searchHuggingFace(query: String, limit: Int = 25): Result<List<HfModelSearchResult>> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val encoded = java.net.URLEncoder.encode(query.trim(), "UTF-8")
+                val url = "https://huggingface.co/api/models?filter=gguf&sort=downloads&direction=-1&limit=$limit&search=$encoded"
+                val req = Request.Builder().url(url).get().build()
+                httpClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) error("Hugging Face search HTTP ${resp.code}")
+                    val arr = json.parseToJsonElement(resp.body?.string().orEmpty()).jsonArray
+                    arr.mapNotNull { elem ->
+                        val obj = elem.jsonObject
+                        val repoId = obj["id"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+                        val downloads = obj["downloads"]?.jsonPrimitive?.longOrNull ?: 0L
+                        val likes = obj["likes"]?.jsonPrimitive?.intOrNull ?: 0
+                        val tags = obj["tags"]?.jsonArray?.mapNotNull { it.jsonPrimitive.contentOrNull }?.take(5).orEmpty()
+                        HfModelSearchResult(
+                            repoId = repoId,
+                            modelName = repoId.substringAfter('/'),
+                            downloads = downloads,
+                            likes = likes,
+                            tags = tags
+                        )
+                    }
+                }
+            }
+        }
+
+    suspend fun listRepoGgufFiles(repoId: String): Result<List<HfRepoFile>> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val url = "https://huggingface.co/api/models/$repoId/tree/main"
+                val req = Request.Builder().url(url).get().build()
+                httpClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) error("Failed to list repo files (HTTP ${resp.code})")
+                    val arr = json.parseToJsonElement(resp.body?.string().orEmpty()).jsonArray
+                    arr.mapNotNull { elem ->
+                        val obj = elem.jsonObject
+                        val path = obj["path"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+                        if (!path.endsWith(".gguf", ignoreCase = true)) return@mapNotNull null
+                        val size = obj["size"]?.jsonPrimitive?.longOrNull
+                            ?: obj["lfs"]?.jsonObject?.get("size")?.jsonPrimitive?.longOrNull ?: 0L
+                        HfRepoFile(
+                            fileName = path,
+                            sizeBytes = size,
+                            downloadUrl = "https://huggingface.co/$repoId/resolve/main/$path"
+                        )
+                    }.sortedBy { it.sizeBytes }
+                }
+            }
+        }
+
+    /**
+     * Downloads a .gguf file with HTTP Range resume support into app-private models directory.
+     */
+    fun downloadModel(
+        modelId: String,
+        displayName: String,
+        fileName: String,
+        downloadUrl: String,
+        quant: String = inferQuant(fileName)
+    ): Flow<DownloadProgress> = flow {
+        val safeName = fileName.replace(Regex("[^A-Za-z0-9._-]"), "_")
+        val finalFile = File(modelsDir, safeName)
+        val partFile = File(modelsDir, "$safeName.part")
+        var existingBytes = if (partFile.exists()) partFile.length() else 0L
+
+        emit(DownloadProgress(modelId, safeName, existingBytes, 0L, isRunning = true))
+
+        try {
+            val reqBuilder = Request.Builder().url(downloadUrl).get()
+            if (existingBytes > 0L) {
+                reqBuilder.header("Range", "bytes=$existingBytes-")
+            }
+            httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                if (!resp.isSuccessful && resp.code != 206) {
+                    emit(DownloadProgress(modelId, safeName, existingBytes, 0L, isRunning = false, error = "HTTP ${resp.code}"))
+                    return@flow
+                }
+                val isResumed = resp.code == 206
+                if (!isResumed) existingBytes = 0L
+
+                val body = resp.body ?: error("Empty download response")
+                val contentLength = body.contentLength()
+                val totalBytes = if (contentLength > 0L) existingBytes + contentLength else 0L
+
+                val out = if (isResumed) {
+                    val raf = RandomAccessFile(partFile, "rw")
+                    raf.seek(existingBytes)
+                    object : java.io.OutputStream() {
+                        override fun write(b: Int) = raf.write(b)
+                        override fun write(b: ByteArray, off: Int, len: Int) = raf.write(b, off, len)
+                        override fun close() = raf.close()
+                    }
+                } else {
+                    FileOutputStream(partFile, false)
+                }
+
+                out.use { stream ->
+                    body.byteStream().use { input ->
+                        val buffer = ByteArray(64 * 1024)
+                        var downloaded = existingBytes
+                        var lastEmit = 0L
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read == -1) break
+                            stream.write(buffer, 0, read)
+                            downloaded += read
+                            val now = System.currentTimeMillis()
+                            if (now - lastEmit > 250L) {
+                                lastEmit = now
+                                emit(DownloadProgress(modelId, safeName, downloaded, totalBytes, isRunning = true))
+                            }
+                        }
+                        if (finalFile.exists()) finalFile.delete()
+                        partFile.renameTo(finalFile)
+                        registry.upsertModel(
+                            LocalModelInfo(
+                                id = modelId,
+                                name = displayName,
+                                filePath = finalFile.absolutePath,
+                                sizeBytes = finalFile.length(),
+                                quant = quant,
+                                sourceUrl = downloadUrl,
+                                isActive = registry.getActiveModel() == null
+                            )
+                        )
+                        emit(DownloadProgress(modelId, safeName, finalFile.length(), finalFile.length(), isRunning = false, isComplete = true))
+                    }
+                }
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            emit(DownloadProgress(modelId, safeName, existingBytes, 0L, isRunning = false, error = t.message ?: "Download failed"))
+        }
+    }.flowOn(Dispatchers.IO)
+
+    suspend fun importLocalGguf(uri: Uri, displayName: String? = null): Result<LocalModelInfo> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val ctx = context ?: error("Android Context required to import SAF URI")
+                val fileName = displayName?.takeIf { it.isNotBlank() }
+                    ?: uri.lastPathSegment?.substringAfterLast('/')?.substringAfterLast(':')
+                    ?: "imported_${System.currentTimeMillis()}.gguf"
+                val safeName = if (fileName.endsWith(".gguf", true)) fileName else "$fileName.gguf"
+                val dest = File(modelsDir, safeName.replace(Regex("[^A-Za-z0-9._-]"), "_"))
+                ctx.contentResolver.openInputStream(uri)?.use { input ->
+                    FileOutputStream(dest).use { output -> input.copyTo(output, bufferSize = 64 * 1024) }
+                } ?: error("Could not open selected file")
+
+                val info = LocalModelInfo(
+                    id = "local-${UUID.randomUUID().toString().take(8)}",
+                    name = safeName.removeSuffix(".gguf"),
+                    filePath = dest.absolutePath,
+                    sizeBytes = dest.length(),
+                    quant = inferQuant(safeName),
+                    sourceUrl = "local-import",
+                    isActive = registry.getActiveModel() == null
+                )
+                registry.upsertModel(info)
+                info
+            }
+        }
+
+    fun deleteInstalledModel(model: LocalModelInfo) {
+        val f = File(model.filePath)
+        if (f.exists()) f.delete()
+        if (LlamaCppBridge.loadedPath() == model.filePath) {
+            LlamaCppBridge.unloadModel()
+        }
+        registry.deleteModel(model.id)
+    }
+
+    private fun inferQuant(fileName: String): String {
+        val match = Regex("(Q[2-8]_[A-Z0-9_]+|IQ[1-4]_[A-Z0-9_]+|F16|BF16)", RegexOption.IGNORE_CASE).find(fileName)
+        return match?.value?.uppercase() ?: "GGUF"
+    }
+}

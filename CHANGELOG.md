@@ -1,0 +1,22 @@
+# Changelog
+
+All notable changes to **AI Assistant Local** are documented in this file.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and uses [Semantic Versioning](https://semver.org/).
+
+## [1.0.0] - 2026-12-25
+
+### Added
+- 100% on-device Native Android (Kotlin + Jetpack Compose) agentic assistant implementing all 10 roadmap steps.
+- Chatbox Permission Control Strip (`Sandboxed` / `Balanced` / `Unrestricted`) with per-tool toggles (`Files`, `Terminal`, `Browser`, `GitHub`, `MCP`).
+- Crash-proof stateful graph engine (`PLAN`, `AGENT`, `CONTROLS`, `TOOL`, `VERIFY`, `REFLECT`) with SQLite WAL checkpoints, HITL approval cards, `whoMayResume` enforcement, idempotency keys, and recursion limits.
+- Built-in Terminal (`Shell` tab) with pure-Kotlin utilities (`ls`, `tree`, `find`, `grep`, `cat`, `head`, `tail`, `wc`, `calc`, `zip`, `unzip`), `/system/bin/sh`, and optional Termux intent bridge.
+- Built-in Android `WebView` Browser (`Web` tab) with JS bridge, egress filtering, untrusted-data framing, and one-tap RAG ingestion.
+- Authorized SAF folder grants (`OpenDocumentTree`) + optional All Files Access toggle + local Hybrid FTS5 BM25 + vector cosine RRF RAG engine.
+- Offline GGUF Model Library (`Models` tab) with curated starter picks (Gemma 3, Qwen 2.5/3, Llama 3.2, Phi-4 Mini), live Hugging Face GGUF search, resumable downloader, BYO `.gguf` importer, and native `llama.cpp` JNI bridge.
+- Built-in Local MCP Server (Notes, Tasks, Preferences) + external HTTP MCP client manager.
+- Multi-Agent Supervisor (parallel fan-out & merge) + Handoff coordinator.
+- Security Guardrails (prompt/indirect injection detection, Lethal Trifecta composition check, Dual-LLM verifier).
+- OpenTelemetry-style trace viewer, JSONL export, Golden Dataset Evals, LLM-as-Judge + calibration, Red-Team suite, and 30-Run Reliability test harness.
+- In-app GitHub agent tools (`github_repo_info`, `github_read_file`, `github_search_repos`, `github_list_issues`, `github_list_prs`, `github_create_issue`) and GitHub Releases APK self-updater.
+- GitHub Actions CI (`ci.yml`) and automated cloud `llama.cpp` signed APK Release workflow (`release.yml`).

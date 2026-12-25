@@ -1,0 +1,156 @@
+package com.localagent.app.core.multiagent
+
+import com.localagent.app.core.graph.AgentGraphEngine
+import com.localagent.app.core.model.*
+import com.localagent.app.core.storage.TraceStore
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.toList
+import java.util.UUID
+
+data class SpecialistAssignment(
+    val role: SpecialistRole,
+    val subPrompt: String
+)
+
+/**
+ * Step 8: Multi-Agent Orchestrator supporting:
+ * - Manager / Supervisor parallel fan-out & result merging
+ * - Direct Handoff to the best single specialist when only one domain applies
+ */
+class MultiAgentCoordinator(
+    private val graphEngine: AgentGraphEngine,
+    private val traceStore: TraceStore
+) {
+    fun routeAssignments(userPrompt: String): List<SpecialistAssignment> {
+        val lower = userPrompt.lowercase()
+        val assignments = mutableListOf<SpecialistAssignment>()
+        if (lower.contains("file") || lower.contains("workspace") || lower.contains("rag") || lower.contains("doc") || lower.contains("knowledge")) {
+            assignments.add(SpecialistAssignment(SpecialistRole.FILE_RAG, userPrompt))
+        }
+        if (lower.contains("terminal") || lower.contains("shell") || lower.contains("ls") || lower.contains("pwd") || lower.contains("tree") || lower.contains("calc") || lower.contains("command")) {
+            assignments.add(SpecialistAssignment(SpecialistRole.TERMINAL_CODE, userPrompt))
+        }
+        if (lower.contains("http") || lower.contains("web") || lower.contains("browse") || lower.contains("page") || lower.contains("search online")) {
+            assignments.add(SpecialistAssignment(SpecialistRole.BROWSER_RESEARCH, userPrompt))
+        }
+        if (lower.contains("note") || lower.contains("task") || lower.contains("todo") || lower.contains("remember")) {
+            assignments.add(SpecialistAssignment(SpecialistRole.NOTES_MCP, userPrompt))
+        }
+        if (assignments.isEmpty()) {
+            assignments.add(SpecialistAssignment(SpecialistRole.FILE_RAG, userPrompt))
+        }
+        return assignments
+    }
+
+    fun runTeam(
+        parentThreadId: String,
+        userPrompt: String,
+        policy: PermissionPolicy
+    ): Flow<GraphStreamEvent> = flow {
+        val assignments = routeAssignments(userPrompt)
+        val traceId = "team-${UUID.randomUUID().toString().take(10)}"
+        val start = System.currentTimeMillis()
+
+        // Single specialist -> Handoff mode directly through the graph engine
+        if (assignments.size == 1) {
+            val a = assignments.first()
+            emit(GraphStreamEvent.MultiAgentUpdate(a.role, "HANDOFF", "Direct handoff to ${a.role.label}"))
+            graphEngine.startRun(
+                threadId = parentThreadId,
+                userPrompt = a.subPrompt,
+                policy = policy,
+                agentMode = AgentMode.MULTI_AGENT,
+                specialistRole = a.role
+            ).collect { emit(it) }
+            return@flow
+        }
+
+        // Multiple specialists -> Supervisor parallel fan-out & merge!
+        assignments.forEach { a ->
+            emit(GraphStreamEvent.MultiAgentUpdate(a.role, "RUNNING", "Dispatched specialist ${a.role.label}"))
+        }
+
+        val workerResults = coroutineScope {
+            assignments.map { assignment ->
+                async {
+                    val childThread = "${parentThreadId}_${assignment.role.name.lowercase()}"
+                    val events = graphEngine.startRun(
+                        threadId = childThread,
+                        userPrompt = assignment.subPrompt,
+                        policy = policy,
+                        agentMode = AgentMode.MULTI_AGENT,
+                        specialistRole = assignment.role
+                    ).toList()
+                    assignment.role to events
+                }
+            }.awaitAll()
+        }
+
+        val mergedSections = mutableListOf<String>()
+        var anyWaitingApproval: PendingApproval? = null
+        for ((role, events) in workerResults) {
+            val approvalEv = events.filterIsInstance<GraphStreamEvent.ApprovalRequired>().lastOrNull()
+            if (approvalEv != null) {
+                anyWaitingApproval = approvalEv.approval
+                emit(GraphStreamEvent.MultiAgentUpdate(role, "WAITING_APPROVAL", approvalEv.approval.reason))
+                mergedSections.add("### ${role.label}\nPaused awaiting approval: ${approvalEv.approval.reason}")
+                continue
+            }
+            val completed = events.filterIsInstance<GraphStreamEvent.RunCompleted>().lastOrNull()
+            val failed = events.filterIsInstance<GraphStreamEvent.RunFailed>().lastOrNull()
+            val summary = completed?.state?.finalAnswer
+                ?: failed?.error?.let { "Failed: $it" }
+                ?: "No output."
+            emit(GraphStreamEvent.MultiAgentUpdate(role, if (failed == null) "DONE" else "FAILED", summary.take(120)))
+            mergedSections.add("### ${role.label}\n$summary")
+        }
+
+        val mergedAnswer = buildString {
+            appendLine("**Multi-Agent Team Summary** (${assignments.size} parallel specialists merged)")
+            appendLine()
+            mergedSections.forEach { appendLine(it); appendLine() }
+        }.trim()
+
+        val msg = ChatMessage(
+            id = "msg-team-${UUID.randomUUID().toString().take(8)}",
+            role = ChatRole.ASSISTANT,
+            content = mergedAnswer
+        )
+        emit(GraphStreamEvent.AssistantMessage(msg))
+
+        val span = TraceSpan(
+            spanId = "sp-team-${UUID.randomUUID().toString().take(8)}",
+            traceId = traceId,
+            threadId = parentThreadId,
+            name = "multi_agent_merge",
+            nodeName = "SUPERVISOR",
+            status = if (anyWaitingApproval != null) "PAUSED" else "OK",
+            startMs = start,
+            endMs = System.currentTimeMillis(),
+            attributes = mapOf("specialists" to assignments.joinToString(",") { it.role.name })
+        )
+        traceStore.recordSpan(span)
+        emit(GraphStreamEvent.SpanRecorded(span))
+
+        if (anyWaitingApproval != null) {
+            emit(GraphStreamEvent.ApprovalRequired(anyWaitingApproval))
+        } else {
+            val finalState = AgentGraphState(
+                threadId = parentThreadId,
+                traceId = traceId,
+                userPrompt = userPrompt,
+                messages = listOf(ChatMessage("u-$traceId", ChatRole.USER, userPrompt), msg),
+                finalAnswer = mergedAnswer,
+                status = GraphRunStatus.COMPLETED,
+                currentNode = GraphNodeName.END,
+                policy = policy,
+                agentMode = AgentMode.MULTI_AGENT
+            )
+            emit(GraphStreamEvent.RunCompleted(finalState))
+        }
+    }
+}
