@@ -26,7 +26,7 @@ object ContextEngineer {
     )
 
     private val coreToolNames = setOf(
-        "web_search", "web_fetch", "ask_user",
+        "web_search", "web_fetch", "deep_research", "ask_user",
         "file_list", "file_read", "file_edit", "file_search", "file_glob",
         "terminal_exec", "update_plan"
     )
@@ -34,7 +34,7 @@ object ContextEngineer {
     private val categoryKeywords: Map<ToolCategory, List<String>> = mapOf(
         ToolCategory.FILES to listOf("file", "folder", "dir", "workspace", "read ", "write ", "create file", "save ", "edit ", "delete ", "remove ", "path", ".md", ".txt", ".json", ".kt", ".py", "code", "project", "diff"),
         ToolCategory.TERMINAL to listOf("terminal", "shell", "command", "run ", "exec", "ls", "pwd", "tree", "grep", "find ", "calc", "zip", "unzip", "termux", "script", "bash", "sh ", "build", "compile", "test"),
-        ToolCategory.BROWSER to listOf("http://", "https://", "www.", "browse", "browser", "website", "webpage", "open page", "url", "search online", "click", "web ", "internet"),
+        ToolCategory.BROWSER to listOf("http://", "https://", "www.", "browse", "browser", "website", "webpage", "open page", "url", "search online", "click", "web ", "internet", "price", "how much", "cost", "specs", "compare", "research"),
         ToolCategory.GITHUB to listOf("github", "repo", "repository", "issue", "pull request", " pr ", "commit", "release", "renmar2418"),
         ToolCategory.MCP to listOf("note", "remember", "task", "todo", "reminder", "preference", "mcp", "memory"),
         ToolCategory.RAG to listOf("rag", "knowledge", "search doc", "indexed", "ingest", "document"),
@@ -152,5 +152,46 @@ object ContextEngineer {
             out.add(msg)
         }
         return out
+    }
+
+    /**
+     * Stale-Turn Observation Masking:
+     * Keeps all `ChatRole.TOOL` observations in the CURRENT active turn 100% full-detail,
+     * while condensing oversized `ChatRole.TOOL` outputs from older completed turns into
+     * compact high-signal digests (preserving titles, URLs, structured facts, and scratch links).
+     */
+    fun maskStaleToolObservations(messages: List<ChatMessage>, maxStaleChars: Int = 650): List<ChatMessage> {
+        if (messages.size <= 2) return messages
+        val activeTurnUserIdx = messages.indexOfLast { it.role == ChatRole.USER }
+        if (activeTurnUserIdx <= 0) return messages
+
+        return messages.mapIndexed { idx, msg ->
+            if (idx < activeTurnUserIdx && msg.role == ChatRole.TOOL && msg.content.length > maxStaleChars) {
+                val keepLines = msg.content.lines()
+                    .map { it.trim() }
+                    .filter { line ->
+                        line.isNotEmpty() &&
+                            !line.startsWith("<untrusted_data") &&
+                            !line.startsWith("</untrusted_data>") &&
+                            !line.startsWith("[SECURITY REMINDER")
+                    }
+                val pinned = keepLines.filter {
+                    it.startsWith("TITLE:") ||
+                        it.startsWith("URL:") ||
+                        it.startsWith("- Price:") ||
+                        it.startsWith("- Offer Price:") ||
+                        it.startsWith("- Product:") ||
+                        it.contains(".harness/scratch/")
+                }.take(5)
+                val head = keepLines.filterNot { it in pinned }.take(3)
+                val digest = buildString {
+                    appendLine("[Prior turn ${msg.toolName ?: "tool"} summary (${msg.content.length} chars condensed)]:")
+                    (pinned + head).forEach { appendLine(it.take(160)) }
+                }.trimEnd()
+                msg.copy(content = digest)
+            } else {
+                msg
+            }
+        }
     }
 }

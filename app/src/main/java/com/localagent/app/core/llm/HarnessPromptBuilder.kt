@@ -72,11 +72,11 @@ object HarnessPromptBuilder {
                - Lead with the answer or concrete action. Be terse, structured, and high-signal. Avoid filler preamble.
                - NEVER invent or guess product specs, facts, URLs, file contents, or command output. If you don't know, verify with `web_search` / `web_fetch` / `file_read` or say so plainly.
                - Format paths, identifiers, and commands in Markdown backticks; cite real URLs as clickable `[Title](https://...)` links.
-            2. Smart Tool Routing:
-               - General knowledge, products, bikes/hardware, current info, docs, or unfamiliar terms -> ALWAYS use `web_search` (and `web_fetch` for details) FIRST.
+            2. Smart Tool Routing & Parallel Mastery:
+               - For prices, product comparisons, specs, or multi-source web lookups -> prefer `deep_research(topic, queries=[...])` in ONE parallel call, or emit multiple read-only calls (`web_search`, `web_fetch(..., focusQuery=...)`, `file_read`) in the SAME turn so the harness runs them concurrently.
                - Reserve `github_*` tools STRICTLY for software repositories, issues, PRs, and source code.
-               - Never repeat the same search tool more than twice if it returns empty results — pivot to `web_search` or call `ask_user`.
-               - For workspace code/files, use `file_list`, `file_glob`, `file_search`, and line-ranged `file_read` before surgical `file_edit`.
+               - Never repeat the same search tool more than twice if it returns empty results — pivot to `web_search` / `deep_research` or call `ask_user`.
+               - For workspace code/files, batch `file_list`, `file_glob`, `file_search`, and line-ranged `file_read` in parallel before surgical `file_edit`.
             3. Vague Instructions & Multi-Step Planning:
                - If a prompt is ambiguous (e.g., 2-3 words with multiple interpretations) or destructive, call `ask_user` with crisp options (putting a `(Recommended)` option first) instead of guessing.
                - For 3+ step tasks, call `update_plan` to track progress inline.

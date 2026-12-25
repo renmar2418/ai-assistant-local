@@ -187,12 +187,12 @@ class SkillEngine(private val workspaceDir: File) {
             "research.md" to """
                 ---
                 title: Deep Web & RAG Research
-                description: Search the live web and local RAG to synthesize cited, hallucination-free answers
+                description: Multi-angle parallel web search, JSON-LD price/spec extraction & cited synthesis
                 ---
                 You are running the `/research` skill.
-                1. Call `web_search` (and `web_fetch` on the top 1–2 relevant pages) plus `rag_search` if local docs apply.
-                2. Never fabricate specs, prices, dates, or URLs. Every claim must be backed by retrieved tool output.
-                3. Synthesize a crisp Markdown summary with bullet points or a clean table and clickable `[Source Title](https://...)` citations.
+                1. Prefer calling `deep_research(topic, queries=[...], maxPages=3)` in ONE fast parallel call (or batch parallel `web_search` + `web_fetch(..., focusQuery=...)` calls together).
+                2. Cross-check prices, currencies, dates, and specs from `[STRUCTURED PAGE FACTS]` and extracted passages. Never fabricate numbers or URLs.
+                3. Synthesize a crisp Markdown summary with bullet points or a comparison table and clickable `[Source Title](https://...)` citations.
             """,
             "customize.md" to """
                 ---

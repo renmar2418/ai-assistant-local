@@ -95,7 +95,7 @@ class AppContainer(val context: Context) {
     val toolRegistry = ToolRegistry().apply {
         registerAll(createFileTools(fileAccessManager))
         registerAll(createTerminalTools(terminalManager))
-        registerAll(createWebResearchTools(browserController))
+        registerAll(createWebResearchTools(browserController, ragEngine))
         registerAll(createBrowserTools(browserController))
         registerAll(createRagTools(ragEngine, fileAccessManager))
         registerAll(createGitHubTools(githubClient) { getGitHubDefaultRepo() })

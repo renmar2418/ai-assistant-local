@@ -4,6 +4,26 @@ All notable changes to **AI Assistant Local** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and uses [Semantic Versioning](https://semver.org/).
 
+## [1.4.1] - 2026-12-25
+
+### Added
+- **Context-Engineered Web Extraction & Anti-Bot Reader Fallback (`WebResearchTools.kt`):**
+  - Extracts structured OpenGraph / Product `<meta>` tags and `<script type="application/ld+json">` (`Product`, `Offer`, prices, currency, availability, brand, ratings) *before* stripping `<head>` and `<script>`, pinning `[STRUCTURED PAGE FACTS]` at the top of fetched pages.
+  - Prunes `<nav>`, `<footer>`, and `<aside>` boilerplate and reranks passages against `focusQuery` via `LocalEmbedder` (with numeric/currency weighting for price/spec queries) while preserving document order.
+  - Sends realistic mobile browser `Sec-Fetch-*` navigation headers and automatically falls back to `r.jina.ai` Markdown Reader when a site returns bot-WAF `HTTP 401/403/418/429/503` (such as WooCommerce `HTTP 418`) or an empty client-JS SPA shell.
+- **Multi-Query `web_search` & Compound `deep_research` Power Tool (`WebResearchTools.kt`, `SkillEngine.kt`):**
+  - `web_search` now accepts a parallel `queries` array with `LocalEmbedder` deduplication & reranking.
+  - Added `deep_research(topic, queries, maxPages, saveToRag)` to fan out multi-angle searches and concurrent top-page fetches into a single cited **Deep Research Dossier** (with optional 1-flag local RAG indexing).
+- **True Parallel Read-Only Tool Execution & Stale-Turn Observation Masking (`AgentGraphEngine.kt`, `ContextEngineer.kt`):**
+  - `AgentGraphEngine` now runs batches of approved `READ_ONLY` / `NETWORK_READ` tool calls concurrently via `async/awaitAll`.
+  - `ContextEngineer.maskStaleToolObservations` condenses oversized tool outputs from earlier completed turns into compact high-signal digests (preserving titles, URLs, structured prices/facts, and scratch pointers) while keeping the active turn 100% full-detail.
+- **Clickable `Sources` Citation Strip (`TurnTimelineGrouper.kt`, `ChatScreen.kt`):**
+  - Automatically extracts unique web domains visited during a turn and renders clickable **Sources** pills under assistant replies that open straight into the in-chat Live Browser overlay.
+
+### Fixed
+- **Calm Self-Recovered `Activity` Cards (`TurnTimelineGrouper.kt`, `ChatScreen.kt`):** Intermediate tool errors (such as a recovered `HTTP 418`) no longer paint the entire `Activity` accordion red or force it expanded when the turn succeeds (`"5 tool steps (1 recovered)"` stays calm and collapsed).
+- **Model Pill Label (`ChatScreen.kt`):** Preserves full `openrouter/free` in the composer model pill instead of truncating to `free`.
+
 ## [1.4.0] - 2026-12-25
 
 ### Fixed

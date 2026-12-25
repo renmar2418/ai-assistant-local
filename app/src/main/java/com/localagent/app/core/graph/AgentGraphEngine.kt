@@ -15,6 +15,9 @@ import com.localagent.app.core.storage.TraceStore
 import com.localagent.app.core.tools.FileAccessManager
 import com.localagent.app.core.tools.ToolExecutionContext
 import com.localagent.app.core.tools.ToolRegistry
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.serialization.json.Json
@@ -354,7 +357,9 @@ class AgentGraphEngine(
                         isCompactTier = isCompactTier
                     )
                     val ragPack = ContextEngineer.buildRagContextBlock(state.userPrompt, ragEngine, state.policy)
-                    val dedupHistory = ContextEngineer.deduplicateHistory(state.messages)
+                    val dedupHistory = ContextEngineer.maskStaleToolObservations(
+                        ContextEngineer.deduplicateHistory(state.messages)
+                    )
                     val systemPrompt = HarnessPromptBuilder.buildSystemPrompt(
                         state = state,
                         config = llmConfig,
@@ -550,23 +555,172 @@ class AgentGraphEngine(
                 }
 
                 GraphNodeName.TOOL -> {
-                    val call = state.pendingToolCalls.firstOrNull()
-                    if (call == null) {
+                    val firstCall = state.pendingToolCalls.firstOrNull()
+                    if (firstCall == null) {
                         state = state.copy(currentNode = GraphNodeName.VERIFY)
                         continue
                     }
+
+                    // Check if 2+ leading pending calls are safe read-only/network-read tools that all pass ControlsNode.Allow!
+                    val parallelBatch = mutableListOf<ToolCallRequest>()
+                    parallelBatch.add(firstCall)
+                    val firstDef = toolRegistry.get(firstCall.name)?.definition
+                    val firstCanParallel = firstCall.name != "ask_user" && firstCall.name != "update_plan" &&
+                        firstDef?.riskLevel in setOf(ToolRiskLevel.READ_ONLY, ToolRiskLevel.NETWORK_READ)
+                    if (firstCanParallel && state.pendingToolCalls.size > 1) {
+                        for (candidate in state.pendingToolCalls.drop(1)) {
+                            val cDef = toolRegistry.get(candidate.name)?.definition
+                            val isReadOnly = candidate.name != "ask_user" && candidate.name != "update_plan" &&
+                                cDef?.riskLevel in setOf(ToolRiskLevel.READ_ONLY, ToolRiskLevel.NETWORK_READ)
+                            if (!isReadOnly) break
+                            val cDecision = controlsNode.evaluate(state, candidate, llmClient, llmConfig)
+                            if (cDecision is ControlsDecision.Allow) {
+                                parallelBatch.add(candidate)
+                            } else {
+                                break
+                            }
+                        }
+                    }
+
+                    val scratchDir = workspaceDir?.let { File(it, ".harness/scratch") }
+                    val maxToolChars = if (isCompactTier) 3_600 else 16_000
+                    val turnUserMsgId = state.messages.lastOrNull { it.role == ChatRole.USER }?.id.orEmpty()
+
+                    if (parallelBatch.size >= 2) {
+                        // True concurrent read-only batch execution (`async / awaitAll`)
+                        parallelBatch.forEach { emit(GraphStreamEvent.ToolStarted(it)) }
+                        data class BatchItemOutcome(
+                            val call: ToolCallRequest,
+                            val idemKey: String,
+                            val rawUnframed: String,
+                            val diagnosticHint: String?,
+                            val result: ToolCallResult
+                        )
+                        val batchOutcomes = coroutineScope {
+                            parallelBatch.map { c ->
+                                async {
+                                    val cStart = System.currentTimeMillis()
+                                    val cTool = toolRegistry.get(c.name)
+                                    val cKey = c.idempotencyKey.ifBlank { ToolSchemaParser.computeIdempotencyKey(c.name, c.argumentsJson) }
+                                    if (cTool == null) {
+                                        BatchItemOutcome(
+                                            call = c,
+                                            idemKey = cKey,
+                                            rawUnframed = "",
+                                            diagnosticHint = null,
+                                            result = ToolCallResult(c.id, c.name, false, "", "Tool not found: ${c.name}", idempotencyKey = cKey)
+                                        )
+                                    } else {
+                                        val res = runCatching {
+                                            cTool.execute(c.argumentsJson, ToolExecutionContext(state.threadId, state.policy))
+                                        }.getOrElse { err ->
+                                            com.localagent.app.core.tools.ToolResult(false, "", err.message ?: "Tool exception")
+                                        }
+                                        val truncated = if (res.success) {
+                                            TokenBudgetManager.truncateToolOutputWithSpill(res.output, c.id, maxToolChars, scratchDir)
+                                        } else res.output
+                                        val formatted = if (res.success && res.untrustedContent) {
+                                            GuardrailsEngine.frameUntrustedContent(c.name, truncated)
+                                        } else truncated
+                                        BatchItemOutcome(
+                                            call = c,
+                                            idemKey = cKey,
+                                            rawUnframed = res.output,
+                                            diagnosticHint = res.diagnosticHint,
+                                            result = ToolCallResult(
+                                                toolCallId = c.id,
+                                                toolName = c.name,
+                                                success = res.success,
+                                                output = formatted,
+                                                errorMessage = res.errorMessage,
+                                                untrustedContent = res.untrustedContent,
+                                                containsPrivateData = res.containsPrivateData,
+                                                latencyMs = System.currentTimeMillis() - cStart,
+                                                idempotencyKey = cKey,
+                                                diffPreview = res.diffPreview
+                                            )
+                                        )
+                                    }
+                                }
+                            }.awaitAll()
+                        }
+
+                        val newWarnings = state.guardrailWarnings.toMutableList()
+                        val newMessages = state.messages.toMutableList()
+                        var completedKeys = state.completedIdempotencyKeys
+                        var signatures = state.toolCallSignatures
+                        var untrusted = state.untrustedTaint
+                        var privateTaint = state.privateDataTaint
+
+                        for (out in batchOutcomes) {
+                            if (out.result.untrustedContent && out.result.success && out.rawUnframed.isNotBlank()) {
+                                val inj = GuardrailsEngine.detectPromptInjection(out.rawUnframed)
+                                if (inj.detected) {
+                                    val w = "Indirect prompt injection detected inside '${out.call.name}' output (${inj.matchedPatterns.joinToString()})"
+                                    newWarnings.add(w)
+                                    emit(GraphStreamEvent.GuardrailWarning(w))
+                                }
+                            }
+                            emit(GraphStreamEvent.ToolFinished(out.result))
+                            val body = if (out.result.success) {
+                                out.result.output
+                            } else {
+                                val hint = out.diagnosticHint ?: VerifyNode.buildDiagnosticHint(out.call.name, out.result.errorMessage.orEmpty())
+                                "ERROR: ${out.result.errorMessage}\n[Recovery Hint]: $hint"
+                            }
+                            val toolMsg = ChatMessage(
+                                id = "msg-${UUID.randomUUID().toString().take(8)}",
+                                role = ChatRole.TOOL,
+                                content = body,
+                                toolCallId = out.call.id,
+                                toolName = out.call.name,
+                                untrusted = out.result.untrustedContent,
+                                durationMs = out.result.latencyMs,
+                                toolSuccess = out.result.success,
+                                diffPreview = out.result.diffPreview
+                            )
+                            emit(GraphStreamEvent.ToolMessageRecorded(toolMsg))
+                            newMessages.add(toolMsg)
+                            if (out.result.success) completedKeys = completedKeys + out.idemKey
+                            signatures = signatures + "${out.call.name}:${out.call.argumentsJson.trim()}"
+                            untrusted = untrusted || out.result.untrustedContent
+                            privateTaint = privateTaint || out.result.containsPrivateData
+                            recordAndEmitSpan(
+                                state, "tool_${out.call.name}", GraphNodeName.TOOL, spanStart,
+                                if (out.result.success) "OK" else "ERROR",
+                                mapOf("latency_ms" to out.result.latencyMs.toString(), "parallel_batch" to parallelBatch.size.toString())
+                            )?.let { emit(GraphStreamEvent.SpanRecorded(it)) }
+                        }
+
+                        val remaining = state.pendingToolCalls.drop(parallelBatch.size)
+                        val allFailed = batchOutcomes.all { !it.result.success }
+                        state = state.copy(
+                            pendingToolCalls = remaining,
+                            messages = newMessages,
+                            lastToolResults = batchOutcomes.map { it.result },
+                            completedIdempotencyKeys = completedKeys,
+                            consecutiveFailures = if (allFailed) state.consecutiveFailures + 1 else 0,
+                            toolCallSignatures = signatures,
+                            untrustedTaint = untrusted,
+                            privateDataTaint = privateTaint,
+                            guardrailWarnings = newWarnings,
+                            currentNode = if (remaining.isNotEmpty()) GraphNodeName.CONTROLS else GraphNodeName.VERIFY,
+                            updatedAtMs = System.currentTimeMillis()
+                        )
+                        lastCheckpointId = saveCheckpoint(state, lastCheckpointId)
+                        continue
+                    }
+
+                    val call = firstCall
                     emit(GraphStreamEvent.ToolStarted(call))
                     val tStart = System.currentTimeMillis()
                     val tool = toolRegistry.get(call.name)
                     val idemKey = call.idempotencyKey.ifBlank { ToolSchemaParser.computeIdempotencyKey(call.name, call.argumentsJson) }
-                    val scratchDir = workspaceDir?.let { File(it, ".harness/scratch") }
-                    val maxToolChars = if (isCompactTier) 3_600 else 16_000
 
                     var inlinePlanUpdate: ExecutionPlan? = null
                     var askedQuestion: PendingUserQuestion? = null
                     var toolDiagnosticHint: String? = null
                     var rawUnframedForGuardrail = ""
-                    val turnUserMsgId = state.messages.lastOrNull { it.role == ChatRole.USER }?.id.orEmpty()
                     val preEditSnapshot = captureFileSnapshotBeforeMutation(call, state.policy, turnUserMsgId)
 
                     val rawResult = if (tool == null) {

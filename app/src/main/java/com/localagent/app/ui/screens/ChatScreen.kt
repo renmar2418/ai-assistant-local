@@ -143,7 +143,14 @@ fun ChatScreen(
     val activeModelShort = remember(state.llmConfig, state.loadedGgufPath) {
         when (state.llmConfig.providerType) {
             ModelProviderType.LOCAL_GGUF -> state.llmConfig.modelName.take(18).ifBlank { "GGUF" }
-            ModelProviderType.OPENAI_COMPATIBLE -> state.llmConfig.modelName.substringAfterLast('/').take(18).ifBlank { "Cloud API" }
+            ModelProviderType.OPENAI_COMPATIBLE -> {
+                val raw = state.llmConfig.modelName.trim()
+                val tail = raw.substringAfterLast('/')
+                val friendly = if (tail.equals("free", ignoreCase = true) || tail.equals("auto", ignoreCase = true)) {
+                    raw
+                } else tail
+                friendly.take(19).ifBlank { "Cloud API" }
+            }
             ModelProviderType.MOCK -> "Mock"
         }
     }
@@ -354,6 +361,7 @@ fun ChatScreen(
                                     content = msg.content,
                                     label = msg.specialistRole?.label ?: activeModelShort,
                                     isStreaming = false,
+                                    sources = entry.sources,
                                     onCopy = copyToClipboard,
                                     onOpenUrl = { url -> openOverlay(InChatOverlayTool.BROWSER, url) },
                                     onRetry = if (!state.isRunning) {
@@ -1157,15 +1165,18 @@ private fun TurnActivityGroupCard(
 ) {
     val cs = MaterialTheme.colorScheme
     val ext = LocalAgentColors
-    var expanded by remember(group.key) { mutableStateOf(group.anyError) }
+    var expanded by remember(group.key) { mutableStateOf(group.unresolvedError) }
     val uniqueTools = remember(group.steps) {
         group.steps.filter { it.role == ChatRole.TOOL }.mapNotNull { it.toolName }.distinct()
     }
     val overlayShortcuts = remember(uniqueTools) {
         uniqueTools.mapNotNull { overlayForToolName(it) }.distinct()
     }
+    val recoveredSuffix = if (group.recoveredErrorCount > 0 && !group.unresolvedError) {
+        " (${group.recoveredErrorCount} recovered)"
+    } else ""
     val stepLabel = if (group.toolCount > 0) {
-        "${group.toolCount} tool step${if (group.toolCount == 1) "" else "s"}"
+        "${group.toolCount} tool step${if (group.toolCount == 1) "" else "s"}$recoveredSuffix"
     } else {
         "${group.steps.size} thought${if (group.steps.size == 1) "" else "s"}"
     }
@@ -1174,13 +1185,13 @@ private fun TurnActivityGroupCard(
 
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Surface(
-            color = if (group.anyError) ext.danger.copy(alpha = 0.08f) else cs.surfaceVariant.copy(alpha = 0.44f),
+            color = if (group.unresolvedError) ext.danger.copy(alpha = 0.08f) else cs.surfaceVariant.copy(alpha = 0.44f),
             shape = RoundedCornerShape(13.dp),
             modifier = Modifier
                 .fillMaxWidth()
                 .border(
                     0.75.dp,
-                    if (group.anyError) ext.danger.copy(alpha = 0.45f) else ext.hairline,
+                    if (group.unresolvedError) ext.danger.copy(alpha = 0.45f) else ext.hairline,
                     RoundedCornerShape(13.dp)
                 )
         ) {
@@ -1193,9 +1204,9 @@ private fun TurnActivityGroupCard(
                     horizontalArrangement = Arrangement.spacedBy(7.dp)
                 ) {
                     Icon(
-                        if (group.anyError) Icons.Default.ErrorOutline else Icons.Default.AutoAwesome,
+                        if (group.unresolvedError) Icons.Default.ErrorOutline else Icons.Default.AutoAwesome,
                         contentDescription = null,
-                        tint = if (group.anyError) ext.danger else cs.primary,
+                        tint = if (group.unresolvedError) ext.danger else cs.primary,
                         modifier = Modifier.size(15.dp)
                     )
                     Text(
@@ -1612,6 +1623,7 @@ private fun EditorialAssistantMessage(
     content: String,
     label: String,
     isStreaming: Boolean,
+    sources: List<SourceCitation> = emptyList(),
     onCopy: (String) -> Unit,
     onOpenUrl: ((String) -> Unit)? = null,
     onRetry: (() -> Unit)? = null,
@@ -1645,6 +1657,37 @@ private fun EditorialAssistantMessage(
             onOpenUrl = onOpenUrl,
             textColor = if (isStreaming && content == "Thinking...") cs.onSurfaceVariant else cs.onBackground
         )
+
+        if (!isStreaming && sources.isNotEmpty() && onOpenUrl != null) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 4.dp)
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("Sources:", fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold, color = cs.onSurfaceVariant)
+                sources.forEach { src ->
+                    Surface(
+                        color = cs.surfaceVariant.copy(alpha = 0.55f),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .border(0.6.dp, ext.hairline, RoundedCornerShape(10.dp))
+                            .clickable { onOpenUrl(src.url) }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(Icons.Default.Public, contentDescription = null, tint = cs.primary, modifier = Modifier.size(11.dp))
+                            Text(src.domain, fontSize = 10.5.sp, color = cs.onSurface, fontWeight = FontWeight.Medium)
+                        }
+                    }
+                }
+            }
+        }
 
         if (!isStreaming && content.isNotBlank()) {
             Row(
