@@ -57,9 +57,17 @@ data class ToolToggles(
 }
 
 @Serializable
+enum class ExecutionStyle(val label: String, val description: String) {
+    AUTO("Auto", "Fast single-pass for direct chat; full plan for tool/multi-step tasks."),
+    FAST("Fast", "Stream responses directly without a separate planning call."),
+    PLANNING("Planning", "Always generate a structured ExecutionPlan before acting.")
+}
+
+@Serializable
 data class PermissionPolicy(
     val mode: PermissionMode = PermissionMode.SANDBOXED,
     val toggles: ToolToggles = ToolToggles(),
+    val executionStyle: ExecutionStyle = ExecutionStyle.AUTO,
     val allFilesAccessEnabled: Boolean = false,
     val allowedDomains: List<String> = emptyList(),
     val blockedDomains: List<String> = listOf("169.254.169.254", "metadata.google.internal"),

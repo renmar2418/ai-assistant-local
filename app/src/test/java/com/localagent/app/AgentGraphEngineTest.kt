@@ -99,4 +99,19 @@ class AgentGraphEngineTest {
         assertEquals(30, passed)
         assertEquals(0, dupes)
     }
+
+    @Test
+    fun autoExecutionStyleSkipsPlanForSimpleGreetingAndPlansForToolTasks() = runTest {
+        val mock = MockLlmClient()
+        val engine = AgentGraphEngine({ mock }, { LlmConfig(ModelProviderType.MOCK) }, ToolRegistry(), InMemoryCheckpointStore(), InMemoryTraceStore())
+
+        val fastEvents = engine.startRun("t-greet", "hello", PermissionPolicy(executionStyle = ExecutionStyle.AUTO)).toList()
+        val fastNodes = fastEvents.filterIsInstance<GraphStreamEvent.NodeEntered>().map { it.node }
+        assertFalse("Simple greeting should skip PLAN in AUTO mode", GraphNodeName.PLAN in fastNodes)
+        assertTrue(fastEvents.any { it is GraphStreamEvent.RunCompleted })
+
+        val planEvents = engine.startRun("t-tool", "create file report.md and search RAG", PermissionPolicy(executionStyle = ExecutionStyle.AUTO)).toList()
+        val planNodes = planEvents.filterIsInstance<GraphStreamEvent.NodeEntered>().map { it.node }
+        assertTrue("Tool task should run PLAN in AUTO mode", GraphNodeName.PLAN in planNodes)
+    }
 }

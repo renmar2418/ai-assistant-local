@@ -64,6 +64,18 @@ class RetryingLlmClient(
 ) : LlmClient {
     override val providerType: ModelProviderType get() = delegate.providerType
 
+    override fun streamGenerate(request: LlmRequest): Flow<LlmStreamChunk> {
+        return if (request.requireJson) {
+            flow {
+                val resp = generate(request)
+                if (resp.content.isNotEmpty()) emit(LlmStreamChunk(delta = resp.content))
+                emit(LlmStreamChunk(done = true, finalResponse = resp))
+            }
+        } else {
+            delegate.streamGenerate(request)
+        }
+    }
+
     override suspend fun generate(request: LlmRequest): LlmResponse {
         var lastError: Throwable? = null
         var currentReq = request
@@ -93,7 +105,7 @@ class RetryingLlmClient(
 
     private fun extractJsonCandidate(text: String): String {
         val trimmed = text.trim()
-        val fence = Regex("```(?:json)?\\s*(\\{.*?})\\s*```", RegexOption.DOT_MATCHES_ALL).find(trimmed)
+        val fence = Regex("```(?:json)?\\s*(\\{.*?\\})\\s*```", RegexOption.DOT_MATCHES_ALL).find(trimmed)
         if (fence != null) return fence.groupValues[1]
         val start = trimmed.indexOf('{')
         val end = trimmed.lastIndexOf('}')

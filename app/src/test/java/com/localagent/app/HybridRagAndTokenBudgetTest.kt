@@ -55,4 +55,20 @@ class HybridRagAndTokenBudgetTest {
         assertEquals(1, fCalls.size)
         assertEquals("terminal_exec", fCalls.first().name)
     }
+
+    @Test
+    fun allKotlinRegexesAvoidUnescapedClosingBraceForAndroidIcu() {
+        val srcDir = java.io.File("src/main/java")
+        if (!srcDir.exists()) return
+        val offenders = mutableListOf<String>()
+        srcDir.walkTopDown().filter { it.extension == "kt" }.forEach { file ->
+            file.readLines().forEachIndexed { idx, line ->
+                // Check for literal .*?} (the exact Android ICU PatternSyntaxException culprit)
+                if (line.contains("Regex(") && line.contains(".*?") && Regex("""\.\*\?(?<!\\)\}""").containsMatchIn(line)) {
+                    offenders.add("${file.name}:${idx + 1}: ${line.trim()}")
+                }
+            }
+        }
+        assertTrue("Found unescaped '}' in Android Regex (crashes ICU): $offenders", offenders.isEmpty())
+    }
 }

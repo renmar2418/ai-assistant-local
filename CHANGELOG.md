@@ -4,6 +4,18 @@ All notable changes to **AI Assistant Local** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and uses [Semantic Versioning](https://semver.org/).
 
+## [1.0.4] - 2026-12-25
+
+### Fixed
+- **Critical Android ICU Regex Crash (`ToolSchemaParser`):** Escaped literal closing braces `(\\{.*?\\})` in `ToolSchemaParser.kt` and `LlmClient.kt` (Android's ICU regex engine throws `PatternSyntaxException` on unescaped `}`, which caused `Run stopped: com.localagent.app.core.llm.ToolSchemaParser` on the first real `llama.cpp` inference).
+- Improved graph runtime error reporting to include exception type and root cause.
+
+### Added
+- **Full Google Antigravity Mobile Layout:** Replaced bottom 6-tab bar with a slide-out left sidebar (`ModalNavigationDrawer`) containing `+ New Chat`, Workspace navigation (`Chat`, `Shell`, `Web`, `Files`, `Models`, `Lab`), **Recent Chats** history from SQLite checkpoints, active model shortcut, and quick theme cycle button — plus a shared minimal Antigravity top bar.
+- **Live Token Streaming:** `RetryingLlmClient.streamGenerate` and `AgentGraphEngine` now stream live tokens directly from `llama.cpp` with a `Thinking...` → live `▍` cursor experience.
+- **Smart `Auto / Fast / Planning` Mode:** Added `ExecutionStyle` selector inside the `[+]` sheet; `Auto` answers simple greetings/Q&A in a single fast streaming pass while running full `PLAN` + `REFLECT` for multi-step/tool tasks.
+- **Copy Buttons & Antigravity Composer Polish:** Added Copy buttons on assistant responses and fenced code block headers, `Thought for X.Xs` accordion, and Antigravity's circular Up-Arrow Send button.
+
 ## [1.0.3] - 2026-12-25
 
 ### Added

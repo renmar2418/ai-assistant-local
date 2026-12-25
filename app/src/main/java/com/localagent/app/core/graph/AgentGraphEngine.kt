@@ -58,12 +58,18 @@ class AgentGraphEngine(
             emit(GraphStreamEvent.GuardrailWarning(w))
         }
 
+        val startNode = when (policy.executionStyle) {
+            ExecutionStyle.PLANNING -> GraphNodeName.PLAN
+            ExecutionStyle.FAST -> GraphNodeName.AGENT
+            ExecutionStyle.AUTO -> if (needsPlanning(userPrompt)) GraphNodeName.PLAN else GraphNodeName.AGENT
+        }
+
         val initialState = AgentGraphState(
             threadId = threadId,
             traceId = traceId,
             userPrompt = userPrompt,
             messages = initialMessages,
-            currentNode = GraphNodeName.PLAN,
+            currentNode = startNode,
             status = GraphRunStatus.RUNNING,
             guardrailWarnings = warnings,
             policy = policy,
@@ -196,24 +202,36 @@ class AgentGraphEngine(
                     val enabledTools = allowedToolsFor(state.policy, specialistRole)
                     val systemPrompt = buildSystemPrompt(state, specialistRole)
                     val reqMessages = listOf(ChatMessage("sys-agent", ChatRole.SYSTEM, systemPrompt)) + state.messages
-                    val resp = runCatching {
-                        llmClient.generate(
-                            LlmRequest(
-                                messages = reqMessages,
-                                tools = enabledTools,
-                                config = llmConfig.copy(maxTokens = minOf(llmConfig.maxTokens, state.policy.tokenBudget / 2))
-                            )
-                        )
-                    }.getOrElse { err ->
+                    val req = LlmRequest(
+                        messages = reqMessages,
+                        tools = enabledTools,
+                        config = llmConfig.copy(maxTokens = minOf(llmConfig.maxTokens, state.policy.tokenBudget / 2))
+                    )
+                    val resp = try {
+                        var finalResp: com.localagent.app.core.llm.LlmResponse? = null
+                        val streamedBuffer = StringBuilder()
+                        llmClient.streamGenerate(req).collect { chunk ->
+                            if (chunk.delta.isNotEmpty()) {
+                                streamedBuffer.append(chunk.delta)
+                                emit(GraphStreamEvent.TokenDelta(chunk.delta))
+                            }
+                            if (chunk.finalResponse != null) {
+                                finalResp = chunk.finalResponse
+                            }
+                        }
+                        finalResp ?: com.localagent.app.core.llm.LlmResponse(content = streamedBuffer.toString())
+                    } catch (err: Throwable) {
+                        val causeMsg = err.cause?.let { " (caused by ${it::class.java.simpleName}: ${it.message})" }.orEmpty()
+                        val detail = "${err::class.java.simpleName}: ${err.message ?: "LLM generation failed"}$causeMsg"
                         state = state.copy(
                             status = GraphRunStatus.FAILED,
                             currentNode = GraphNodeName.END,
-                            errorMessage = err.message ?: "LLM generation failed",
+                            errorMessage = detail,
                             updatedAtMs = System.currentTimeMillis()
                         )
-                        recordAndEmitSpan(state, "agent_node", GraphNodeName.AGENT, spanStart, "ERROR", mapOf("error" to state.errorMessage.orEmpty()))?.let { emit(GraphStreamEvent.SpanRecorded(it)) }
+                        recordAndEmitSpan(state, "agent_node", GraphNodeName.AGENT, spanStart, "ERROR", mapOf("error" to detail))?.let { emit(GraphStreamEvent.SpanRecorded(it)) }
                         lastCheckpointId = saveCheckpoint(state, lastCheckpointId)
-                        emit(GraphStreamEvent.RunFailed(state.errorMessage!!, state))
+                        emit(GraphStreamEvent.RunFailed(detail, state))
                         return@flow
                     }
 
@@ -225,7 +243,6 @@ class AgentGraphEngine(
                         specialistRole = specialistRole
                     )
                     emit(GraphStreamEvent.AssistantMessage(assistantMsg))
-                    if (resp.content.isNotBlank()) emit(GraphStreamEvent.TokenDelta(resp.content))
 
                     recordAndEmitSpan(
                         state, "agent_llm", GraphNodeName.AGENT, spanStart, "OK",
@@ -564,5 +581,20 @@ class AgentGraphEngine(
         )
         traceStore.recordSpan(span)
         return span
+    }
+
+    companion object {
+        private val planningKeywords = listOf(
+            "file", "write", "create", "edit", "delete", "remove", "terminal", "shell",
+            "command", "run ", "ls", "pwd", "tree", "calc", "browse", "http://", "https://",
+            "website", "rag", "knowledge", "search", "note", "task", "todo", "remember",
+            "github", "issue", "pull request", "repo", "plan", "build", "step", "analyze"
+        )
+
+        fun needsPlanning(prompt: String): Boolean {
+            val lower = prompt.lowercase().trim()
+            if (lower.length > 120) return true
+            return planningKeywords.any { lower.contains(it) }
+        }
     }
 }

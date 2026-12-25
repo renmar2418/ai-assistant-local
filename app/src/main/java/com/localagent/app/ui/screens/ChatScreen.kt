@@ -13,7 +13,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -23,6 +22,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -42,6 +43,7 @@ fun ChatScreen(
 ) {
     val cs = MaterialTheme.colorScheme
     val ext = LocalAgentColors
+    val clipboard = LocalClipboardManager.current
 
     var inputText by remember { mutableStateOf("") }
     var planExpanded by remember { mutableStateOf(false) }
@@ -53,9 +55,10 @@ fun ChatScreen(
 
     val listState = rememberLazyListState()
 
-    LaunchedEffect(state.messages.size, state.pendingApproval) {
-        if (state.messages.isNotEmpty()) {
-            listState.animateScrollToItem((state.messages.size - 1).coerceAtLeast(0))
+    LaunchedEffect(state.messages.size, state.streamingText.length, state.pendingApproval) {
+        val total = state.messages.size + (if (state.isRunning) 1 else 0)
+        if (total > 0) {
+            listState.scrollToItem((total - 1).coerceAtLeast(0))
         }
     }
 
@@ -77,63 +80,8 @@ fun ChatScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(cs.background)
+            .imePadding()
     ) {
-        // Minimalist Antigravity Top Header
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(26.dp)
-                    .clip(CircleShape)
-                    .background(Brush.linearGradient(listOf(ext.sparkleStart, ext.sparkleEnd))),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    Icons.Default.AutoAwesome,
-                    contentDescription = null,
-                    tint = Color.White,
-                    modifier = Modifier.size(14.dp)
-                )
-            }
-            Spacer(Modifier.width(10.dp))
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    "AI Assistant Local",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = cs.onBackground
-                )
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp)
-                ) {
-                    val dotColor = when {
-                        state.isRunning -> cs.primary
-                        state.pendingApproval != null -> ext.warning
-                        else -> ext.success
-                    }
-                    Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(dotColor))
-                    Text(
-                        "${state.agentMode.label} · ${state.activeNodeLabel}",
-                        fontSize = 11.sp,
-                        color = cs.onSurfaceVariant
-                    )
-                }
-            }
-            IconButton(onClick = { vm.newThread() }) {
-                Icon(
-                    Icons.Default.EditNote,
-                    contentDescription = "New Chat",
-                    tint = cs.onSurfaceVariant
-                )
-            }
-        }
-
-        HorizontalDivider(color = ext.hairline.copy(alpha = 0.55f), thickness = 0.5.dp)
-
         // Resumable checkpoint banner
         val waitingCp = state.resumableThreads.firstOrNull { it.threadId != state.threadId }
         if (waitingCp != null) {
@@ -158,16 +106,16 @@ fun ChatScreen(
             }
         }
 
-        // Main editorial conversation stream
+        // Full-height editorial conversation stream
         LazyColumn(
             state = listState,
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth(),
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
+            verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            if (state.messages.isEmpty()) {
+            if (state.messages.isEmpty() && !state.isRunning) {
                 item {
                     AntigravityEmptyState(onPromptPick = { inputText = it })
                 }
@@ -210,12 +158,12 @@ fun ChatScreen(
                 }
             }
 
-            // Sleek collapsible Execution Plan pill
+            // Collapsible Plan/Steps card (shown when a plan exists)
             state.currentPlan?.let { plan ->
                 item {
                     val done = plan.steps.count { it.status == PlanStepStatus.COMPLETED }
                     Surface(
-                        color = cs.surfaceVariant.copy(alpha = 0.65f),
+                        color = cs.surfaceVariant.copy(alpha = 0.6f),
                         shape = RoundedCornerShape(14.dp),
                         modifier = Modifier
                             .fillMaxWidth()
@@ -231,7 +179,7 @@ fun ChatScreen(
                                 Icon(Icons.Default.Checklist, contentDescription = null, tint = cs.primary, modifier = Modifier.size(15.dp))
                                 Spacer(Modifier.width(8.dp))
                                 Text(
-                                    "Plan · $done/${plan.steps.size} steps (rev ${plan.revision})",
+                                    "Steps · $done/${plan.steps.size} (rev ${plan.revision})",
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.Medium,
                                     color = cs.onSurface,
@@ -268,39 +216,54 @@ fun ChatScreen(
                 }
             }
 
-            // Messages (User pill vs Editorial Assistant response)
+            // Messages (compact user pills vs full-width editorial assistant replies with Copy!)
             items(state.messages, key = { it.id }) { msg ->
                 if (msg.role == ChatRole.USER) {
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                         Surface(
                             color = ext.userBubbleBg,
                             shape = RoundedCornerShape(20.dp, 20.dp, 6.dp, 20.dp),
-                            modifier = Modifier.widthIn(max = 300.dp)
+                            modifier = Modifier.widthIn(max = 310.dp)
                         ) {
                             Text(
                                 msg.content,
                                 color = cs.onSurface,
-                                fontSize = 14.sp,
-                                lineHeight = 20.sp,
+                                fontSize = 14.5.sp,
+                                lineHeight = 21.sp,
                                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
                             )
                         }
                     }
                 } else {
                     EditorialAssistantMessage(
-                        message = msg,
-                        modelLabel = activeModelShort
+                        content = msg.content,
+                        label = msg.specialistRole?.label ?: activeModelShort,
+                        isStreaming = false,
+                        onCopy = { text -> clipboard.setText(AnnotatedString(text)) }
                     )
                 }
             }
 
-            // Collapsible Tool Activity Accordion
-            if (state.toolActivity.isNotEmpty()) {
+            // Antigravity Thought / Tool Activity Accordion
+            if (state.toolActivity.isNotEmpty() || (state.thoughtDurationMs > 0L && !state.isRunning)) {
                 item {
                     ToolActivityAccordion(
                         items = state.toolActivity,
+                        thoughtMs = state.thoughtDurationMs,
                         expanded = toolsAccordionExpanded || state.isRunning,
                         onToggle = { toolsAccordionExpanded = !toolsAccordionExpanded }
+                    )
+                }
+            }
+
+            // Live streaming assistant reply (shows Thinking... before first token, then streams tokens with cursor!)
+            if (state.isRunning) {
+                item {
+                    EditorialAssistantMessage(
+                        content = if (state.streamingText.isEmpty()) "Thinking..." else state.streamingText + "▍",
+                        label = activeModelShort,
+                        isStreaming = true,
+                        onCopy = {}
                     )
                 }
             }
@@ -334,6 +297,7 @@ fun ChatScreen(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
+                .navigationBarsPadding()
                 .padding(horizontal = 12.dp, vertical = 10.dp)
         ) {
             Surface(
@@ -341,7 +305,12 @@ fun ChatScreen(
                 shape = RoundedCornerShape(24.dp),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .shadow(elevation = 6.dp, shape = RoundedCornerShape(24.dp), ambientColor = Color.Black.copy(alpha = 0.14f), spotColor = Color.Black.copy(alpha = 0.14f))
+                    .shadow(
+                        elevation = 6.dp,
+                        shape = RoundedCornerShape(24.dp),
+                        ambientColor = Color.Black.copy(alpha = 0.14f),
+                        spotColor = Color.Black.copy(alpha = 0.14f)
+                    )
                     .border(1.dp, ext.hairline, RoundedCornerShape(24.dp))
             ) {
                 Column(
@@ -349,7 +318,6 @@ fun ChatScreen(
                         .fillMaxWidth()
                         .padding(start = 8.dp, end = 8.dp, top = 4.dp, bottom = 8.dp)
                 ) {
-                    // Borderless multi-line input
                     TextField(
                         value = inputText,
                         onValueChange = { inputText = it },
@@ -384,9 +352,9 @@ fun ChatScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        // [+] Tools & Attach sheet trigger
+                        // [+] Tools, Style & Attach trigger
                         Surface(
-                            color = cs.surfaceVariant.copy(alpha = 0.8f),
+                            color = cs.surfaceVariant.copy(alpha = 0.85f),
                             shape = CircleShape,
                             modifier = Modifier
                                 .size(34.dp)
@@ -433,18 +401,13 @@ fun ChatScreen(
                                     color = modeAccent,
                                     maxLines = 1
                                 )
-                                Icon(
-                                    Icons.Default.KeyboardArrowDown,
-                                    contentDescription = null,
-                                    tint = modeAccent,
-                                    modifier = Modifier.size(14.dp)
-                                )
+                                Icon(Icons.Default.KeyboardArrowDown, contentDescription = null, tint = modeAccent, modifier = Modifier.size(14.dp))
                             }
                         }
 
                         // [✦ Model ▾] Instant model switcher pill
                         Surface(
-                            color = cs.surfaceVariant.copy(alpha = 0.8f),
+                            color = cs.surfaceVariant.copy(alpha = 0.85f),
                             shape = RoundedCornerShape(16.dp),
                             modifier = Modifier
                                 .weight(1f, fill = false)
@@ -457,12 +420,7 @@ fun ChatScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(3.dp)
                             ) {
-                                Icon(
-                                    Icons.Default.AutoAwesome,
-                                    contentDescription = null,
-                                    tint = cs.primary,
-                                    modifier = Modifier.size(13.dp)
-                                )
+                                Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = cs.primary, modifier = Modifier.size(13.dp))
                                 Text(
                                     activeModelShort,
                                     fontSize = 11.sp,
@@ -471,18 +429,13 @@ fun ChatScreen(
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
-                                Icon(
-                                    Icons.Default.KeyboardArrowDown,
-                                    contentDescription = null,
-                                    tint = cs.onSurfaceVariant,
-                                    modifier = Modifier.size(14.dp)
-                                )
+                                Icon(Icons.Default.KeyboardArrowDown, contentDescription = null, tint = cs.onSurfaceVariant, modifier = Modifier.size(14.dp))
                             }
                         }
 
                         Spacer(Modifier.weight(1f))
 
-                        // Circular Send / Stop button
+                        // Antigravity Circular Up-Arrow Send / Square Stop button
                         if (state.isRunning) {
                             FilledIconButton(
                                 onClick = { vm.stopRun() },
@@ -502,11 +455,11 @@ fun ChatScreen(
                                 },
                                 modifier = Modifier.size(36.dp),
                                 colors = IconButtonDefaults.filledIconButtonColors(
-                                    containerColor = if (canSend) cs.primary else cs.surfaceVariant,
-                                    contentColor = if (canSend) cs.onPrimary else cs.onSurfaceVariant
+                                    containerColor = if (canSend) cs.onBackground else cs.surfaceVariant,
+                                    contentColor = if (canSend) cs.background else cs.onSurfaceVariant
                                 )
                             ) {
-                                Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Send", modifier = Modifier.size(17.dp))
+                                Icon(Icons.Default.ArrowUpward, contentDescription = "Send", modifier = Modifier.size(19.dp))
                             }
                         }
                     }
@@ -515,7 +468,7 @@ fun ChatScreen(
         }
     }
 
-    // [+] Tools, File Attach & Team Mode Sheet
+    // [+] Tools, Execution Style (Auto/Fast/Planning), Team & File Attach Sheet
     if (showPlusSheet) {
         ModalBottomSheet(
             onDismissRequest = { showPlusSheet = false },
@@ -530,11 +483,24 @@ fun ChatScreen(
             ) {
                 Text("Tools & Context", style = MaterialTheme.typography.titleMedium, color = cs.onSurface)
 
+                // Execution Style: Auto / Fast / Planning
+                Text("Response Mode", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = cs.onSurfaceVariant)
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    ExecutionStyle.entries.forEach { st ->
+                        FilterChip(
+                            selected = state.policy.executionStyle == st,
+                            onClick = { vm.setExecutionStyle(st) },
+                            label = { Text(st.label, fontSize = 12.sp) },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+                Text(state.policy.executionStyle.description, fontSize = 11.sp, color = cs.onSurfaceVariant)
+
+                HorizontalDivider(color = ext.hairline)
+
                 // Agent Mode Switch
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     AgentMode.entries.forEach { m ->
                         val selected = state.agentMode == m
                         FilterChip(
@@ -562,7 +528,7 @@ fun ChatScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clickable { vm.toggleToolCategory(cat) }
-                            .padding(vertical = 4.dp),
+                            .padding(vertical = 2.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(cat.label, fontSize = 14.sp, color = cs.onSurface, modifier = Modifier.weight(1f))
@@ -574,9 +540,7 @@ fun ChatScreen(
                     HorizontalDivider(color = ext.hairline)
                     Text("Quick-Reference Workspace File", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = cs.onSurfaceVariant)
                     Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         state.workspaceEntries.filter { !it.isDirectory }.take(8).forEach { f ->
@@ -719,7 +683,7 @@ fun ChatScreen(
                     }
                 } else {
                     Text(
-                        "No local .gguf models yet. Open the Models tab to browse Hugging Face or import one.",
+                        "No local .gguf models yet. Open Models from the sidebar to browse Hugging Face or import one.",
                         fontSize = 12.sp,
                         color = cs.onSurfaceVariant
                     )
@@ -731,53 +695,117 @@ fun ChatScreen(
 
 @Composable
 private fun EditorialAssistantMessage(
-    message: ChatMessage,
-    modelLabel: String
+    content: String,
+    label: String,
+    isStreaming: Boolean,
+    onCopy: (String) -> Unit
 ) {
     val cs = MaterialTheme.colorScheme
     val ext = LocalAgentColors
-    val segments = remember(message.content) { splitCodeBlocks(message.content) }
+    val segments = remember(content) { splitCodeBlocks(content) }
+    var copied by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = cs.primary, modifier = Modifier.size(14.dp))
+            if (isStreaming) {
+                CircularProgressIndicator(modifier = Modifier.size(12.dp), strokeWidth = 1.8.dp, color = cs.primary)
+            } else {
+                Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = cs.primary, modifier = Modifier.size(14.dp))
+            }
             Text(
-                message.specialistRole?.label ?: modelLabel,
+                label,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = cs.onSurfaceVariant
             )
         }
-        segments.forEach { (isCode, chunk) ->
-            if (isCode) {
+
+        segments.forEach { seg ->
+            if (seg.isCode) {
                 Surface(
                     color = ext.codeBg,
-                    shape = RoundedCornerShape(10.dp),
+                    shape = RoundedCornerShape(12.dp),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .border(0.75.dp, ext.hairline, RoundedCornerShape(10.dp))
+                        .border(0.75.dp, ext.hairline, RoundedCornerShape(12.dp))
                 ) {
-                    Text(
-                        chunk,
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 12.sp,
-                        lineHeight = 17.sp,
-                        color = cs.onSurface,
-                        modifier = Modifier
-                            .horizontalScroll(rememberScrollState())
-                            .padding(10.dp)
-                    )
+                    Column {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(cs.surfaceVariant.copy(alpha = 0.55f))
+                                .padding(horizontal = 10.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                seg.lang.ifBlank { "code" },
+                                fontSize = 10.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = cs.onSurfaceVariant,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Text(
+                                "Copy",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = cs.primary,
+                                modifier = Modifier.clickable { onCopy(seg.text) }
+                            )
+                        }
+                        Text(
+                            seg.text,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 12.sp,
+                            lineHeight = 17.sp,
+                            color = cs.onSurface,
+                            modifier = Modifier
+                                .horizontalScroll(rememberScrollState())
+                                .padding(10.dp)
+                        )
+                    }
                 }
-            } else if (chunk.isNotBlank()) {
+            } else if (seg.text.isNotBlank()) {
                 Text(
-                    chunk,
-                    color = cs.onBackground,
+                    seg.text,
+                    color = if (isStreaming && content == "Thinking...") cs.onSurfaceVariant else cs.onBackground,
                     fontSize = 14.5.sp,
                     lineHeight = 22.sp
                 )
+            }
+        }
+
+        if (!isStreaming && content.isNotBlank()) {
+            Row(
+                modifier = Modifier.padding(top = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable {
+                            onCopy(content)
+                            copied = true
+                        }
+                        .padding(horizontal = 4.dp, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Icon(
+                        if (copied) Icons.Default.Check else Icons.Default.ContentCopy,
+                        contentDescription = "Copy response",
+                        tint = if (copied) ext.success else cs.onSurfaceVariant,
+                        modifier = Modifier.size(13.dp)
+                    )
+                    Text(
+                        if (copied) "Copied" else "Copy",
+                        fontSize = 11.sp,
+                        color = if (copied) ext.success else cs.onSurfaceVariant
+                    )
+                }
             }
         }
     }
@@ -786,13 +814,17 @@ private fun EditorialAssistantMessage(
 @Composable
 private fun ToolActivityAccordion(
     items: List<ToolActivityItem>,
+    thoughtMs: Long,
     expanded: Boolean,
     onToggle: () -> Unit
 ) {
     val cs = MaterialTheme.colorScheme
     val ext = LocalAgentColors
+    val timeLabel = if (thoughtMs > 0L) "Thought for ${"%.1f".format(thoughtMs / 1000.0)}s" else "Activity"
+    val toolsLabel = if (items.isNotEmpty()) " · ${items.size} tool${if (items.size == 1) "" else "s"}" else ""
+
     Surface(
-        color = cs.surfaceVariant.copy(alpha = 0.55f),
+        color = cs.surfaceVariant.copy(alpha = 0.45f),
         shape = RoundedCornerShape(12.dp),
         modifier = Modifier
             .fillMaxWidth()
@@ -802,26 +834,28 @@ private fun ToolActivityAccordion(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clickable { onToggle() },
+                    .clickable { if (items.isNotEmpty()) onToggle() },
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Icon(Icons.Default.Build, contentDescription = null, tint = cs.primary, modifier = Modifier.size(14.dp))
+                Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = cs.onSurfaceVariant, modifier = Modifier.size(13.dp))
                 Spacer(Modifier.width(6.dp))
                 Text(
-                    "Tool activity (${items.size})",
+                    "$timeLabel$toolsLabel",
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Medium,
-                    color = cs.onSurface,
+                    color = cs.onSurfaceVariant,
                     modifier = Modifier.weight(1f)
                 )
-                Icon(
-                    if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                    contentDescription = null,
-                    tint = cs.onSurfaceVariant,
-                    modifier = Modifier.size(16.dp)
-                )
+                if (items.isNotEmpty()) {
+                    Icon(
+                        if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                        contentDescription = null,
+                        tint = cs.onSurfaceVariant,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
             }
-            AnimatedVisibility(visible = expanded) {
+            AnimatedVisibility(visible = expanded && items.isNotEmpty()) {
                 Column(
                     modifier = Modifier.padding(top = 6.dp),
                     verticalArrangement = Arrangement.spacedBy(5.dp)
@@ -933,7 +967,7 @@ private fun AntigravityEmptyState(onPromptPick: (String) -> Unit) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(top = 44.dp, bottom = 16.dp),
+            .padding(top = 56.dp, bottom = 16.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
@@ -949,15 +983,15 @@ private fun AntigravityEmptyState(onPromptPick: (String) -> Unit) {
         Text(
             "What can I help you build?",
             style = MaterialTheme.typography.titleLarge,
-            fontSize = 22.sp,
+            fontSize = 23.sp,
             color = cs.onBackground
         )
         Text(
-            "On-device agent with Terminal, Browser, Files, RAG, GitHub & Local GGUF models.",
+            "100% on-device agent with Terminal, Browser, Files, RAG, GitHub & GGUF models.",
             fontSize = 13.sp,
             color = cs.onSurfaceVariant
         )
-        Spacer(Modifier.height(6.dp))
+        Spacer(Modifier.height(8.dp))
         val starters = listOf(
             "List files in my workspace",
             "Run terminal calc 42 * 16 + 7",
@@ -986,19 +1020,21 @@ private fun AntigravityEmptyState(onPromptPick: (String) -> Unit) {
     }
 }
 
-private fun splitCodeBlocks(text: String): List<Pair<Boolean, String>> {
-    val result = mutableListOf<Pair<Boolean, String>>()
-    val regex = Regex("```(?:[a-zA-Z0-9_+-]*)\\n?(.*?)```", RegexOption.DOT_MATCHES_ALL)
+private data class MessageSegment(val isCode: Boolean, val lang: String, val text: String)
+
+private fun splitCodeBlocks(text: String): List<MessageSegment> {
+    val result = mutableListOf<MessageSegment>()
+    val regex = Regex("```([a-zA-Z0-9_+-]*)\\n?(.*?)```", RegexOption.DOT_MATCHES_ALL)
     var lastEnd = 0
     for (m in regex.findAll(text)) {
         if (m.range.first > lastEnd) {
-            result.add(false to text.substring(lastEnd, m.range.first).trim())
+            result.add(MessageSegment(false, "", text.substring(lastEnd, m.range.first).trim()))
         }
-        result.add(true to m.groupValues[1].trimEnd())
+        result.add(MessageSegment(true, m.groupValues[1], m.groupValues[2].trimEnd()))
         lastEnd = m.range.last + 1
     }
     if (lastEnd < text.length) {
-        result.add(false to text.substring(lastEnd).trim())
+        result.add(MessageSegment(false, "", text.substring(lastEnd).trim()))
     }
-    return if (result.isEmpty()) listOf(false to text) else result
+    return if (result.isEmpty()) listOf(MessageSegment(false, "", text)) else result
 }

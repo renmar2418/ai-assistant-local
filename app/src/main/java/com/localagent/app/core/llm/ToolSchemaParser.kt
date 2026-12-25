@@ -12,8 +12,8 @@ import java.util.UUID
  */
 object ToolSchemaParser {
     private val json = Json { ignoreUnknownKeys = true }
-    private val toolCallTagRegex = Regex("<tool_call>\\s*(\\{.*?})\\s*</tool_call>", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
-    private val fencedJsonRegex = Regex("```(?:json|tool_call)?\\s*(\\{.*?})\\s*```", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
+    private val toolCallTagRegex = Regex("<tool_call>\\s*(\\{.*?\\})\\s*</tool_call>", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
+    private val fencedJsonRegex = Regex("```(?:json|tool_call)?\\s*(\\{.*?\\})\\s*```", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
 
     fun buildCompactToolPrompt(tools: List<ToolDefinition>): String {
         if (tools.isEmpty()) return ""

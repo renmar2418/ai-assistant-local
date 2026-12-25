@@ -7,8 +7,8 @@ import org.junit.Rule
 import org.junit.Test
 
 /**
- * On-device Jetpack Compose UI smoke suite for the Antigravity-style floating chatbox,
- * adaptive Light/Dark theme, and 3-tab Models Studio.
+ * On-device Jetpack Compose UI smoke suite for the Google Antigravity Mobile Layout
+ * (slide-out sidebar, live streaming chatbox, Auto/Fast/Planning modes, HITL flow).
  */
 class LocalAgentComposeUiTest {
 
@@ -16,35 +16,43 @@ class LocalAgentComposeUiTest {
     val composeRule = createAndroidComposeRule<MainActivity>()
 
     @Test
-    fun allSixTabsNavigateCleanly() {
+    fun sidebarNavigatesAcrossAllWorkspaceViews() {
         composeRule.onNodeWithText("AI Assistant Local").assertIsDisplayed()
 
+        composeRule.onNodeWithContentDescription("Open sidebar").performClick()
         composeRule.onNodeWithText("Shell").performClick()
         composeRule.onNodeWithText("Built-in Terminal").assertIsDisplayed()
 
+        composeRule.onNodeWithContentDescription("Open sidebar").performClick()
         composeRule.onNodeWithText("Web").performClick()
         composeRule.onNodeWithText("Ingest Page to RAG").assertIsDisplayed()
 
+        composeRule.onNodeWithContentDescription("Open sidebar").performClick()
         composeRule.onNodeWithText("Files").performClick()
         composeRule.onNodeWithText("Files & Local RAG").assertIsDisplayed()
 
+        composeRule.onNodeWithContentDescription("Open sidebar").performClick()
         composeRule.onNodeWithText("Models").performClick()
         composeRule.onNodeWithText("Discover").assertIsDisplayed()
         composeRule.onNodeWithText("Providers").assertIsDisplayed()
 
+        composeRule.onNodeWithContentDescription("Open sidebar").performClick()
         composeRule.onNodeWithText("Lab").performClick()
-        composeRule.onNodeWithText("Control, MCP & Eval Lab").assertIsDisplayed()
         composeRule.onNodeWithText("Appearance").assertIsDisplayed()
 
+        composeRule.onNodeWithContentDescription("Open sidebar").performClick()
         composeRule.onNodeWithText("Chat").performClick()
-        composeRule.onNodeWithText("AI Assistant Local").assertIsDisplayed()
+        composeRule.onNodeWithText("Ask anything...").assertIsDisplayed()
     }
 
     @Test
     fun antigravityChatboxSheetsAndHitlApprovalFlow() {
-        // Open [+] Tools & Context sheet
+        // Open [+] Tools & Context sheet -> check Auto/Fast/Planning + GitHub
         composeRule.onNodeWithContentDescription("Tools and attachments").performClick()
         composeRule.onNodeWithText("Tools & Context").assertIsDisplayed()
+        composeRule.onNodeWithText("Auto").assertIsDisplayed()
+        composeRule.onNodeWithText("Fast").assertIsDisplayed()
+        composeRule.onNodeWithText("Planning").assertIsDisplayed()
         composeRule.onNodeWithText("GitHub").assertIsDisplayed()
         composeRule.onNodeWithText("Tools & Context").performTouchInput { swipeDown() }
 
@@ -70,6 +78,7 @@ class LocalAgentComposeUiTest {
 
     @Test
     fun builtInTerminalRunsCalcCommand() {
+        composeRule.onNodeWithContentDescription("Open sidebar").performClick()
         composeRule.onNodeWithText("Shell").performClick()
         composeRule.onNodeWithText("calc (12+8)*5").performClick()
         composeRule.waitUntil(timeoutMillis = 5_000) {
@@ -79,6 +88,7 @@ class LocalAgentComposeUiTest {
 
     @Test
     fun labScreenShowsGitHubUpdatesAndEvalRunner() {
+        composeRule.onNodeWithContentDescription("Open sidebar").performClick()
         composeRule.onNodeWithText("Lab").performClick()
         composeRule.onNodeWithText("GitHub & App Updates").assertIsDisplayed()
         composeRule.onNodeWithText("Check Updates").assertIsDisplayed()
