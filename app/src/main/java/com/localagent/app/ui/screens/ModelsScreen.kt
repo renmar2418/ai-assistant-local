@@ -14,18 +14,24 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.localagent.app.core.model.ModelProviderType
 import com.localagent.app.ui.MainUiState
 import com.localagent.app.ui.MainViewModel
-import com.localagent.app.ui.theme.*
+import com.localagent.app.ui.theme.LocalAgentColors
 
 @Composable
 fun ModelsScreen(state: MainUiState, vm: MainViewModel) {
-    var hfQuery by remember { mutableStateOf("qwen2.5 gguf") }
+    val cs = MaterialTheme.colorScheme
+    val ext = LocalAgentColors
+
+    var selectedTab by remember { mutableIntStateOf(if (state.installedModels.isNotEmpty()) 0 else 1) }
+    var hfQuery by remember { mutableStateOf("qwen2.5") }
+    var hfTokenInput by remember { mutableStateOf("") }
     var showDirectUrlDialog by remember { mutableStateOf(false) }
     var customUrl by remember { mutableStateOf("") }
     var customName by remember { mutableStateOf("custom-model.gguf") }
@@ -39,192 +45,427 @@ fun ModelsScreen(state: MainUiState, vm: MainViewModel) {
 
     val totalGb = state.totalRamBytes / (1024.0 * 1024.0 * 1024.0)
     val availGb = state.availRamBytes / (1024.0 * 1024.0 * 1024.0)
+    val installedIds = remember(state.installedModels) { state.installedModels.map { it.id }.toSet() }
+    val installedUrls = remember(state.installedModels) { state.installedModels.map { it.sourceUrl }.toSet() }
 
-    LazyColumn(
-        modifier = Modifier.fillMaxSize().background(BgDeep),
-        contentPadding = PaddingValues(12.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(cs.background)
     ) {
-        item {
-            Text("Offline Model Library", style = MaterialTheme.typography.titleLarge)
-            Text("Choose & download Gemma, Qwen, Llama, Phi, or ANY Hugging Face .gguf model.", fontSize = 12.sp, color = TextSecondary)
-        }
-
-        // Device RAM + Native Engine Status
-        item {
-            Card(colors = CardDefaults.cardColors(containerColor = BgCard), modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
-                        Text("On-Device Engine", style = MaterialTheme.typography.titleMedium, color = AccentCyan)
-                        Text(
-                            if (state.nativeBackendCompiled) "llama.cpp READY" else "BRIDGE READY",
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = if (state.nativeBackendCompiled) AccentEmerald else AccentAmber
-                        )
-                    }
+        // Header + RAM & Backend Pill
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                Text("Models", style = MaterialTheme.typography.titleLarge, color = cs.onBackground, modifier = Modifier.weight(1f))
+                Surface(
+                    color = (if (state.nativeBackendCompiled) ext.success else ext.warning).copy(alpha = 0.14f),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
                     Text(
-                        "Device RAM: ${"%.1f".format(availGb)} GB free / ${"%.1f".format(totalGb)} GB total",
-                        fontSize = 12.sp, color = TextSecondary
+                        if (state.nativeBackendCompiled) "llama.cpp READY" else "BRIDGE READY",
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (state.nativeBackendCompiled) ext.success else ext.warning,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                     )
-                    if (!state.nativeBackendCompiled) {
-                        Text(
-                            "Run scripts/setup-llama-cpp.ps1 and rebuild APK to compile full llama.cpp inference. Downloads & imports work now.",
-                            fontSize = 11.sp, color = AccentAmber
-                        )
-                    }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(
-                            onClick = { ggufPicker.launch(arrayOf("*/*")) },
-                            colors = ButtonDefaults.buttonColors(containerColor = AccentCyan),
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Text("Import .gguf", color = Color(0xFF04131A), fontSize = 12.sp)
-                        }
-                        OutlinedButton(onClick = { showDirectUrlDialog = true }, modifier = Modifier.weight(1f)) {
-                            Text("Direct URL", color = AccentEmerald, fontSize = 12.sp)
-                        }
-                    }
                 }
             }
-        }
+            Text(
+                "RAM: ${"%.1f".format(availGb)} GB free / ${"%.1f".format(totalGb)} GB total · Active: ${state.llmConfig.providerType.label}",
+                fontSize = 12.sp,
+                color = cs.onSurfaceVariant
+            )
 
-        // Active download progress
-        state.activeDownload?.let { prog ->
-            item {
-                Card(colors = CardDefaults.cardColors(containerColor = BgSurface), modifier = Modifier.fillMaxWidth().border(1.dp, AccentCyan, RoundedCornerShape(12.dp))) {
+            // Active / Failed Download Card (with Pause / Retry / Dismiss)
+            state.activeDownload?.let { prog ->
+                val isErr = prog.error != null
+                Surface(
+                    color = if (isErr) ext.danger.copy(alpha = 0.10f) else cs.surface,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(1.dp, if (isErr) ext.danger else cs.primary, RoundedCornerShape(14.dp))
+                ) {
                     Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text("Downloading: ${prog.fileName}", fontSize = 12.sp, color = AccentCyan, modifier = Modifier.weight(1f), maxLines = 1)
-                            IconButton(onClick = { vm.cancelDownload() }, modifier = Modifier.size(28.dp)) {
-                                Icon(Icons.Default.Close, contentDescription = "Pause", tint = AccentRed, modifier = Modifier.size(16.dp))
+                            Text(
+                                if (isErr) "Failed: ${prog.fileName}" else "Downloading: ${prog.fileName}",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (isErr) ext.danger else cs.primary,
+                                modifier = Modifier.weight(1f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            if (isErr) {
+                                TextButton(onClick = { vm.retryLastDownload() }) { Text("Retry", fontSize = 11.sp) }
+                                IconButton(onClick = { vm.dismissDownload() }, modifier = Modifier.size(28.dp)) {
+                                    Icon(Icons.Default.Close, contentDescription = "Dismiss", tint = cs.onSurfaceVariant, modifier = Modifier.size(16.dp))
+                                }
+                            } else {
+                                IconButton(onClick = { vm.cancelDownload() }, modifier = Modifier.size(28.dp)) {
+                                    Icon(Icons.Default.Pause, contentDescription = "Pause", tint = ext.warning, modifier = Modifier.size(16.dp))
+                                }
                             }
                         }
-                        LinearProgressIndicator(progress = { prog.percent }, modifier = Modifier.fillMaxWidth(), color = AccentCyan)
-                        Text(
-                            "${prog.bytesDownloaded / (1024 * 1024)} MB / ${prog.totalBytes / (1024 * 1024)} MB (${(prog.percent * 100).toInt()}%)",
-                            fontSize = 11.sp, color = TextSecondary
-                        )
-                    }
-                }
-            }
-        }
-
-        // Provider Switcher
-        item {
-            Card(colors = CardDefaults.cardColors(containerColor = BgCard), modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Active Inference Provider", style = MaterialTheme.typography.titleMedium)
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        ModelProviderType.entries.forEach { pType ->
-                            val selected = state.llmConfig.providerType == pType
-                            FilterChip(
-                                selected = selected,
-                                onClick = { vm.updateLlmConfig(state.llmConfig.copy(providerType = pType)) },
-                                label = { Text(pType.label.substringBefore(" "), fontSize = 11.sp) }
-                            )
-                        }
-                    }
-                    if (state.llmConfig.providerType == ModelProviderType.OPENAI_COMPATIBLE) {
-                        OutlinedTextField(value = apiBaseUrl, onValueChange = { apiBaseUrl = it }, label = { Text("Base URL (Ollama/LM Studio/API)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                        OutlinedTextField(value = apiModel, onValueChange = { apiModel = it }, label = { Text("Model Name") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                        OutlinedTextField(value = apiKey, onValueChange = { apiKey = it }, label = { Text("API Key (optional for LAN)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                        Button(onClick = {
-                            vm.updateLlmConfig(state.llmConfig.copy(baseUrl = apiBaseUrl, modelName = apiModel, apiKey = apiKey))
-                        }) { Text("Save Endpoint") }
-                    }
-                }
-            }
-        }
-
-        // Installed models on device
-        if (state.installedModels.isNotEmpty()) {
-            item { Text("Installed On Device (${state.installedModels.size})", style = MaterialTheme.typography.titleMedium, color = AccentEmerald) }
-            items(state.installedModels, key = { it.id }) { m ->
-                Surface(color = BgCard, shape = RoundedCornerShape(10.dp), modifier = Modifier.fillMaxWidth().border(1.dp, if (m.isActive) AccentEmerald else BorderSubtle, RoundedCornerShape(10.dp))) {
-                    Row(modifier = Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(m.name, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = TextPrimary)
-                            Text("${m.quant} · ${m.sizeBytes / (1024 * 1024)} MB", fontSize = 11.sp, color = TextSecondary)
-                        }
-                        if (state.loadedGgufPath == m.filePath) {
-                            TextButton(onClick = { vm.unloadGgufModel() }) { Text("Unload", color = AccentAmber, fontSize = 12.sp) }
+                        if (isErr) {
+                            Text(prog.error.orEmpty(), fontSize = 11.sp, color = ext.danger)
                         } else {
-                            TextButton(onClick = { vm.loadGgufModel(m) }) { Text("Load", color = AccentEmerald, fontSize = 12.sp) }
-                        }
-                        IconButton(onClick = { vm.deleteLocalModel(m) }) {
-                            Icon(Icons.Default.Delete, contentDescription = "Delete", tint = AccentRed, modifier = Modifier.size(18.dp))
-                        }
-                    }
-                }
-            }
-        }
-
-        // Live Hugging Face GGUF Search
-        item {
-            Spacer(Modifier.height(4.dp))
-            Text("Search Any GGUF on Hugging Face", style = MaterialTheme.typography.titleMedium, color = AccentIndigo)
-            Row(modifier = Modifier.fillMaxWidth().padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                OutlinedTextField(
-                    value = hfQuery,
-                    onValueChange = { hfQuery = it },
-                    modifier = Modifier.weight(1f),
-                    singleLine = true,
-                    placeholder = { Text("Search gemma, qwen, llama, mistral...", fontSize = 12.sp) }
-                )
-                Button(onClick = { vm.searchHuggingFace(hfQuery) }, enabled = !state.hfSearching) {
-                    Text(if (state.hfSearching) "..." else "Search", fontSize = 12.sp)
-                }
-            }
-        }
-
-        items(state.hfSearchResults, key = { it.repoId }) { repo ->
-            val files = state.hfRepoFiles[repo.repoId]
-            Surface(color = BgCard, shape = RoundedCornerShape(10.dp), modifier = Modifier.fillMaxWidth().border(1.dp, BorderSubtle, RoundedCornerShape(10.dp))) {
-                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(repo.repoId, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = AccentCyan)
-                            Text("↓ ${repo.downloads} · ♥ ${repo.likes}", fontSize = 10.sp, color = TextSecondary)
-                        }
-                        TextButton(onClick = { vm.loadRepoFiles(repo.repoId) }) {
-                            Text(if (files == null) "Files" else "Refresh", fontSize = 11.sp)
-                        }
-                    }
-                    files?.take(8)?.forEach { f ->
-                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                            Text(
-                                "${f.fileName} (${f.sizeBytes / (1024 * 1024)} MB)",
-                                fontSize = 11.sp, color = TextSecondary, modifier = Modifier.weight(1f), maxLines = 1
-                            )
-                            TextButton(onClick = {
-                                vm.downloadModel("hf-${repo.repoId}-${f.fileName}", f.fileName.removeSuffix(".gguf"), f.fileName, f.downloadUrl)
-                            }) { Text("Download", fontSize = 11.sp, color = AccentEmerald) }
+                            if (prog.totalBytes > 0L) {
+                                LinearProgressIndicator(progress = { prog.percent }, modifier = Modifier.fillMaxWidth(), color = cs.primary)
+                                Text(
+                                    "${prog.bytesDownloaded / (1024 * 1024)} MB / ${prog.totalBytes / (1024 * 1024)} MB (${(prog.percent * 100).toInt()}%)",
+                                    fontSize = 11.sp,
+                                    color = cs.onSurfaceVariant
+                                )
+                            } else {
+                                LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = cs.primary)
+                                Text("${prog.bytesDownloaded / (1024 * 1024)} MB downloaded...", fontSize = 11.sp, color = cs.onSurfaceVariant)
+                            }
                         }
                     }
                 }
             }
         }
 
-        // Curated Quick Picks
-        item { Text("Curated Starter Library", style = MaterialTheme.typography.titleMedium, color = AccentCyan) }
-        items(state.curatedModels, key = { it.id }) { entry ->
-            val ramWarn = entry.recommendedRamGb > totalGb.toInt() + 1
-            Surface(color = BgCard, shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth().border(1.dp, BorderSubtle, RoundedCornerShape(12.dp))) {
-                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("${entry.displayName} (${entry.quant})", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = TextPrimary)
-                            Text("${entry.approxSizeGb} GB · Rec ${entry.recommendedRamGb}GB+ RAM", fontSize = 11.sp, color = if (ramWarn) AccentAmber else AccentEmerald)
+        // 3-Tab Switcher
+        TabRow(
+            selectedTabIndex = selectedTab,
+            containerColor = cs.surface,
+            contentColor = cs.primary
+        ) {
+            Tab(
+                selected = selectedTab == 0,
+                onClick = { selectedTab = 0 },
+                text = { Text("Installed (${state.installedModels.size})", fontSize = 12.sp) }
+            )
+            Tab(
+                selected = selectedTab == 1,
+                onClick = { selectedTab = 1 },
+                text = { Text("Discover", fontSize = 12.sp) }
+            )
+            Tab(
+                selected = selectedTab == 2,
+                onClick = { selectedTab = 2 },
+                text = { Text("Providers", fontSize = 12.sp) }
+            )
+        }
+
+        // Tab Contents
+        LazyColumn(
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+            contentPadding = PaddingValues(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            when (selectedTab) {
+                // --- INSTALLED TAB ---
+                0 -> {
+                    item {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(
+                                onClick = { ggufPicker.launch(arrayOf("*/*")) },
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(Icons.Default.FileOpen, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Import .gguf", fontSize = 12.sp)
+                            }
+                            OutlinedButton(
+                                onClick = { showDirectUrlDialog = true },
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(Icons.Default.Link, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Direct URL", fontSize = 12.sp)
+                            }
                         }
-                        Button(
-                            onClick = { vm.downloadModel(entry.id, entry.displayName, entry.fileName, entry.downloadUrl) },
-                            colors = ButtonDefaults.buttonColors(containerColor = AccentCyan)
+                    }
+
+                    if (state.installedModels.isEmpty()) {
+                        item {
+                            Surface(
+                                color = cs.surfaceVariant.copy(alpha = 0.5f),
+                                shape = RoundedCornerShape(16.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(24.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(Icons.Default.Memory, contentDescription = null, tint = cs.onSurfaceVariant, modifier = Modifier.size(32.dp))
+                                    Text("No offline .gguf models installed yet", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = cs.onSurface)
+                                    Text("Open Discover to download Gemma, Qwen, Llama, or any Hugging Face GGUF.", fontSize = 12.sp, color = cs.onSurfaceVariant)
+                                    TextButton(onClick = { selectedTab = 1 }) { Text("Browse Models") }
+                                }
+                            }
+                        }
+                    } else {
+                        items(state.installedModels, key = { it.id }) { m ->
+                            val isLoaded = state.loadedGgufPath == m.filePath
+                            val isLoading = state.loadingModelId == m.id
+                            Surface(
+                                color = cs.surface,
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .border(1.dp, if (isLoaded) ext.success else ext.hairline, RoundedCornerShape(14.dp))
+                            ) {
+                                Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(m.name, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = cs.onSurface)
+                                        Text("${m.quant} · ${m.sizeBytes / (1024 * 1024)} MB", fontSize = 11.sp, color = cs.onSurfaceVariant)
+                                    }
+                                    if (isLoading) {
+                                        CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                                        Spacer(Modifier.width(8.dp))
+                                    } else if (isLoaded) {
+                                        TextButton(onClick = { vm.unloadGgufModel() }) {
+                                            Text("Unload", color = ext.warning, fontSize = 12.sp)
+                                        }
+                                    } else {
+                                        Button(
+                                            onClick = { vm.loadGgufModel(m) },
+                                            shape = RoundedCornerShape(10.dp),
+                                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                                        ) { Text("Load", fontSize = 12.sp) }
+                                    }
+                                    IconButton(onClick = { vm.deleteLocalModel(m) }) {
+                                        Icon(Icons.Default.Delete, contentDescription = "Delete", tint = ext.danger, modifier = Modifier.size(18.dp))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // --- DISCOVER TAB ---
+                1 -> {
+                    item {
+                        Text("Search Hugging Face GGUF", style = MaterialTheme.typography.titleMedium, color = cs.onBackground)
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text("Get", color = Color(0xFF04131A), fontSize = 12.sp)
+                            OutlinedTextField(
+                                value = hfQuery,
+                                onValueChange = { hfQuery = it },
+                                modifier = Modifier.weight(1f),
+                                singleLine = true,
+                                shape = RoundedCornerShape(12.dp),
+                                placeholder = { Text("gemma, qwen, llama, mistral...", fontSize = 12.sp) }
+                            )
+                            Button(
+                                onClick = { vm.searchHuggingFace(hfQuery) },
+                                enabled = !state.hfSearching,
+                                shape = RoundedCornerShape(12.dp)
+                            ) {
+                                if (state.hfSearching) CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = cs.onPrimary)
+                                else Text("Search", fontSize = 12.sp)
+                            }
                         }
                     }
-                    Text(entry.description, fontSize = 12.sp, color = TextSecondary)
+
+                    items(state.hfSearchResults, key = { it.repoId }) { repo ->
+                        val files = state.hfRepoFiles[repo.repoId]
+                        val loadingFiles = state.loadingRepoFilesId == repo.repoId
+                        Surface(
+                            color = cs.surface,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.fillMaxWidth().border(0.75.dp, ext.hairline, RoundedCornerShape(14.dp))
+                        ) {
+                            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(repo.repoId, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = cs.primary)
+                                        Text("↓ ${repo.downloads} · ♥ ${repo.likes}", fontSize = 11.sp, color = cs.onSurfaceVariant)
+                                    }
+                                    if (loadingFiles) {
+                                        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                                    } else {
+                                        TextButton(onClick = { vm.loadRepoFiles(repo.repoId) }) {
+                                            Text(if (files == null) "Files" else "Refresh", fontSize = 12.sp)
+                                        }
+                                    }
+                                }
+                                if (files != null && files.isEmpty()) {
+                                    Text("No .gguf files found in this repo.", fontSize = 11.sp, color = cs.onSurfaceVariant)
+                                }
+                                files?.take(10)?.forEach { f ->
+                                    val isShard = f.fileName.contains(Regex("-\\d{5}-of-\\d{5}"))
+                                    val isInstalled = f.downloadUrl in installedUrls
+                                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                                        Text(
+                                            "${f.fileName.substringAfterLast('/')} (${f.sizeBytes / (1024 * 1024)} MB)${if (isShard) " [shard]" else ""}",
+                                            fontSize = 11.sp,
+                                            color = if (isShard) ext.warning else cs.onSurfaceVariant,
+                                            modifier = Modifier.weight(1f),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        if (isInstalled) {
+                                            Text("Installed", fontSize = 11.sp, color = ext.success, fontWeight = FontWeight.SemiBold)
+                                        } else {
+                                            TextButton(onClick = {
+                                                vm.downloadModel(
+                                                    "hf-${repo.repoId}-${f.fileName}",
+                                                    f.fileName.substringAfterLast('/').removeSuffix(".gguf"),
+                                                    f.fileName,
+                                                    f.downloadUrl
+                                                )
+                                            }) { Text("Get", fontSize = 11.sp, color = cs.primary) }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    item {
+                        Spacer(Modifier.height(4.dp))
+                        Text("Curated Starter Library (Verified)", style = MaterialTheme.typography.titleMedium, color = cs.onBackground)
+                    }
+                    items(state.curatedModels, key = { it.id }) { entry ->
+                        val ramWarn = entry.recommendedRamGb > totalGb.toInt() + 1
+                        val isInstalled = entry.id in installedIds || entry.downloadUrl in installedUrls
+                        val isDownloading = state.activeDownload?.modelId == entry.id && state.activeDownload.isRunning
+                        Surface(
+                            color = cs.surface,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.fillMaxWidth().border(0.75.dp, if (isInstalled) ext.success.copy(alpha = 0.6f) else ext.hairline, RoundedCornerShape(14.dp))
+                        ) {
+                            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text("${entry.displayName} (${entry.quant})", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = cs.onSurface)
+                                        Text(
+                                            "${entry.approxSizeGb} GB · Rec ${entry.recommendedRamGb}GB+ RAM",
+                                            fontSize = 11.sp,
+                                            color = if (ramWarn) ext.warning else ext.success
+                                        )
+                                    }
+                                    when {
+                                        isInstalled -> {
+                                            OutlinedButton(onClick = { selectedTab = 0 }, shape = RoundedCornerShape(10.dp)) {
+                                                Text("Installed", color = ext.success, fontSize = 12.sp)
+                                            }
+                                        }
+                                        isDownloading -> {
+                                            CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                                        }
+                                        else -> {
+                                            Button(
+                                                onClick = { vm.downloadModel(entry.id, entry.displayName, entry.fileName, entry.downloadUrl) },
+                                                shape = RoundedCornerShape(10.dp)
+                                            ) { Text("Get", fontSize = 12.sp) }
+                                        }
+                                    }
+                                }
+                                Text(entry.description, fontSize = 12.sp, color = cs.onSurfaceVariant)
+                            }
+                        }
+                    }
+                }
+
+                // --- PROVIDERS TAB ---
+                2 -> {
+                    item {
+                        Card(colors = CardDefaults.cardColors(containerColor = cs.surface), modifier = Modifier.fillMaxWidth().border(0.75.dp, ext.hairline, RoundedCornerShape(14.dp))) {
+                            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text("Active Inference Provider", style = MaterialTheme.typography.titleMedium, color = cs.onSurface)
+                                ModelProviderType.entries.forEach { pType ->
+                                    val selected = state.llmConfig.providerType == pType
+                                    Surface(
+                                        color = if (selected) cs.primaryContainer.copy(alpha = 0.6f) else cs.surfaceVariant.copy(alpha = 0.4f),
+                                        shape = RoundedCornerShape(12.dp),
+                                        modifier = Modifier.fillMaxWidth().border(1.dp, if (selected) cs.primary else ext.hairline, RoundedCornerShape(12.dp))
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            RadioButton(selected = selected, onClick = { vm.updateLlmConfig(state.llmConfig.copy(providerType = pType)) })
+                                            Spacer(Modifier.width(4.dp))
+                                            Text(pType.label, fontSize = 13.sp, color = cs.onSurface, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal)
+                                        }
+                                    }
+                                }
+                                if (state.llmConfig.providerType == ModelProviderType.OPENAI_COMPATIBLE) {
+                                    OutlinedTextField(value = apiBaseUrl, onValueChange = { apiBaseUrl = it }, label = { Text("Base URL (Ollama/LM Studio/API)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                                    OutlinedTextField(value = apiModel, onValueChange = { apiModel = it }, label = { Text("Model Name") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                                    OutlinedTextField(value = apiKey, onValueChange = { apiKey = it }, label = { Text("API Key (optional for LAN)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                                    Button(onClick = {
+                                        vm.updateLlmConfig(state.llmConfig.copy(baseUrl = apiBaseUrl, modelName = apiModel, apiKey = apiKey))
+                                    }) { Text("Save Endpoint") }
+                                }
+                            }
+                        }
+                    }
+
+                    // Optional Hugging Face Token for gated repos
+                    item {
+                        Card(colors = CardDefaults.cardColors(containerColor = cs.surface), modifier = Modifier.fillMaxWidth().border(0.75.dp, ext.hairline, RoundedCornerShape(14.dp))) {
+                            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text("Hugging Face Token (Optional)", style = MaterialTheme.typography.titleMedium, color = cs.onSurface)
+                                Text("Needed only for gated repos returning HTTP 401/403.", fontSize = 12.sp, color = cs.onSurfaceVariant)
+                                OutlinedTextField(
+                                    value = hfTokenInput,
+                                    onValueChange = { hfTokenInput = it },
+                                    label = { Text(if (state.hfTokenSet) "Token saved (paste to replace)" else "hf_...") },
+                                    singleLine = true,
+                                    visualTransformation = PasswordVisualTransformation(),
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Button(onClick = {
+                                        if (hfTokenInput.isNotBlank()) { vm.saveHfToken(hfTokenInput); hfTokenInput = "" }
+                                    }) { Text("Save Token", fontSize = 12.sp) }
+                                    if (state.hfTokenSet) {
+                                        OutlinedButton(onClick = { vm.clearHfToken() }) {
+                                            Text("Clear", color = ext.danger, fontSize = 12.sp)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Local llama.cpp Tuning Sliders
+                    item {
+                        Card(colors = CardDefaults.cardColors(containerColor = cs.surface), modifier = Modifier.fillMaxWidth().border(0.75.dp, ext.hairline, RoundedCornerShape(14.dp))) {
+                            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text("On-Device Inference Tuning", style = MaterialTheme.typography.titleMedium, color = cs.onSurface)
+                                Text("Context Length: ${state.llmConfig.contextLength}", fontSize = 12.sp, color = cs.onSurfaceVariant)
+                                Slider(
+                                    value = state.llmConfig.contextLength.toFloat(),
+                                    onValueChange = { vm.updateLlmConfig(state.llmConfig.copy(contextLength = it.toInt())) },
+                                    valueRange = 1024f..8192f,
+                                    steps = 6
+                                )
+                                Text("CPU Threads: ${state.llmConfig.threads}", fontSize = 12.sp, color = cs.onSurfaceVariant)
+                                Slider(
+                                    value = state.llmConfig.threads.toFloat(),
+                                    onValueChange = { vm.updateLlmConfig(state.llmConfig.copy(threads = it.toInt())) },
+                                    valueRange = 1f..8f,
+                                    steps = 6
+                                )
+                                Text("Temperature: ${"%.2f".format(state.llmConfig.temperature)}", fontSize = 12.sp, color = cs.onSurfaceVariant)
+                                Slider(
+                                    value = state.llmConfig.temperature,
+                                    onValueChange = { vm.updateLlmConfig(state.llmConfig.copy(temperature = it)) },
+                                    valueRange = 0f..1.2f
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }

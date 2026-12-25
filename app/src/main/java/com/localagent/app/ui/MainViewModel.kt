@@ -15,9 +15,12 @@ import com.localagent.app.core.model.*
 import com.localagent.app.core.rag.RagSearchHit
 import com.localagent.app.core.tools.SafFolderGrant
 import com.localagent.app.core.tools.UnifiedFileEntry
+import com.localagent.app.ui.theme.ThemePreference
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
 
@@ -49,7 +52,11 @@ data class MainUiState(
     val hfSearchResults: List<HfModelSearchResult> = emptyList(),
     val hfRepoFiles: Map<String, List<HfRepoFile>> = emptyMap(),
     val hfSearching: Boolean = false,
+    val loadingRepoFilesId: String? = null,
+    val loadingModelId: String? = null,
+    val hfTokenSet: Boolean = false,
     val activeDownload: DownloadProgress? = null,
+    val themePreference: ThemePreference = ThemePreference.SYSTEM,
     val totalRamBytes: Long = 0L,
     val availRamBytes: Long = 0L,
     val workspaceEntries: List<UnifiedFileEntry> = emptyList(),
@@ -84,6 +91,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private var runJob: Job? = null
     private var downloadJob: Job? = null
+    private var lastDownloadSpec: List<String>? = null
 
     init {
         refreshAllState()
@@ -115,6 +123,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 traces = container.traceStore.listSpans(limit = 120),
                 githubDefaultRepo = container.getGitHubDefaultRepo(),
                 githubPatSet = !container.getGitHubPat().isNullOrBlank(),
+                hfTokenSet = !container.getHfToken().isNullOrBlank(),
+                themePreference = container.getThemePreference(),
                 resumableThreads = container.graphEngine.listThreads()
                     .filter { cp -> cp.status == GraphRunStatus.WAITING_APPROVAL || cp.status == GraphRunStatus.RUNNING }
             )
@@ -413,30 +423,68 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun setThemePreference(pref: ThemePreference) {
+        container.saveThemePreference(pref)
+        _uiState.update { it.copy(themePreference = pref) }
+    }
+
+    fun saveHfToken(token: String) {
+        container.saveHfToken(token)
+        _uiState.update { it.copy(hfTokenSet = !container.getHfToken().isNullOrBlank(), statusBanner = "Hugging Face token saved") }
+    }
+
+    fun clearHfToken() {
+        container.clearHfToken()
+        _uiState.update { it.copy(hfTokenSet = false, statusBanner = "Hugging Face token cleared") }
+    }
+
     fun loadRepoFiles(repoId: String) {
         viewModelScope.launch {
+            _uiState.update { it.copy(loadingRepoFilesId = repoId) }
             val res = container.modelHub.listRepoGgufFiles(repoId)
             res.onSuccess { files ->
-                _uiState.update { it.copy(hfRepoFiles = it.hfRepoFiles + (repoId to files)) }
+                _uiState.update {
+                    it.copy(
+                        hfRepoFiles = it.hfRepoFiles + (repoId to files),
+                        loadingRepoFilesId = null,
+                        statusBanner = if (files.isEmpty()) "No .gguf files found in $repoId" else null
+                    )
+                }
             }.onFailure { err ->
-                _uiState.update { it.copy(statusBanner = "Failed listing files: ${err.message}") }
+                _uiState.update { it.copy(loadingRepoFilesId = null, statusBanner = "Failed listing files: ${err.message}") }
             }
         }
     }
 
     fun downloadModel(id: String, displayName: String, fileName: String, url: String) {
+        lastDownloadSpec = listOf(id, displayName, fileName, url)
         downloadJob?.cancel()
         downloadJob = viewModelScope.launch {
             container.modelHub.downloadModel(id, displayName, fileName, url).collect { prog ->
                 _uiState.update { it.copy(activeDownload = prog) }
                 if (prog.isComplete) {
                     refreshAllState()
-                    _uiState.update { it.copy(statusBanner = "Downloaded $displayName!") }
+                    _uiState.update {
+                        it.copy(
+                            activeDownload = null,
+                            statusBanner = "Downloaded $displayName! Open Installed to load."
+                        )
+                    }
                 } else if (prog.error != null) {
                     _uiState.update { it.copy(statusBanner = "Download error: ${prog.error}") }
                 }
             }
         }
+    }
+
+    fun retryLastDownload() {
+        val spec = lastDownloadSpec ?: return
+        downloadModel(spec[0], spec[1], spec[2], spec[3])
+    }
+
+    fun dismissDownload() {
+        downloadJob?.cancel()
+        _uiState.update { it.copy(activeDownload = null) }
     }
 
     fun cancelDownload() {
@@ -456,23 +504,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun loadGgufModel(model: LocalModelInfo) {
+        if (_uiState.value.loadingModelId != null) return
         viewModelScope.launch {
-            val ok = LlamaCppBridge.loadModel(model.filePath, _uiState.value.llmConfig.contextLength, _uiState.value.llmConfig.threads)
-            if (ok) {
-                container.modelRegistryStore.setActiveModel(model.id)
-                updateLlmConfig(_uiState.value.llmConfig.copy(providerType = ModelProviderType.LOCAL_GGUF, modelName = model.name))
-                _uiState.update { it.copy(statusBanner = "Loaded ${model.name} on-device!") }
-            } else {
-                val hint = if (!LlamaCppBridge.isBackendCompiled()) " (Native llama.cpp backend not compiled yet; run scripts/setup-llama-cpp.ps1)" else ""
-                _uiState.update { it.copy(statusBanner = "Could not load ${model.name}$hint") }
+            _uiState.update { it.copy(loadingModelId = model.id) }
+            try {
+                val cfg = _uiState.value.llmConfig
+                val ok = withContext(Dispatchers.IO) {
+                    LlamaCppBridge.loadModel(model.filePath, cfg.contextLength, cfg.threads)
+                }
+                if (ok) {
+                    container.modelRegistryStore.setActiveModel(model.id)
+                    updateLlmConfig(cfg.copy(providerType = ModelProviderType.LOCAL_GGUF, modelName = model.name))
+                    _uiState.update { it.copy(statusBanner = "Loaded ${model.name} on-device!") }
+                } else {
+                    val hint = if (!LlamaCppBridge.isBackendCompiled()) " (Native llama.cpp backend not compiled yet)" else ""
+                    _uiState.update { it.copy(statusBanner = "Could not load ${model.name}$hint") }
+                }
+            } finally {
+                _uiState.update { it.copy(loadingModelId = null) }
+                refreshAllState()
             }
-            refreshAllState()
         }
     }
 
     fun unloadGgufModel() {
-        LlamaCppBridge.unloadModel()
-        refreshAllState()
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { LlamaCppBridge.unloadModel() }
+            refreshAllState()
+        }
     }
 
     fun deleteLocalModel(model: LocalModelInfo) {

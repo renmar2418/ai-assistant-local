@@ -7,9 +7,8 @@ import org.junit.Rule
 import org.junit.Test
 
 /**
- * On-device Jetpack Compose UI smoke suite.
- * Run on a USB-connected phone via:
- *   .\gradlew.bat connectedDebugAndroidTest
+ * On-device Jetpack Compose UI smoke suite for the Antigravity-style floating chatbox,
+ * adaptive Light/Dark theme, and 3-tab Models Studio.
  */
 class LocalAgentComposeUiTest {
 
@@ -30,25 +29,33 @@ class LocalAgentComposeUiTest {
         composeRule.onNodeWithText("Files & Local RAG").assertIsDisplayed()
 
         composeRule.onNodeWithText("Models").performClick()
-        composeRule.onNodeWithText("Offline Model Library").assertIsDisplayed()
+        composeRule.onNodeWithText("Discover").assertIsDisplayed()
+        composeRule.onNodeWithText("Providers").assertIsDisplayed()
 
         composeRule.onNodeWithText("Lab").performClick()
         composeRule.onNodeWithText("Control, MCP & Eval Lab").assertIsDisplayed()
+        composeRule.onNodeWithText("Appearance").assertIsDisplayed()
 
         composeRule.onNodeWithText("Chat").performClick()
         composeRule.onNodeWithText("AI Assistant Local").assertIsDisplayed()
     }
 
     @Test
-    fun chatboxPermissionStripAndHitlApprovalFlow() {
-        // Verify permission mode pills & per-tool chips exist inside chatbox
-        composeRule.onNodeWithText("Sandboxed").assertIsDisplayed()
-        composeRule.onNodeWithText("Balanced").assertIsDisplayed()
-        composeRule.onNodeWithText("Unrestricted").assertIsDisplayed()
+    fun antigravityChatboxSheetsAndHitlApprovalFlow() {
+        // Open [+] Tools & Context sheet
+        composeRule.onNodeWithContentDescription("Tools and attachments").performClick()
+        composeRule.onNodeWithText("Tools & Context").assertIsDisplayed()
         composeRule.onNodeWithText("GitHub").assertIsDisplayed()
+        composeRule.onNodeWithText("Tools & Context").performTouchInput { swipeDown() }
 
-        // Send a write request in Sandboxed mode -> triggers inline HITL approval card
-        composeRule.onNodeWithText("Ask agent (Sandboxed)...").performTextInput("Create file ui_smoke.txt")
+        // Open [Mode ▾] sheet
+        composeRule.onNodeWithText("Sandboxed").performClick()
+        composeRule.onNodeWithText("Permission Mode").assertIsDisplayed()
+        composeRule.onNodeWithText("Unrestricted").assertIsDisplayed()
+        composeRule.onNodeWithText("Sandboxed").performClick()
+
+        // Send a write request in Sandboxed mode -> inline HITL approval card
+        composeRule.onNodeWithText("Ask anything...").performTextInput("Create file ui_smoke.txt")
         composeRule.onNodeWithContentDescription("Send").performClick()
 
         composeRule.waitUntil(timeoutMillis = 8_000) {

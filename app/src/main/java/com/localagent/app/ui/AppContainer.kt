@@ -38,7 +38,33 @@ class AppContainer(val context: Context) {
     val terminalManager = TerminalSessionManager(context, workspaceDir)
     val browserController = BrowserController()
     val ragEngine = HybridRagEngine(ragStore)
-    val modelHub = ModelHubRepository(context, modelsDir, modelRegistryStore)
+    val modelHub = ModelHubRepository(
+        context = context,
+        modelsDir = modelsDir,
+        registry = modelRegistryStore,
+        hfTokenProvider = { getHfToken() }
+    )
+
+    fun getHfToken(): String? =
+        githubPrefs.getString("hf_token", null)?.takeIf { it.isNotBlank() }
+
+    fun saveHfToken(token: String) {
+        if (token.isNotBlank()) githubPrefs.edit().putString("hf_token", token.trim()).apply()
+    }
+
+    fun clearHfToken() {
+        githubPrefs.edit().remove("hf_token").apply()
+    }
+
+    fun getThemePreference(): com.localagent.app.ui.theme.ThemePreference {
+        val raw = githubPrefs.getString("theme_pref", null) ?: return com.localagent.app.ui.theme.ThemePreference.SYSTEM
+        return runCatching { com.localagent.app.ui.theme.ThemePreference.valueOf(raw) }
+            .getOrDefault(com.localagent.app.ui.theme.ThemePreference.SYSTEM)
+    }
+
+    fun saveThemePreference(pref: com.localagent.app.ui.theme.ThemePreference) {
+        githubPrefs.edit().putString("theme_pref", pref.name).apply()
+    }
 
     fun getGitHubDefaultRepo(): String =
         githubPrefs.getString("default_repo", AppUpdater.DEFAULT_REPO)?.takeIf { it.isNotBlank() } ?: AppUpdater.DEFAULT_REPO

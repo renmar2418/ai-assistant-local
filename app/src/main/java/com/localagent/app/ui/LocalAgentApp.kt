@@ -8,12 +8,11 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.localagent.app.ui.screens.*
-import com.localagent.app.ui.theme.BgSurface
-import com.localagent.app.ui.theme.AccentCyan
-import com.localagent.app.ui.theme.TextSecondary
+import com.localagent.app.ui.theme.LocalAgentTheme
 
 enum class AppTab(val label: String, val icon: ImageVector) {
     CHAT("Chat", Icons.AutoMirrored.Filled.Chat),
@@ -37,38 +36,46 @@ fun LocalAgentApp(vm: MainViewModel = viewModel()) {
         }
     }
 
-    Scaffold(
-        snackbarHost = { SnackbarHost(snackbarHostState) },
-        bottomBar = {
-            NavigationBar(containerColor = BgSurface) {
-                AppTab.entries.forEach { tab ->
-                    NavigationBarItem(
-                        selected = activeTab == tab,
-                        onClick = { activeTab = tab },
-                        icon = { Icon(tab.icon, contentDescription = tab.label) },
-                        label = { Text(tab.label, fontSize = 10.sp) },
-                        colors = NavigationBarItemDefaults.colors(
-                            selectedIconColor = AccentCyan,
-                            selectedTextColor = AccentCyan,
-                            unselectedIconColor = TextSecondary,
-                            unselectedTextColor = TextSecondary
+    LocalAgentTheme(preference = state.themePreference) {
+        val cs = MaterialTheme.colorScheme
+        Scaffold(
+            containerColor = cs.background,
+            snackbarHost = { SnackbarHost(snackbarHostState) },
+            bottomBar = {
+                NavigationBar(
+                    containerColor = cs.surface,
+                    tonalElevation = 0.dp
+                ) {
+                    AppTab.entries.forEach { tab ->
+                        NavigationBarItem(
+                            selected = activeTab == tab,
+                            onClick = { activeTab = tab },
+                            icon = { Icon(tab.icon, contentDescription = tab.label) },
+                            label = { Text(tab.label, fontSize = 10.sp) },
+                            colors = NavigationBarItemDefaults.colors(
+                                selectedIconColor = cs.primary,
+                                selectedTextColor = cs.primary,
+                                indicatorColor = cs.primaryContainer,
+                                unselectedIconColor = cs.onSurfaceVariant,
+                                unselectedTextColor = cs.onSurfaceVariant
+                            )
                         )
-                    )
+                    }
                 }
             }
-        }
-    ) { padding ->
-        Box(modifier = Modifier.fillMaxSize().padding(padding)) {
-            when (activeTab) {
-                AppTab.CHAT -> ChatScreen(state, vm)
-                AppTab.TERMINAL -> TerminalScreen(vm)
-                AppTab.BROWSER -> BrowserScreen(vm) { prompt ->
-                    activeTab = AppTab.CHAT
-                    vm.sendMessage(prompt)
+        ) { padding ->
+            Box(modifier = Modifier.fillMaxSize().padding(padding)) {
+                when (activeTab) {
+                    AppTab.CHAT -> ChatScreen(state, vm)
+                    AppTab.TERMINAL -> TerminalScreen(vm)
+                    AppTab.BROWSER -> BrowserScreen(vm) { prompt ->
+                        activeTab = AppTab.CHAT
+                        vm.sendMessage(prompt)
+                    }
+                    AppTab.FILES -> FilesRagScreen(state, vm)
+                    AppTab.MODELS -> ModelsScreen(state, vm)
+                    AppTab.LAB -> ControlLabScreen(state, vm)
                 }
-                AppTab.FILES -> FilesRagScreen(state, vm)
-                AppTab.MODELS -> ModelsScreen(state, vm)
-                AppTab.LAB -> ControlLabScreen(state, vm)
             }
         }
     }

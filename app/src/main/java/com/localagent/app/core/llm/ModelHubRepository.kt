@@ -22,9 +22,9 @@ import java.util.concurrent.TimeUnit
 
 /**
  * Built-in Offline Model Library:
- * - Curated starter picks (Gemma, Qwen, Llama, Phi, Mistral)
- * - Live Hugging Face GGUF repository search & file listing (choose ANY community .gguf!)
- * - Resumable HTTP Range downloader
+ * - Curated starter picks (Gemma, Qwen, Llama, Phi — all live-verified single-file GGUFs)
+ * - Live Hugging Face GGUF repository search & recursive subfolder file listing
+ * - Resumable HTTP Range downloader with automatic HTTP 416 reset & optional HF token auth
  * - Bring-your-own .gguf importer via SAF
  */
 class ModelHubRepository(
@@ -32,10 +32,12 @@ class ModelHubRepository(
     private val modelsDir: File,
     private val registry: ModelRegistryStore,
     private val hfBaseUrl: String = "https://huggingface.co",
+    private val hfTokenProvider: () -> String? = { null },
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
         .followRedirects(true)
+        .followSslRedirects(true)
         .build()
 ) {
     private val json = Json { ignoreUnknownKeys = true }
@@ -43,6 +45,17 @@ class ModelHubRepository(
 
     init {
         if (!modelsDir.exists()) modelsDir.mkdirs()
+    }
+
+    private fun newHfRequest(url: String): Request.Builder {
+        val builder = Request.Builder()
+            .url(url)
+            .header("User-Agent", "AI-Assistant-Local-Android")
+        val token = hfTokenProvider()?.trim()
+        if (!token.isNullOrEmpty() && url.startsWith(hfBase)) {
+            builder.header("Authorization", "Bearer $token")
+        }
+        return builder
     }
 
     fun getDeviceMemoryInfo(): Pair<Long, Long> {
@@ -160,10 +173,10 @@ class ModelHubRepository(
             quant = "Q4_K_M",
             approxSizeGb = 4.68,
             recommendedRamGb = 12,
-            repoId = "Qwen/Qwen2.5-7B-Instruct-GGUF",
-            fileName = "qwen2.5-7b-instruct-q4_k_m.gguf",
-            downloadUrl = "https://huggingface.co/Qwen/Qwen2.5-7B-Instruct-GGUF/resolve/main/qwen2.5-7b-instruct-q4_k_m.gguf",
-            description = "Desktop-class local intelligence for 12 GB+ RAM devices.",
+            repoId = "bartowski/Qwen2.5-7B-Instruct-GGUF",
+            fileName = "Qwen2.5-7B-Instruct-Q4_K_M.gguf",
+            downloadUrl = "https://huggingface.co/bartowski/Qwen2.5-7B-Instruct-GGUF/resolve/main/Qwen2.5-7B-Instruct-Q4_K_M.gguf",
+            description = "Single-file desktop-class local intelligence for 12 GB+ RAM devices.",
             tags = listOf("Flagship", "12GB+ RAM")
         )
     )
@@ -171,10 +184,18 @@ class ModelHubRepository(
     suspend fun searchHuggingFace(query: String, limit: Int = 25): Result<List<HfModelSearchResult>> =
         withContext(Dispatchers.IO) {
             runCatching {
-                val encoded = java.net.URLEncoder.encode(query.trim(), "UTF-8")
+                // Strip redundant "gguf" token since filter=gguf is already applied
+                val cleanedQuery = query.trim()
+                    .split(Regex("\\s+"))
+                    .filterNot { it.equals("gguf", ignoreCase = true) }
+                    .joinToString(" ")
+                val encoded = java.net.URLEncoder.encode(cleanedQuery, "UTF-8")
                 val url = "$hfBase/api/models?filter=gguf&sort=downloads&direction=-1&limit=$limit&search=$encoded"
-                val req = Request.Builder().url(url).get().build()
+                val req = newHfRequest(url).get().build()
                 httpClient.newCall(req).execute().use { resp ->
+                    if (resp.code == 401 || resp.code == 403) {
+                        error("Hugging Face returned HTTP ${resp.code}. Add a Hugging Face token in Models -> Providers.")
+                    }
                     if (!resp.isSuccessful) error("Hugging Face search HTTP ${resp.code}")
                     val arr = json.parseToJsonElement(resp.body?.string().orEmpty()).jsonArray
                     arr.mapNotNull { elem ->
@@ -198,29 +219,42 @@ class ModelHubRepository(
     suspend fun listRepoGgufFiles(repoId: String): Result<List<HfRepoFile>> =
         withContext(Dispatchers.IO) {
             runCatching {
-                val url = "$hfBase/api/models/$repoId/tree/main"
-                val req = Request.Builder().url(url).get().build()
+                val url = "$hfBase/api/models/$repoId/tree/main?recursive=true"
+                val req = newHfRequest(url).get().build()
                 httpClient.newCall(req).execute().use { resp ->
+                    if (resp.code == 401 || resp.code == 403) {
+                        error("Gated repo (HTTP ${resp.code}). Add your Hugging Face token in Models -> Providers.")
+                    }
                     if (!resp.isSuccessful) error("Failed to list repo files (HTTP ${resp.code})")
                     val arr = json.parseToJsonElement(resp.body?.string().orEmpty()).jsonArray
                     arr.mapNotNull { elem ->
                         val obj = elem.jsonObject
+                        val type = obj["type"]?.jsonPrimitive?.contentOrNull
+                        if (type == "directory") return@mapNotNull null
                         val path = obj["path"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
                         if (!path.endsWith(".gguf", ignoreCase = true)) return@mapNotNull null
                         val size = obj["size"]?.jsonPrimitive?.longOrNull
                             ?: obj["lfs"]?.jsonObject?.get("size")?.jsonPrimitive?.longOrNull ?: 0L
+                        val encodedPath = path.split("/").joinToString("/") {
+                            java.net.URLEncoder.encode(it, "UTF-8").replace("+", "%20")
+                        }
                         HfRepoFile(
                             fileName = path,
                             sizeBytes = size,
-                            downloadUrl = "$hfBase/$repoId/resolve/main/$path"
+                            downloadUrl = "$hfBase/$repoId/resolve/main/$encodedPath"
                         )
-                    }.sortedBy { it.sizeBytes }
+                    }.sortedWith(
+                        // Single-file GGUFs ahead of split shards (-00001-of-...), then smallest first
+                        compareBy<HfRepoFile> { it.fileName.contains(Regex("-\\d{5}-of-\\d{5}")) }
+                            .thenBy { it.sizeBytes }
+                    )
                 }
             }
         }
 
     /**
      * Downloads a .gguf file with HTTP Range resume support into app-private models directory.
+     * Automatically resets stale .part files on HTTP 416 and reports clear errors for gated HTTP 401/403 repos.
      */
     fun downloadModel(
         modelId: String,
@@ -229,82 +263,106 @@ class ModelHubRepository(
         downloadUrl: String,
         quant: String = inferQuant(fileName)
     ): Flow<DownloadProgress> = flow {
-        val safeName = fileName.replace(Regex("[^A-Za-z0-9._-]"), "_")
+        val baseName = fileName.substringAfterLast('/')
+        val safeName = baseName.replace(Regex("[^A-Za-z0-9._-]"), "_")
         val finalFile = File(modelsDir, safeName)
         val partFile = File(modelsDir, "$safeName.part")
         var existingBytes = if (partFile.exists()) partFile.length() else 0L
+        var retriedAfter416 = false
 
         emit(DownloadProgress(modelId, safeName, existingBytes, 0L, isRunning = true))
 
         try {
-            val reqBuilder = Request.Builder().url(downloadUrl).get()
-            if (existingBytes > 0L) {
-                reqBuilder.header("Range", "bytes=$existingBytes-")
-            }
-            httpClient.newCall(reqBuilder.build()).execute().use { resp ->
-                if (!resp.isSuccessful && resp.code != 206) {
-                    emit(DownloadProgress(modelId, safeName, existingBytes, 0L, isRunning = false, error = "HTTP ${resp.code}"))
-                    return@flow
-                }
-                val isResumed = resp.code == 206
-                if (!isResumed) existingBytes = 0L
-
-                val body = resp.body ?: error("Empty download response")
-                val contentLength = body.contentLength()
-                val totalBytes = if (contentLength > 0L) existingBytes + contentLength else 0L
-
-                val out = if (isResumed) {
-                    val raf = RandomAccessFile(partFile, "rw")
-                    raf.seek(existingBytes)
-                    object : java.io.OutputStream() {
-                        override fun write(b: Int) = raf.write(b)
-                        override fun write(b: ByteArray, off: Int, len: Int) = raf.write(b, off, len)
-                        override fun close() = raf.close()
-                    }
-                } else {
-                    FileOutputStream(partFile, false)
+            while (true) {
+                val reqBuilder = newHfRequest(downloadUrl).get()
+                if (existingBytes > 0L) {
+                    reqBuilder.header("Range", "bytes=$existingBytes-")
                 }
 
-                var completedSuccessfully = false
-                out.use { stream ->
-                    body.byteStream().use { input ->
-                        val buffer = ByteArray(64 * 1024)
-                        var downloaded = existingBytes
-                        var lastEmit = 0L
-                        while (true) {
-                            val read = input.read(buffer)
-                            if (read == -1) break
-                            stream.write(buffer, 0, read)
-                            downloaded += read
-                            val now = System.currentTimeMillis()
-                            if (now - lastEmit > 250L) {
-                                lastEmit = now
-                                emit(DownloadProgress(modelId, safeName, downloaded, totalBytes, isRunning = true))
-                            }
-                        }
-                        completedSuccessfully = true
+                var shouldRetryFresh = false
+                httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                    if (resp.code == 416 && !retriedAfter416) {
+                        // Stale/oversized .part file — wipe and restart cleanly from byte 0
+                        retriedAfter416 = true
+                        if (partFile.exists()) partFile.delete()
+                        existingBytes = 0L
+                        shouldRetryFresh = true
+                        return@use
                     }
-                }
-                if (completedSuccessfully) {
-                    if (finalFile.exists()) finalFile.delete()
-                    val renamed = partFile.renameTo(finalFile)
-                    if (!renamed) {
-                        partFile.copyTo(finalFile, overwrite = true)
-                        partFile.delete()
-                    }
-                    registry.upsertModel(
-                        LocalModelInfo(
-                            id = modelId,
-                            name = displayName,
-                            filePath = finalFile.absolutePath,
-                            sizeBytes = finalFile.length(),
-                            quant = quant,
-                            sourceUrl = downloadUrl,
-                            isActive = registry.getActiveModel() == null
+                    if (resp.code == 401 || resp.code == 403) {
+                        emit(
+                            DownloadProgress(
+                                modelId, safeName, existingBytes, 0L, isRunning = false,
+                                error = "Gated model (HTTP ${resp.code}) — add your Hugging Face token in Models -> Providers."
+                            )
                         )
-                    )
-                    emit(DownloadProgress(modelId, safeName, finalFile.length(), finalFile.length(), isRunning = false, isComplete = true))
+                        return@flow
+                    }
+                    if (!resp.isSuccessful && resp.code != 206) {
+                        emit(DownloadProgress(modelId, safeName, existingBytes, 0L, isRunning = false, error = "HTTP ${resp.code}"))
+                        return@flow
+                    }
+                    val isResumed = resp.code == 206
+                    if (!isResumed) existingBytes = 0L
+
+                    val body = resp.body ?: error("Empty download response")
+                    val contentLength = body.contentLength()
+                    val totalBytes = if (contentLength > 0L) existingBytes + contentLength else 0L
+
+                    val out = if (isResumed) {
+                        val raf = RandomAccessFile(partFile, "rw")
+                        raf.seek(existingBytes)
+                        object : java.io.OutputStream() {
+                            override fun write(b: Int) = raf.write(b)
+                            override fun write(b: ByteArray, off: Int, len: Int) = raf.write(b, off, len)
+                            override fun close() = raf.close()
+                        }
+                    } else {
+                        FileOutputStream(partFile, false)
+                    }
+
+                    var completedSuccessfully = false
+                    out.use { stream ->
+                        body.byteStream().use { input ->
+                            val buffer = ByteArray(64 * 1024)
+                            var downloaded = existingBytes
+                            var lastEmit = 0L
+                            while (true) {
+                                val read = input.read(buffer)
+                                if (read == -1) break
+                                stream.write(buffer, 0, read)
+                                downloaded += read
+                                val now = System.currentTimeMillis()
+                                if (now - lastEmit > 250L) {
+                                    lastEmit = now
+                                    emit(DownloadProgress(modelId, safeName, downloaded, totalBytes, isRunning = true))
+                                }
+                            }
+                            completedSuccessfully = true
+                        }
+                    }
+                    if (completedSuccessfully) {
+                        if (finalFile.exists()) finalFile.delete()
+                        val renamed = partFile.renameTo(finalFile)
+                        if (!renamed) {
+                            partFile.copyTo(finalFile, overwrite = true)
+                            partFile.delete()
+                        }
+                        registry.upsertModel(
+                            LocalModelInfo(
+                                id = modelId,
+                                name = displayName,
+                                filePath = finalFile.absolutePath,
+                                sizeBytes = finalFile.length(),
+                                quant = quant,
+                                sourceUrl = downloadUrl,
+                                isActive = registry.getActiveModel() == null
+                            )
+                        )
+                        emit(DownloadProgress(modelId, safeName, finalFile.length(), finalFile.length(), isRunning = false, isComplete = true))
+                    }
                 }
+                if (!shouldRetryFresh) break
             }
         } catch (ce: CancellationException) {
             throw ce

@@ -4,6 +4,19 @@ All notable changes to **AI Assistant Local** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and uses [Semantic Versioning](https://semver.org/).
 
+## [1.0.3] - 2026-12-25
+
+### Added
+- **Gemini Antigravity–style Floating Chatbox:** Borderless multi-line composer card with `[+]` Tools & Attach bottom sheet (quick workspace file reference, per-tool switches, Single/Team toggle), `[Mode ▾]` permission pill & sheet, `[✦ Model ▾]` instant model switcher sheet, circular Send/Stop button, centered sparkle empty state, editorial AI replies with styled fenced code blocks, and collapsible tool activity accordion.
+- **Adaptive System Light & Dark Theme:** Migrated all 6 screens to semantic `MaterialTheme.colorScheme` + `LocalAgentColors` tokens supporting **Antigravity Light** and **Obsidian Dark** automatically, with a persisted `System / Dark / Light` override in **Lab → Appearance**.
+- **3-Tab Models Studio (`Installed | Discover | Providers`):** Clear separation of local installed models, Hugging Face/Curated discovery (with `Installed`/`Downloading` states & per-repo loading spinner), and provider/HF token/inference tuning sliders (`Context Length`, `CPU Threads`, `Temperature`).
+
+### Fixed
+- Replaced broken `404` curated Qwen 2.5 7B URL with live-verified single-file `bartowski/Qwen2.5-7B-Instruct-GGUF` URL.
+- Moved `LlamaCppBridge.loadModel()` / `unloadModel()` onto `Dispatchers.IO` with a loading spinner so loading multi-GB `.gguf` files never freezes the UI thread.
+- Fixed Hugging Face search double-filtering `"gguf"`, switched repo file listing to `?recursive=true` to find subfolder `.gguf` files, added optional Hugging Face Bearer token support for gated repos (`HTTP 401/403`), and added automatic `HTTP 416` stale `.part` file reset & retry.
+- Added Pause / Retry / Dismiss controls to the model download card so downloads never get stuck on screen.
+
 ## [1.0.2] - 2026-12-25
 
 ### Added

@@ -244,4 +244,60 @@ class HttpContractTest {
         assertEquals("pong:hello", res.output)
         assertTrue(res.untrustedContent)
     }
+
+    @Test
+    fun modelHubRecoversFromHttp416AndSupportsRecursiveSubfolderGgufAndHfToken() = runTest {
+        val modelsDir = Files.createTempDirectory("hf_416_test_").toFile()
+        try {
+            val registry = InMemoryModelRegistryStore()
+            val hub = ModelHubRepository(
+                context = null,
+                modelsDir = modelsDir,
+                registry = registry,
+                hfBaseUrl = baseUrl(),
+                hfTokenProvider = { "hf_test_tok" }
+            )
+
+            // 1) Recursive tree discovers subfolder .gguf & sends Bearer HF token
+            server.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    """[
+                        {"type":"directory","path":"quant"},
+                        {"type":"file","path":"quant/sub-model-Q4_K_M.gguf","size":123456}
+                    ]"""
+                )
+            )
+            val files = hub.listRepoGgufFiles("org/repo").getOrThrow()
+            assertEquals(1, files.size)
+            assertEquals("quant/sub-model-Q4_K_M.gguf", files.first().fileName)
+            val treeReq = server.takeRequest()
+            assertTrue(treeReq.path!!.contains("recursive=true"))
+            assertEquals("Bearer hf_test_tok", treeReq.getHeader("Authorization"))
+
+            // 2) Pre-existing oversized .part triggers HTTP 416 -> auto-reset -> retry HTTP 200 succeeds!
+            val partFile = File(modelsDir, "sub-model-Q4_K_M.gguf.part")
+            partFile.writeText("STALE_CORRUPT_BYTES_LONGER_THAN_REMOTE")
+            server.enqueue(MockResponse().setResponseCode(416))
+            server.enqueue(MockResponse().setResponseCode(200).setBody("FRESH_GGUF"))
+
+            val events = hub.downloadModel(
+                modelId = "sub-q4",
+                displayName = "Sub Q4",
+                fileName = "quant/sub-model-Q4_K_M.gguf",
+                downloadUrl = "${baseUrl()}/quant/sub-model-Q4_K_M.gguf"
+            ).toList()
+
+            val firstReq = server.takeRequest()
+            assertNotNull(firstReq.getHeader("Range"))
+            assertEquals("Bearer hf_test_tok", firstReq.getHeader("Authorization"))
+            val retryReq = server.takeRequest()
+            assertNull("Retry after 416 must NOT include Range header", retryReq.getHeader("Range"))
+
+            assertTrue(events.last().isComplete)
+            val finalFile = File(modelsDir, "sub-model-Q4_K_M.gguf")
+            assertEquals("FRESH_GGUF", finalFile.readText())
+        } finally {
+            modelsDir.deleteRecursively()
+        }
+    }
 }

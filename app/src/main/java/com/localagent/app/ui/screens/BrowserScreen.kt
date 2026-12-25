@@ -15,13 +15,12 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.localagent.app.core.tools.BrowserBridgeDelegate
 import com.localagent.app.ui.MainViewModel
-import com.localagent.app.ui.theme.*
+import com.localagent.app.ui.theme.LocalAgentColors
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlin.coroutines.resume
 
@@ -31,6 +30,8 @@ fun BrowserScreen(
     vm: MainViewModel,
     onAskAgentAboutPage: (String) -> Unit
 ) {
+    val cs = MaterialTheme.colorScheme
+    val ext = LocalAgentColors
     val browserState by vm.browserUiState.collectAsState()
     var urlBar by remember(browserState.currentUrl) { mutableStateOf(browserState.currentUrl) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
@@ -41,72 +42,66 @@ fun BrowserScreen(
         }
     }
 
-    Column(modifier = Modifier.fillMaxSize().background(BgDeep)) {
+    Column(modifier = Modifier.fillMaxSize().background(cs.background)) {
         // Address bar
         Row(
-            modifier = Modifier.fillMaxWidth().background(BgSurface).padding(horizontal = 8.dp, vertical = 6.dp),
+            modifier = Modifier.fillMaxWidth().background(cs.surface).padding(horizontal = 8.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             IconButton(onClick = { webViewRef?.goBack() }, modifier = Modifier.size(34.dp)) {
-                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = TextSecondary, modifier = Modifier.size(18.dp))
+                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = cs.onSurfaceVariant, modifier = Modifier.size(18.dp))
             }
             IconButton(onClick = { webViewRef?.reload() }, modifier = Modifier.size(34.dp)) {
-                Icon(Icons.Default.Refresh, contentDescription = "Reload", tint = TextSecondary, modifier = Modifier.size(18.dp))
+                Icon(Icons.Default.Refresh, contentDescription = "Reload", tint = cs.onSurfaceVariant, modifier = Modifier.size(18.dp))
             }
             OutlinedTextField(
                 value = urlBar,
                 onValueChange = { urlBar = it },
                 modifier = Modifier.weight(1f),
                 singleLine = true,
-                textStyle = LocalTextStyle.current.copy(fontSize = 12.sp, color = TextPrimary),
-                shape = RoundedCornerShape(10.dp),
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedBorderColor = AccentCyan,
-                    unfocusedBorderColor = BorderSubtle,
-                    focusedContainerColor = BgCard,
-                    unfocusedContainerColor = BgCard
-                )
+                textStyle = LocalTextStyle.current.copy(fontSize = 12.sp, color = cs.onSurface),
+                shape = RoundedCornerShape(14.dp)
             )
             FilledIconButton(
                 onClick = { vm.openBrowserUrl(urlBar) },
                 modifier = Modifier.size(36.dp),
-                colors = IconButtonDefaults.filledIconButtonColors(containerColor = AccentCyan)
+                colors = IconButtonDefaults.filledIconButtonColors(containerColor = cs.primary, contentColor = cs.onPrimary)
             ) {
-                Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = "Go", tint = Color(0xFF04131A), modifier = Modifier.size(18.dp))
+                Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = "Go", modifier = Modifier.size(18.dp))
             }
         }
 
         // Agent banner
         browserState.agentStatusBanner?.let { banner ->
             Row(
-                modifier = Modifier.fillMaxWidth().background(AccentCyan.copy(alpha = 0.16f)).padding(horizontal = 12.dp, vertical = 6.dp),
+                modifier = Modifier.fillMaxWidth().background(cs.primaryContainer.copy(alpha = 0.6f)).padding(horizontal = 12.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = AccentCyan, modifier = Modifier.size(15.dp))
+                Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = cs.primary, modifier = Modifier.size(15.dp))
                 Spacer(Modifier.width(6.dp))
-                Text(banner, fontSize = 11.sp, color = AccentCyan)
+                Text(banner, fontSize = 11.sp, color = cs.onPrimaryContainer)
             }
         }
 
         if (browserState.isLoading) {
-            LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = AccentCyan, trackColor = BgSurface)
+            LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = cs.primary, trackColor = cs.surface)
         }
 
         // Action bar
         Row(
-            modifier = Modifier.fillMaxWidth().background(BgCard).padding(horizontal = 10.dp, vertical = 4.dp),
+            modifier = Modifier.fillMaxWidth().background(cs.surfaceVariant.copy(alpha = 0.5f)).padding(horizontal = 10.dp, vertical = 4.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             TextButton(onClick = { vm.ingestCurrentBrowserPageToRag() }) {
-                Icon(Icons.Default.LibraryAdd, contentDescription = null, tint = AccentEmerald, modifier = Modifier.size(15.dp))
+                Icon(Icons.Default.LibraryAdd, contentDescription = null, tint = ext.success, modifier = Modifier.size(15.dp))
                 Spacer(Modifier.width(4.dp))
-                Text("Ingest Page to RAG", fontSize = 11.sp, color = AccentEmerald)
+                Text("Ingest Page to RAG", fontSize = 11.sp, color = ext.success)
             }
             TextButton(onClick = { onAskAgentAboutPage("Read the current browser page at ${browserState.currentUrl} and summarize it") }) {
-                Icon(Icons.AutoMirrored.Filled.Chat, contentDescription = null, tint = AccentCyan, modifier = Modifier.size(15.dp))
+                Icon(Icons.AutoMirrored.Filled.Chat, contentDescription = null, tint = cs.primary, modifier = Modifier.size(15.dp))
                 Spacer(Modifier.width(4.dp))
-                Text("Ask Agent", fontSize = 11.sp, color = AccentCyan)
+                Text("Ask Agent", fontSize = 11.sp, color = cs.primary)
             }
         }
 
