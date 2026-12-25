@@ -16,6 +16,7 @@ android {
         ?.map { it.trim() }
         ?.filter { it.isNotEmpty() }
         ?: listOf("arm64-v8a", "x86_64")
+    val enableAbiSplits = (project.findProperty("enableAbiSplits") as String?)?.toBoolean() == true
 
     val keystorePath = System.getenv("KEYSTORE_PATH")
     val keystorePassword = System.getenv("KEYSTORE_PASSWORD")
@@ -47,8 +48,10 @@ android {
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
-        ndk {
-            abiFilters += propAbiFilters
+        if (!enableAbiSplits) {
+            ndk {
+                abiFilters += propAbiFilters
+            }
         }
 
         externalNativeBuild {
@@ -56,6 +59,15 @@ android {
                 cppFlags += listOf("-std=c++17", "-O3")
                 arguments += listOf("-DANDROID_STL=c++_shared")
             }
+        }
+    }
+
+    splits {
+        abi {
+            isEnable = enableAbiSplits
+            reset()
+            include("arm64-v8a", "x86_64")
+            isUniversalApk = true
         }
     }
 

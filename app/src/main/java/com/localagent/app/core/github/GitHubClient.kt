@@ -1,6 +1,7 @@
 package com.localagent.app.core.github
 
 import com.localagent.app.core.model.DownloadProgress
+import com.localagent.app.core.model.GitHubApkAsset
 import com.localagent.app.core.model.GitHubReleaseInfo
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -246,18 +247,26 @@ class GitHubClient(
         fun parseLatestReleaseJson(rawJson: String): GitHubReleaseInfo {
             val obj = parseJson.parseToJsonElement(rawJson).jsonObject
             val assets = obj["assets"]?.jsonArray.orEmpty()
-            val apkAsset = assets.firstOrNull { elem ->
-                elem.jsonObject["name"]?.jsonPrimitive?.contentOrNull?.endsWith(".apk", ignoreCase = true) == true
-            }?.jsonObject
+            val apkAssets = assets.mapNotNull { elem ->
+                val o = elem.jsonObject
+                val name = o["name"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+                if (!name.endsWith(".apk", ignoreCase = true)) return@mapNotNull null
+                val url = o["browser_download_url"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+                val size = o["size"]?.jsonPrimitive?.longOrNull ?: 0L
+                GitHubApkAsset(name = name, downloadUrl = url, sizeBytes = size)
+            }
+            val preferred = AppUpdater.selectBestApkAsset(apkAssets, listOf("arm64-v8a"))
+                ?: apkAssets.firstOrNull()
 
             return GitHubReleaseInfo(
                 tagName = obj["tag_name"]?.jsonPrimitive?.contentOrNull.orEmpty(),
                 name = obj["name"]?.jsonPrimitive?.contentOrNull.orEmpty(),
                 body = obj["body"]?.jsonPrimitive?.contentOrNull.orEmpty(),
                 htmlUrl = obj["html_url"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                apkAssetName = apkAsset?.get("name")?.jsonPrimitive?.contentOrNull,
-                apkDownloadUrl = apkAsset?.get("browser_download_url")?.jsonPrimitive?.contentOrNull,
-                apkSizeBytes = apkAsset?.get("size")?.jsonPrimitive?.longOrNull ?: 0L,
+                apkAssetName = preferred?.name,
+                apkDownloadUrl = preferred?.downloadUrl,
+                apkSizeBytes = preferred?.sizeBytes ?: 0L,
+                apkAssets = apkAssets,
                 publishedAt = obj["published_at"]?.jsonPrimitive?.contentOrNull.orEmpty()
             )
         }

@@ -4,6 +4,13 @@ All notable changes to **AI Assistant Local** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and uses [Semantic Versioning](https://semver.org/).
 
+## [1.0.2] - 2026-12-25
+
+### Added
+- Release workflow now publishes **both** a lean `arm64-v8a` APK (`*-arm64-llama.apk`) and a Universal `arm64-v8a` + `x86_64` APK (`*-universal-llama.apk`) via conditional Gradle ABI splits (`-PenableAbiSplits=true`), each with `.sha256` checksums.
+- ABI-aware in-app self-updater (`AppUpdater.selectBestApkAsset`) automatically picks the best APK for the device's `Build.SUPPORTED_ABIS` (`arm64-v8a` phones get the lean APK; `x86_64` emulators/Chromebooks get Universal).
+- `-Universal` switch on `scripts/test-on-phone.ps1` and multi-ABI unit tests in `GitHubAndUpdaterTest`.
+
 ## [1.0.1] - 2026-12-25
 
 ### Fixed

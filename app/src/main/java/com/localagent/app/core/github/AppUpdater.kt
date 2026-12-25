@@ -2,8 +2,10 @@ package com.localagent.app.core.github
 
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import androidx.core.content.FileProvider
 import com.localagent.app.core.model.DownloadProgress
+import com.localagent.app.core.model.GitHubApkAsset
 import com.localagent.app.core.model.GitHubReleaseInfo
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.onEach
@@ -34,9 +36,13 @@ class AppUpdater(private val githubClient: GitHubClient) {
     }
 
     fun downloadApk(context: Context, release: GitHubReleaseInfo): Flow<DownloadProgress> {
-        val url = requireNotNull(release.apkDownloadUrl) { "Release ${release.tagName} has no APK asset attached." }
-        val fileName = (release.apkAssetName ?: "ai-assistant-local-${release.tagName}.apk")
-            .replace(Regex("[^A-Za-z0-9._-]"), "_")
+        val supported = runCatching { Build.SUPPORTED_ABIS?.toList().orEmpty() }.getOrDefault(emptyList())
+        val selected = selectBestApkAsset(release.apkAssets, supported)
+        val url = selected?.downloadUrl
+            ?: release.apkDownloadUrl
+            ?: error("Release ${release.tagName} has no compatible APK asset attached.")
+        val rawName = selected?.name ?: release.apkAssetName ?: "ai-assistant-local-${release.tagName}.apk"
+        val fileName = rawName.replace(Regex("[^A-Za-z0-9._-]"), "_")
         val destFile = File(File(context.cacheDir, "updates"), fileName)
         return githubClient.downloadApk(url, destFile, release.tagName).onEach { prog ->
             if (prog.isComplete) {
@@ -61,6 +67,28 @@ class AppUpdater(private val githubClient: GitHubClient) {
 
     companion object {
         const val DEFAULT_REPO = "renmar2418/ai-assistant-local"
+
+        /**
+         * Selects the best matching APK asset for the device's ABI list:
+         * - arm64-v8a primary: prefers lean `arm64` APK, then `universal`, then first APK
+         * - x86_64 primary: prefers `x86_64` APK, then `universal`, then first APK
+         * - otherwise: prefers `universal`, then first APK
+         */
+        fun selectBestApkAsset(
+            assets: List<GitHubApkAsset>,
+            supportedAbis: List<String>
+        ): GitHubApkAsset? {
+            if (assets.isEmpty()) return null
+            val primary = supportedAbis.firstOrNull()?.lowercase().orEmpty()
+            val universal = assets.firstOrNull { it.name.contains("universal", ignoreCase = true) }
+            return when {
+                primary == "arm64-v8a" || primary.contains("arm64") ->
+                    assets.firstOrNull { it.name.contains("arm64", ignoreCase = true) } ?: universal ?: assets.first()
+                primary == "x86_64" ->
+                    assets.firstOrNull { it.name.contains("x86_64", ignoreCase = true) } ?: universal ?: assets.first()
+                else -> universal ?: assets.first()
+            }
+        }
 
         /**
          * Compares semantic version tags (e.g. "v1.2.3" vs "1.2.0" or "1.2.3-beta.1").

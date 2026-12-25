@@ -47,6 +47,48 @@ class GitHubAndUpdaterTest {
         assertEquals("ai-assistant-local-v1.2.0-arm64-llama.apk", info.apkAssetName)
         assertEquals(45123456L, info.apkSizeBytes)
         assertTrue(info.apkDownloadUrl!!.endsWith(".apk"))
+        assertEquals(1, info.apkAssets.size)
+    }
+
+    @Test
+    fun parsesMultiApkReleaseAndSelectsBestAbiAsset() {
+        val sampleJson = """
+            {
+              "tag_name": "v1.0.2",
+              "name": "AI Assistant Local v1.0.2",
+              "body": "arm64 + universal APKs",
+              "html_url": "https://github.com/renmar2418/ai-assistant-local/releases/tag/v1.0.2",
+              "published_at": "2026-12-25T03:00:00Z",
+              "assets": [
+                {
+                  "name": "ai-assistant-local-v1.0.2-universal-llama.apk",
+                  "size": 25000000,
+                  "browser_download_url": "https://example.com/universal.apk"
+                },
+                {
+                  "name": "ai-assistant-local-v1.0.2-arm64-llama.apk",
+                  "size": 19340000,
+                  "browser_download_url": "https://example.com/arm64.apk"
+                }
+              ]
+            }
+        """.trimIndent()
+        val info = GitHubClient.parseLatestReleaseJson(sampleJson)
+        assertEquals(2, info.apkAssets.size)
+        assertEquals("ai-assistant-local-v1.0.2-arm64-llama.apk", info.apkAssetName)
+
+        assertEquals(
+            "ai-assistant-local-v1.0.2-arm64-llama.apk",
+            AppUpdater.selectBestApkAsset(info.apkAssets, listOf("arm64-v8a", "armeabi-v7a"))?.name
+        )
+        assertEquals(
+            "ai-assistant-local-v1.0.2-universal-llama.apk",
+            AppUpdater.selectBestApkAsset(info.apkAssets, listOf("x86_64", "x86"))?.name
+        )
+        assertEquals(
+            "ai-assistant-local-v1.0.2-universal-llama.apk",
+            AppUpdater.selectBestApkAsset(info.apkAssets, listOf("armeabi-v7a"))?.name
+        )
     }
 
     @Test

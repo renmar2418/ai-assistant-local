@@ -1,5 +1,6 @@
 param(
     [switch]$UseReleaseApk,
+    [switch]$Universal,
     [switch]$RunInstrumentedTests,
     [switch]$ShowLogcat
 )
@@ -30,10 +31,11 @@ if (-not $attached) {
 if ($UseReleaseApk) {
     $dlDir = Join-Path $RepoRoot "build\release-apks"
     New-Item -ItemType Directory -Force -Path $dlDir | Out-Null
-    Write-Host "=== Downloading latest cloud llama.cpp APK from GitHub Releases ==="
-    gh release download --repo renmar2418/ai-assistant-local --pattern "*-arm64-llama.apk" --dir $dlDir --clobber
-    $apk = Get-ChildItem $dlDir -Filter "*-arm64-llama.apk" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
-    if (-not $apk) { throw "No release APK found in $dlDir" }
+    $pattern = if ($Universal) { "*-universal-llama.apk" } else { "*-arm64-llama.apk" }
+    Write-Host "=== Downloading latest cloud llama.cpp APK ($pattern) from GitHub Releases ==="
+    gh release download --repo renmar2418/ai-assistant-local --pattern $pattern --dir $dlDir --clobber
+    $apk = Get-ChildItem $dlDir -Filter $pattern | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    if (-not $apk) { throw "No release APK matching $pattern found in $dlDir" }
     $apkPath = $apk.FullName
 } else {
     $apkPath = Join-Path $RepoRoot "app\build\outputs\apk\debug\app-debug.apk"

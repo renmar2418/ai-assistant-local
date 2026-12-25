@@ -335,6 +335,13 @@ data class CheckpointRecord(
 )
 
 @Serializable
+data class GitHubApkAsset(
+    val name: String,
+    val downloadUrl: String,
+    val sizeBytes: Long = 0L
+)
+
+@Serializable
 data class GitHubReleaseInfo(
     val tagName: String,
     val name: String,
@@ -343,5 +350,6 @@ data class GitHubReleaseInfo(
     val apkAssetName: String? = null,
     val apkDownloadUrl: String? = null,
     val apkSizeBytes: Long = 0L,
+    val apkAssets: List<GitHubApkAsset> = emptyList(),
     val publishedAt: String = ""
 )

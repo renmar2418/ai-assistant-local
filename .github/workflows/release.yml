@@ -82,26 +82,29 @@ jobs:
             echo "No KEYSTORE_BASE64 secret found; falling back to debug signing."
           fi
 
-      - name: Build arm64-v8a Release APK (with native llama.cpp)
+      - name: Build arm64-v8a & Universal (arm64-v8a + x86_64) Release APKs (with native llama.cpp)
         env:
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           ./gradlew assembleRelease \
-            -PabiFilters=arm64-v8a \
+            -PenableAbiSplits=true \
             -PversionName="${{ steps.version.outputs.name }}" \
             -PversionCode="${{ steps.version.outputs.code }}" \
             --stacktrace
 
-      - name: Package APK & SHA-256 checksum
+      - name: Package APKs & SHA-256 checksums
         run: |
           TAG="${{ steps.version.outputs.tag }}"
-          SRC="app/build/outputs/apk/release/app-release.apk"
-          OUT="ai-assistant-local-${TAG}-arm64-llama.apk"
-          cp "$SRC" "$OUT"
-          sha256sum "$OUT" > "${OUT}.sha256"
-          ls -lh "$OUT" "${OUT}.sha256"
+          ls -lh app/build/outputs/apk/release/
+          ARM_OUT="ai-assistant-local-${TAG}-arm64-llama.apk"
+          UNI_OUT="ai-assistant-local-${TAG}-universal-llama.apk"
+          cp "app/build/outputs/apk/release/app-arm64-v8a-release.apk" "$ARM_OUT"
+          cp "app/build/outputs/apk/release/app-universal-release.apk" "$UNI_OUT"
+          sha256sum "$ARM_OUT" > "${ARM_OUT}.sha256"
+          sha256sum "$UNI_OUT" > "${UNI_OUT}.sha256"
+          ls -lh "$ARM_OUT" "${ARM_OUT}.sha256" "$UNI_OUT" "${UNI_OUT}.sha256"
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
@@ -112,6 +115,8 @@ jobs:
           files: |
             ai-assistant-local-${{ steps.version.outputs.tag }}-arm64-llama.apk
             ai-assistant-local-${{ steps.version.outputs.tag }}-arm64-llama.apk.sha256
+            ai-assistant-local-${{ steps.version.outputs.tag }}-universal-llama.apk
+            ai-assistant-local-${{ steps.version.outputs.tag }}-universal-llama.apk.sha256
 
       - name: Cleanup temporary keystore
         if: always()
