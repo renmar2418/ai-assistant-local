@@ -25,6 +25,7 @@ import java.util.concurrent.TimeUnit
  */
 class GitHubClient(
     private val tokenProvider: () -> String? = { null },
+    private val apiBaseUrl: String = "https://api.github.com",
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
@@ -33,6 +34,7 @@ class GitHubClient(
 ) {
     private val json = Json { ignoreUnknownKeys = true }
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
+    private val base = apiBaseUrl.trimEnd('/')
 
     private fun newRequest(url: String): Request.Builder {
         val builder = Request.Builder()
@@ -49,7 +51,7 @@ class GitHubClient(
 
     suspend fun getRepoInfo(owner: String, repo: String): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
-            val req = newRequest("https://api.github.com/repos/$owner/$repo").get().build()
+            val req = newRequest("$base/repos/$owner/$repo").get().build()
             httpClient.newCall(req).execute().use { resp ->
                 val body = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) error("GitHub HTTP ${resp.code}: ${body.take(240)}")
@@ -71,7 +73,7 @@ class GitHubClient(
             runCatching {
                 val cleanPath = path.trimStart('/')
                 val refQuery = if (!ref.isNullOrBlank()) "?ref=${URLEncoder.encode(ref, "UTF-8")}" else ""
-                val req = newRequest("https://api.github.com/repos/$owner/$repo/contents/$cleanPath$refQuery").get().build()
+                val req = newRequest("$base/repos/$owner/$repo/contents/$cleanPath$refQuery").get().build()
                 httpClient.newCall(req).execute().use { resp ->
                     val body = resp.body?.string().orEmpty()
                     if (!resp.isSuccessful) error("GitHub HTTP ${resp.code}: ${body.take(240)}")
@@ -100,7 +102,7 @@ class GitHubClient(
     suspend fun searchRepos(query: String, limit: Int = 8): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
             val encoded = URLEncoder.encode(query.trim(), "UTF-8")
-            val req = newRequest("https://api.github.com/search/repositories?q=$encoded&per_page=${limit.coerceIn(1, 20)}")
+            val req = newRequest("$base/search/repositories?q=$encoded&per_page=${limit.coerceIn(1, 20)}")
                 .get().build()
             httpClient.newCall(req).execute().use { resp ->
                 val body = resp.body?.string().orEmpty()
@@ -122,7 +124,7 @@ class GitHubClient(
         withContext(Dispatchers.IO) {
             runCatching {
                 val safeState = if (state in setOf("open", "closed", "all")) state else "open"
-                val req = newRequest("https://api.github.com/repos/$owner/$repo/issues?state=$safeState&per_page=${limit.coerceIn(1, 30)}")
+                val req = newRequest("$base/repos/$owner/$repo/issues?state=$safeState&per_page=${limit.coerceIn(1, 30)}")
                     .get().build()
                 httpClient.newCall(req).execute().use { resp ->
                     val body = resp.body?.string().orEmpty()
@@ -145,7 +147,7 @@ class GitHubClient(
         withContext(Dispatchers.IO) {
             runCatching {
                 val safeState = if (state in setOf("open", "closed", "all")) state else "open"
-                val req = newRequest("https://api.github.com/repos/$owner/$repo/pulls?state=$safeState&per_page=${limit.coerceIn(1, 30)}")
+                val req = newRequest("$base/repos/$owner/$repo/pulls?state=$safeState&per_page=${limit.coerceIn(1, 30)}")
                     .get().build()
                 httpClient.newCall(req).execute().use { resp ->
                     val body = resp.body?.string().orEmpty()
@@ -173,7 +175,7 @@ class GitHubClient(
                     put("title", title)
                     put("body", bodyText)
                 }.toString()
-                val req = newRequest("https://api.github.com/repos/$owner/$repo/issues")
+                val req = newRequest("$base/repos/$owner/$repo/issues")
                     .post(payload.toRequestBody(jsonMediaType))
                     .build()
                 httpClient.newCall(req).execute().use { resp ->
@@ -190,7 +192,7 @@ class GitHubClient(
     suspend fun getLatestRelease(owner: String, repo: String): Result<GitHubReleaseInfo> =
         withContext(Dispatchers.IO) {
             runCatching {
-                val req = newRequest("https://api.github.com/repos/$owner/$repo/releases/latest").get().build()
+                val req = newRequest("$base/repos/$owner/$repo/releases/latest").get().build()
                 httpClient.newCall(req).execute().use { resp ->
                     val body = resp.body?.string().orEmpty()
                     if (!resp.isSuccessful) error("GitHub release check HTTP ${resp.code}: ${body.take(200)}")

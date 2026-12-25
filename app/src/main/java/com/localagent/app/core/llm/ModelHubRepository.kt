@@ -31,6 +31,7 @@ class ModelHubRepository(
     private val context: Context?,
     private val modelsDir: File,
     private val registry: ModelRegistryStore,
+    private val hfBaseUrl: String = "https://huggingface.co",
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
@@ -38,6 +39,7 @@ class ModelHubRepository(
         .build()
 ) {
     private val json = Json { ignoreUnknownKeys = true }
+    private val hfBase = hfBaseUrl.trimEnd('/')
 
     init {
         if (!modelsDir.exists()) modelsDir.mkdirs()
@@ -170,7 +172,7 @@ class ModelHubRepository(
         withContext(Dispatchers.IO) {
             runCatching {
                 val encoded = java.net.URLEncoder.encode(query.trim(), "UTF-8")
-                val url = "https://huggingface.co/api/models?filter=gguf&sort=downloads&direction=-1&limit=$limit&search=$encoded"
+                val url = "$hfBase/api/models?filter=gguf&sort=downloads&direction=-1&limit=$limit&search=$encoded"
                 val req = Request.Builder().url(url).get().build()
                 httpClient.newCall(req).execute().use { resp ->
                     if (!resp.isSuccessful) error("Hugging Face search HTTP ${resp.code}")
@@ -196,7 +198,7 @@ class ModelHubRepository(
     suspend fun listRepoGgufFiles(repoId: String): Result<List<HfRepoFile>> =
         withContext(Dispatchers.IO) {
             runCatching {
-                val url = "https://huggingface.co/api/models/$repoId/tree/main"
+                val url = "$hfBase/api/models/$repoId/tree/main"
                 val req = Request.Builder().url(url).get().build()
                 httpClient.newCall(req).execute().use { resp ->
                     if (!resp.isSuccessful) error("Failed to list repo files (HTTP ${resp.code})")
@@ -210,7 +212,7 @@ class ModelHubRepository(
                         HfRepoFile(
                             fileName = path,
                             sizeBytes = size,
-                            downloadUrl = "https://huggingface.co/$repoId/resolve/main/$path"
+                            downloadUrl = "$hfBase/$repoId/resolve/main/$path"
                         )
                     }.sortedBy { it.sizeBytes }
                 }
@@ -263,6 +265,7 @@ class ModelHubRepository(
                     FileOutputStream(partFile, false)
                 }
 
+                var completedSuccessfully = false
                 out.use { stream ->
                     body.byteStream().use { input ->
                         val buffer = ByteArray(64 * 1024)
@@ -279,21 +282,28 @@ class ModelHubRepository(
                                 emit(DownloadProgress(modelId, safeName, downloaded, totalBytes, isRunning = true))
                             }
                         }
-                        if (finalFile.exists()) finalFile.delete()
-                        partFile.renameTo(finalFile)
-                        registry.upsertModel(
-                            LocalModelInfo(
-                                id = modelId,
-                                name = displayName,
-                                filePath = finalFile.absolutePath,
-                                sizeBytes = finalFile.length(),
-                                quant = quant,
-                                sourceUrl = downloadUrl,
-                                isActive = registry.getActiveModel() == null
-                            )
-                        )
-                        emit(DownloadProgress(modelId, safeName, finalFile.length(), finalFile.length(), isRunning = false, isComplete = true))
+                        completedSuccessfully = true
                     }
+                }
+                if (completedSuccessfully) {
+                    if (finalFile.exists()) finalFile.delete()
+                    val renamed = partFile.renameTo(finalFile)
+                    if (!renamed) {
+                        partFile.copyTo(finalFile, overwrite = true)
+                        partFile.delete()
+                    }
+                    registry.upsertModel(
+                        LocalModelInfo(
+                            id = modelId,
+                            name = displayName,
+                            filePath = finalFile.absolutePath,
+                            sizeBytes = finalFile.length(),
+                            quant = quant,
+                            sourceUrl = downloadUrl,
+                            isActive = registry.getActiveModel() == null
+                        )
+                    )
+                    emit(DownloadProgress(modelId, safeName, finalFile.length(), finalFile.length(), isRunning = false, isComplete = true))
                 }
             }
         } catch (ce: CancellationException) {
