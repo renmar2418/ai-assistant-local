@@ -7,6 +7,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -17,12 +18,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -39,14 +43,16 @@ private sealed class MdBlock {
 }
 
 /**
- * Zero-dependency Jetpack Compose Markdown Renderer supporting headings, bullet/numbered lists,
- * blockquotes, GFM pipe tables, syntax-badged copyable code fences, unified diff blocks,
- * and rich inline spans (**bold**, *italic*, `code`, [label](url)).
+ * Zero-dependency Jetpack Compose Markdown Renderer with:
+ * - Native text highlight-to-copy (`SelectionContainer`)
+ * - Clickable `[Title](https://...)` and bare `https://...` links routing into the in-chat Browser overlay
+ * - Wide non-clipping GFM pipe tables, headings, lists, blockquotes, unified diffs, and copyable code fences
  */
 @Composable
 fun MarkdownRenderer(
     markdown: String,
     onCopy: (String) -> Unit,
+    onOpenUrl: ((String) -> Unit)? = null,
     textColor: Color = MaterialTheme.colorScheme.onBackground,
     modifier: Modifier = Modifier
 ) {
@@ -54,184 +60,186 @@ fun MarkdownRenderer(
     val ext = LocalAgentColors
     val blocks = remember(markdown) { parseMarkdownBlocks(markdown) }
 
-    Column(
-        modifier = modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(6.dp)
-    ) {
-        blocks.forEach { block ->
-            when (block) {
-                is MdBlock.Heading -> {
-                    val fontSize = when (block.level) {
-                        1 -> 19.sp
-                        2 -> 17.sp
-                        3 -> 15.5.sp
-                        else -> 14.5.sp
-                    }
-                    Text(
-                        text = parseInlineSpans(block.text, cs.primary, ext.codeBg),
-                        fontSize = fontSize,
-                        fontWeight = FontWeight.Bold,
-                        color = textColor,
-                        lineHeight = (fontSize.value + 6f).sp,
-                        modifier = Modifier.padding(top = 4.dp)
-                    )
-                }
-
-                is MdBlock.Paragraph -> {
-                    Text(
-                        text = parseInlineSpans(block.text, cs.primary, ext.codeBg),
-                        fontSize = 14.5.sp,
-                        lineHeight = 21.5.sp,
-                        color = textColor
-                    )
-                }
-
-                is MdBlock.BulletItem -> {
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(start = 6.dp),
-                        verticalAlignment = Alignment.Top
-                    ) {
+    SelectionContainer {
+        Column(
+            modifier = modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            blocks.forEach { block ->
+                when (block) {
+                    is MdBlock.Heading -> {
+                        val fontSize = when (block.level) {
+                            1 -> 19.sp
+                            2 -> 17.sp
+                            3 -> 15.5.sp
+                            else -> 14.5.sp
+                        }
                         Text(
-                            text = block.bullet,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = cs.primary,
-                            modifier = Modifier.widthIn(min = 18.dp)
-                        )
-                        Text(
-                            text = parseInlineSpans(block.text, cs.primary, ext.codeBg),
-                            fontSize = 14.5.sp,
-                            lineHeight = 21.sp,
+                            text = parseInlineSpans(block.text, cs.primary, ext.codeBg, onOpenUrl),
+                            fontSize = fontSize,
+                            fontWeight = FontWeight.Bold,
                             color = textColor,
-                            modifier = Modifier.weight(1f)
+                            lineHeight = (fontSize.value + 6f).sp,
+                            modifier = Modifier.padding(top = 4.dp)
                         )
                     }
-                }
 
-                is MdBlock.BlockQuote -> {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(cs.surfaceVariant.copy(alpha = 0.4f), RoundedCornerShape(8.dp))
-                            .padding(vertical = 6.dp, horizontal = 10.dp)
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .width(3.dp)
-                                .heightIn(min = 20.dp)
-                                .background(cs.primary, RoundedCornerShape(2.dp))
-                        )
-                        Spacer(Modifier.width(10.dp))
+                    is MdBlock.Paragraph -> {
                         Text(
-                            text = parseInlineSpans(block.text, cs.primary, ext.codeBg),
-                            fontSize = 13.5.sp,
-                            lineHeight = 20.sp,
-                            color = cs.onSurfaceVariant,
-                            fontStyle = FontStyle.Italic
+                            text = parseInlineSpans(block.text, cs.primary, ext.codeBg, onOpenUrl),
+                            fontSize = 14.5.sp,
+                            lineHeight = 21.5.sp,
+                            color = textColor
                         )
                     }
-                }
 
-                is MdBlock.CodeBlock -> {
-                    if (block.lang.equals("diff", ignoreCase = true)) {
-                        UnifiedDiffCard(diffText = block.code, title = "diff", onCopy = onCopy)
-                    } else {
-                        Surface(
-                            color = ext.codeBg,
-                            shape = RoundedCornerShape(12.dp),
+                    is MdBlock.BulletItem -> {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(start = 6.dp),
+                            verticalAlignment = Alignment.Top
+                        ) {
+                            Text(
+                                text = block.bullet,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = cs.primary,
+                                modifier = Modifier.widthIn(min = 18.dp)
+                            )
+                            Text(
+                                text = parseInlineSpans(block.text, cs.primary, ext.codeBg, onOpenUrl),
+                                fontSize = 14.5.sp,
+                                lineHeight = 21.sp,
+                                color = textColor,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+
+                    is MdBlock.BlockQuote -> {
+                        Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .border(0.75.dp, ext.hairline, RoundedCornerShape(12.dp))
+                                .background(cs.surfaceVariant.copy(alpha = 0.4f), RoundedCornerShape(8.dp))
+                                .padding(vertical = 6.dp, horizontal = 10.dp)
                         ) {
-                            Column {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .background(cs.surfaceVariant.copy(alpha = 0.55f))
-                                        .padding(horizontal = 10.dp, vertical = 5.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
+                            Box(
+                                modifier = Modifier
+                                    .width(3.dp)
+                                    .heightIn(min = 20.dp)
+                                    .background(cs.primary, RoundedCornerShape(2.dp))
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Text(
+                                text = parseInlineSpans(block.text, cs.primary, ext.codeBg, onOpenUrl),
+                                fontSize = 13.5.sp,
+                                lineHeight = 20.sp,
+                                color = cs.onSurfaceVariant,
+                                fontStyle = FontStyle.Italic
+                            )
+                        }
+                    }
+
+                    is MdBlock.CodeBlock -> {
+                        if (block.lang.equals("diff", ignoreCase = true)) {
+                            UnifiedDiffCard(diffText = block.code, title = "diff", onCopy = onCopy)
+                        } else {
+                            Surface(
+                                color = ext.codeBg,
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .border(0.75.dp, ext.hairline, RoundedCornerShape(12.dp))
+                            ) {
+                                Column {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .background(cs.surfaceVariant.copy(alpha = 0.55f))
+                                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            block.lang.ifBlank { "code" },
+                                            fontSize = 10.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                            color = cs.onSurfaceVariant,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        Text(
+                                            "Copy",
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = cs.primary,
+                                            modifier = Modifier.clickable { onCopy(block.code) }
+                                        )
+                                    }
                                     Text(
-                                        block.lang.ifBlank { "code" },
-                                        fontSize = 10.sp,
+                                        block.code,
                                         fontFamily = FontFamily.Monospace,
-                                        color = cs.onSurfaceVariant,
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                    Text(
-                                        "Copy",
-                                        fontSize = 10.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = cs.primary,
-                                        modifier = Modifier.clickable { onCopy(block.code) }
+                                        fontSize = 12.sp,
+                                        lineHeight = 17.sp,
+                                        color = cs.onSurface,
+                                        modifier = Modifier
+                                            .horizontalScroll(rememberScrollState())
+                                            .padding(10.dp)
                                     )
                                 }
-                                Text(
-                                    block.code,
-                                    fontFamily = FontFamily.Monospace,
-                                    fontSize = 12.sp,
-                                    lineHeight = 17.sp,
-                                    color = cs.onSurface,
-                                    modifier = Modifier
-                                        .horizontalScroll(rememberScrollState())
-                                        .padding(10.dp)
-                                )
                             }
                         }
                     }
-                }
 
-                is MdBlock.Table -> {
-                    Surface(
-                        color = cs.surfaceVariant.copy(alpha = 0.28f),
-                        shape = RoundedCornerShape(10.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .border(0.75.dp, ext.hairline, RoundedCornerShape(10.dp))
-                    ) {
-                        Column(modifier = Modifier.horizontalScroll(rememberScrollState())) {
-                            // Header row
-                            Row(
-                                modifier = Modifier
-                                    .background(cs.surfaceVariant.copy(alpha = 0.65f))
-                                    .padding(horizontal = 10.dp, vertical = 6.dp),
-                                horizontalArrangement = Arrangement.spacedBy(14.dp)
-                            ) {
-                                block.headers.forEach { h ->
-                                    Text(
-                                        text = parseInlineSpans(h, cs.primary, ext.codeBg),
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = cs.onSurface,
-                                        modifier = Modifier.widthIn(min = 76.dp, max = 200.dp)
-                                    )
-                                }
-                            }
-                            HorizontalDivider(color = ext.hairline, thickness = 0.75.dp)
-                            block.rows.forEachIndexed { idx, row ->
+                    is MdBlock.Table -> {
+                        Surface(
+                            color = cs.surfaceVariant.copy(alpha = 0.28f),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .border(0.75.dp, ext.hairline, RoundedCornerShape(10.dp))
+                        ) {
+                            Column(modifier = Modifier.horizontalScroll(rememberScrollState())) {
                                 Row(
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(14.dp)
+                                    modifier = Modifier
+                                        .background(cs.surfaceVariant.copy(alpha = 0.65f))
+                                        .padding(horizontal = 12.dp, vertical = 7.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(16.dp)
                                 ) {
-                                    row.forEach { cell ->
+                                    block.headers.forEach { h ->
                                         Text(
-                                            text = parseInlineSpans(cell, cs.primary, ext.codeBg),
+                                            text = parseInlineSpans(h, cs.primary, ext.codeBg, onOpenUrl),
                                             fontSize = 12.sp,
+                                            fontWeight = FontWeight.Bold,
                                             color = cs.onSurface,
-                                            modifier = Modifier.widthIn(min = 76.dp, max = 200.dp)
+                                            modifier = Modifier.widthIn(min = 120.dp, max = 280.dp)
                                         )
                                     }
                                 }
-                                if (idx < block.rows.lastIndex) {
-                                    HorizontalDivider(color = ext.hairline.copy(alpha = 0.45f), thickness = 0.5.dp)
+                                HorizontalDivider(color = ext.hairline, thickness = 0.75.dp)
+                                block.rows.forEachIndexed { idx, row ->
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(16.dp)
+                                    ) {
+                                        row.forEach { cell ->
+                                            Text(
+                                                text = parseInlineSpans(cell, cs.primary, ext.codeBg, onOpenUrl),
+                                                fontSize = 12.sp,
+                                                lineHeight = 17.5.sp,
+                                                color = cs.onSurface,
+                                                modifier = Modifier.widthIn(min = 120.dp, max = 280.dp)
+                                            )
+                                        }
+                                    }
+                                    if (idx < block.rows.lastIndex) {
+                                        HorizontalDivider(color = ext.hairline.copy(alpha = 0.45f), thickness = 0.5.dp)
+                                    }
                                 }
                             }
                         }
                     }
-                }
 
-                MdBlock.Rule -> {
-                    HorizontalDivider(color = ext.hairline, modifier = Modifier.padding(vertical = 4.dp))
+                    MdBlock.Rule -> {
+                        HorizontalDivider(color = ext.hairline, modifier = Modifier.padding(vertical = 4.dp))
+                    }
                 }
             }
         }
@@ -256,7 +264,6 @@ private fun parseMarkdownBlocks(raw: String): List<MdBlock> {
         val line = lines[i]
         val trimmed = line.trim()
 
-        // Fenced code block
         if (trimmed.startsWith("```")) {
             flushPara()
             val lang = trimmed.removePrefix("```").trim()
@@ -266,19 +273,17 @@ private fun parseMarkdownBlocks(raw: String): List<MdBlock> {
                 codeLines.add(lines[i])
                 i++
             }
-            if (i < lines.size) i++ // consume closing ```
+            if (i < lines.size) i++
             blocks.add(MdBlock.CodeBlock(lang, codeLines.joinToString("\n").trimEnd()))
             continue
         }
 
-        // Blank line
         if (trimmed.isEmpty()) {
             flushPara()
             i++
             continue
         }
 
-        // Horizontal rule
         if (trimmed == "---" || trimmed == "***" || trimmed == "___") {
             flushPara()
             blocks.add(MdBlock.Rule)
@@ -286,7 +291,6 @@ private fun parseMarkdownBlocks(raw: String): List<MdBlock> {
             continue
         }
 
-        // Headings
         val headingMatch = Regex("^(#{1,4})\\s+(.+)$").find(trimmed)
         if (headingMatch != null) {
             flushPara()
@@ -295,7 +299,6 @@ private fun parseMarkdownBlocks(raw: String): List<MdBlock> {
             continue
         }
 
-        // GFM pipe table
         if (trimmed.startsWith("|") && trimmed.endsWith("|") && i + 1 < lines.size && isTableSeparator(lines[i + 1].trim())) {
             flushPara()
             val headers = splitTableRow(trimmed)
@@ -309,7 +312,6 @@ private fun parseMarkdownBlocks(raw: String): List<MdBlock> {
             continue
         }
 
-        // Blockquote
         if (trimmed.startsWith("> ")) {
             flushPara()
             val qLines = mutableListOf<String>()
@@ -321,7 +323,6 @@ private fun parseMarkdownBlocks(raw: String): List<MdBlock> {
             continue
         }
 
-        // Bullet or numbered list
         val bulletMatch = Regex("^[-*•]\\s+(.+)$").find(trimmed)
         if (bulletMatch != null) {
             flushPara()
@@ -356,8 +357,16 @@ private fun splitTableRow(line: String): List<String> =
 private fun parseInlineSpans(
     text: String,
     accentColor: Color,
-    codeBg: Color
+    codeBg: Color,
+    onOpenUrl: ((String) -> Unit)?
 ): AnnotatedString = buildAnnotatedString {
+    val linkStyle = TextLinkStyles(
+        style = SpanStyle(
+            color = accentColor,
+            textDecoration = TextDecoration.Underline,
+            fontWeight = FontWeight.Medium
+        )
+    )
     var i = 0
     while (i < text.length) {
         // Inline code: `code`
@@ -406,10 +415,32 @@ private fun parseInlineSpans(
             val closeParen = if (closeBracket > 0) text.indexOf(')', closeBracket + 2) else -1
             if (closeBracket > i + 1 && closeParen > closeBracket + 2) {
                 val label = text.substring(i + 1, closeBracket)
-                withStyle(SpanStyle(color = accentColor, textDecoration = TextDecoration.Underline, fontWeight = FontWeight.Medium)) {
-                    append(label)
+                val url = text.substring(closeBracket + 2, closeParen).trim()
+                if (onOpenUrl != null && (url.startsWith("http://") || url.startsWith("https://"))) {
+                    withLink(LinkAnnotation.Clickable(tag = "url", styles = linkStyle) { onOpenUrl(url) }) {
+                        append(label)
+                    }
+                } else {
+                    withStyle(SpanStyle(color = accentColor, textDecoration = TextDecoration.Underline, fontWeight = FontWeight.Medium)) {
+                        append(label)
+                    }
                 }
                 i = closeParen + 1
+                continue
+            }
+        }
+        // Bare URL: https://... or http://...
+        if (text.startsWith("https://", i) || text.startsWith("http://", i)) {
+            var end = i
+            while (end < text.length && !text[end].isWhitespace() && text[end] !in ")]>,") {
+                end++
+            }
+            val url = text.substring(i, end).trimEnd('.', ';', ':')
+            if (onOpenUrl != null && url.length > 10) {
+                withLink(LinkAnnotation.Clickable(tag = "url", styles = linkStyle) { onOpenUrl(url) }) {
+                    append(url)
+                }
+                i += url.length
                 continue
             }
         }

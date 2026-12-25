@@ -18,6 +18,7 @@ import com.localagent.app.core.llm.SavedCloudProfile
 import com.localagent.app.core.model.*
 import com.localagent.app.core.rag.RagSearchHit
 import com.localagent.app.core.runtime.AgentRuntimeService
+import com.localagent.app.core.skills.HarnessSkill
 import com.localagent.app.core.tools.SafFolderGrant
 import com.localagent.app.core.tools.UnifiedFileEntry
 import com.localagent.app.ui.theme.ThemePreference
@@ -45,6 +46,8 @@ data class MainUiState(
     val resumableThreads: List<CheckpointRecord> = emptyList(),
     val allThreads: List<CheckpointRecord> = emptyList(),
     val threadMetadata: Map<String, ThreadMetadata> = emptyMap(),
+    val availableSkills: List<HarnessSkill> = emptyList(),
+    val activeSkillBadge: String? = null,
     val quickConnecting: Boolean = false,
     val streamingText: String = "",
     val streamingThinking: String = "",
@@ -165,6 +168,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 resumableThreads = container.graphEngine.listThreads()
                     .filter { cp -> cp.status == GraphRunStatus.WAITING_APPROVAL || cp.status == GraphRunStatus.RUNNING },
                 threadMetadata = container.listThreadMetadata(),
+                availableSkills = container.skillEngine.listSkills(),
                 allThreads = run {
                     val meta = container.listThreadMetadata()
                     container.graphEngine.listThreads()
@@ -325,8 +329,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun sendMessage(prompt: String) {
         val text = prompt.trim()
         if (text.isEmpty() || _uiState.value.isRunning) return
+
+        // Resolve built-in & custom `.harness/skills/*.md` slash commands (`/grill-me`, `/plan`, `/compact`, etc.)
+        val resolvedSkill = container.skillEngine.resolvePrompt(text)
+        if (resolvedSkill?.skill?.command == "compact") {
+            compactCurrentThread()
+            return
+        }
+
         val s = _uiState.value
         runStartMs = System.currentTimeMillis()
+        val effectivePrompt = resolvedSkill?.effectivePrompt ?: text
 
         val userMsg = ChatMessage(
             id = "u-${UUID.randomUUID().toString().take(8)}",
@@ -337,6 +350,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             it.copy(
                 messages = it.messages + userMsg,
                 isRunning = true,
+                activeSkillBadge = resolvedSkill?.skill?.let { sk -> "/${sk.command}" },
                 pendingApproval = null,
                 pendingQuestion = null,
                 streamingText = "",
@@ -352,15 +366,33 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         val flow = if (s.agentMode == AgentMode.MULTI_AGENT) {
-            container.multiAgentCoordinator.runTeam(s.threadId, text, s.policy)
+            container.multiAgentCoordinator.runTeam(s.threadId, effectivePrompt, s.policy)
         } else {
-            container.graphEngine.startRun(s.threadId, text, s.policy, s.agentMode, s.messages)
+            container.graphEngine.startRun(s.threadId, effectivePrompt, s.policy, s.agentMode, s.messages)
         }
 
-        AgentRuntimeService.startOrUpdate(getApplication(), "Thinking...")
+        AgentRuntimeService.startOrUpdate(getApplication(), resolvedSkill?.skill?.let { "Running /${it.command}..." } ?: "Thinking...")
         runJob = viewModelScope.launch {
             collectGraphEvents(flow)
         }
+    }
+
+    fun compactCurrentThread() {
+        val tid = _uiState.value.threadId
+        val beforeCount = _uiState.value.messages.size
+        val compacted = container.graphEngine.compactThread(tid)
+        if (compacted == null) {
+            _uiState.update { it.copy(statusBanner = "Nothing to compact in this conversation yet.") }
+            return
+        }
+        val visible = compacted.messages.filter { it.role != ChatRole.SYSTEM }
+        _uiState.update {
+            it.copy(
+                messages = visible,
+                statusBanner = "Compacted conversation ($beforeCount -> ${visible.size} messages)"
+            )
+        }
+        refreshAllState()
     }
 
     // --- Conversation Management, Rewind & File Rollback ---

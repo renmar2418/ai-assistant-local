@@ -26,6 +26,7 @@ object ContextEngineer {
     )
 
     private val coreToolNames = setOf(
+        "web_search", "web_fetch", "ask_user",
         "file_list", "file_read", "file_edit", "file_search", "file_glob",
         "terminal_exec", "update_plan"
     )

@@ -32,7 +32,26 @@ object VerifyNode {
             return VerifyDecision(
                 route = VerifyRoute.REFLECT_AND_REPLAN,
                 reason = "Detected repeating tool call loop; triggering reflection & replanning.",
-                diagnosticHint = "You repeated the exact same tool call 3 times. Do NOT repeat the same call again — either inspect the state with a read/list tool, try a different approach, or explain the blocker to the user."
+                diagnosticHint = "You repeated the exact same tool call 3 times. Do NOT repeat the same call again — either switch to `web_search`, inspect the state with another tool, or call `ask_user`."
+            )
+        }
+
+        // Empty-result search loop breaker (prevents burning 24 steps retrying github_search_repos on non-GitHub queries!)
+        val recentTools = state.messages.filter { it.role == ChatRole.TOOL }.takeLast(2)
+        if (recentTools.size == 2 &&
+            recentTools[0].toolName == recentTools[1].toolName &&
+            recentTools.all { isEmptySearchOutput(it.content) }
+        ) {
+            val stuckTool = recentTools.last().toolName.orEmpty()
+            val pivot = if (stuckTool.startsWith("github_")) {
+                "Stop repeating `$stuckTool` — it returned no repositories twice. If the user is asking about a product, hardware, topic, or non-GitHub subject, immediately call `web_search` instead, or call `ask_user` to clarify."
+            } else {
+                "Stop repeating `$stuckTool` — it returned empty results twice. Try a different tool (`web_search` / `file_glob`) or call `ask_user` to clarify."
+            }
+            return VerifyDecision(
+                route = VerifyRoute.REFLECT_AND_REPLAN,
+                reason = "Consecutive empty results from '$stuckTool'; pivoting strategy.",
+                diagnosticHint = pivot
             )
         }
 
@@ -98,5 +117,14 @@ object VerifyNode {
             else ->
                 "Tool `$toolName` failed with: $errorMessage. Diagnose the error and choose a corrected call or explain the blocker concisely."
         }
+    }
+
+    fun isEmptySearchOutput(output: String): Boolean {
+        val lower = output.lowercase()
+        return lower.contains("no repositories found") ||
+            lower.contains("no matches for") ||
+            lower.contains("no files matched") ||
+            lower.contains("no web results") ||
+            lower.contains("0 results")
     }
 }

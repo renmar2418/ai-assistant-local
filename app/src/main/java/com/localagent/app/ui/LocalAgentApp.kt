@@ -37,9 +37,6 @@ import kotlinx.coroutines.launch
 
 enum class AppTab(val label: String, val headerTitle: String, val icon: ImageVector) {
     CHAT("Chat", "AI Assistant Local", Icons.AutoMirrored.Filled.Chat),
-    TERMINAL("Shell", "Built-in Terminal", Icons.Default.Terminal),
-    BROWSER("Web", "Built-in Browser", Icons.Default.Public),
-    FILES("Files", "Files & Local RAG", Icons.Default.Folder),
     MODELS("Models", "Models", Icons.Default.Memory),
     LAB("Lab", "Control & Eval Lab", Icons.Default.Tune)
 }
@@ -508,12 +505,6 @@ fun LocalAgentApp(vm: MainViewModel = viewModel()) {
                 Box(modifier = Modifier.fillMaxSize().padding(padding)) {
                     when (activeTab) {
                         AppTab.CHAT -> ChatScreen(state, vm, onNavigateTab = { activeTab = it })
-                        AppTab.TERMINAL -> TerminalScreen(vm)
-                        AppTab.BROWSER -> BrowserScreen(vm) { prompt ->
-                            activeTab = AppTab.CHAT
-                            vm.sendMessage(prompt)
-                        }
-                        AppTab.FILES -> FilesRagScreen(state, vm)
                         AppTab.MODELS -> ModelsScreen(state, vm)
                         AppTab.LAB -> ControlLabScreen(state, vm)
                     }

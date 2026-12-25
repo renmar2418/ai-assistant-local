@@ -7,8 +7,8 @@ import org.junit.Rule
 import org.junit.Test
 
 /**
- * On-device Jetpack Compose UI smoke suite for the Google Antigravity Mobile Layout
- * (slide-out sidebar, live streaming chatbox, Auto/Fast/Planning modes, HITL flow).
+ * On-device Jetpack Compose UI smoke suite for the v1.4.0 Pure Chat-First Harness Layout
+ * (3-item Hick's Law sidebar, in-chat Browser/CLI/Files overlays, `/` skills palette, HITL flow).
  */
 class LocalAgentComposeUiTest {
 
@@ -16,20 +16,8 @@ class LocalAgentComposeUiTest {
     val composeRule = createAndroidComposeRule<MainActivity>()
 
     @Test
-    fun sidebarNavigatesAcrossAllWorkspaceViews() {
+    fun sidebarNavigatesAcrossPureChatFirstDestinations() {
         composeRule.onNodeWithText("AI Assistant Local").assertIsDisplayed()
-
-        composeRule.onNodeWithContentDescription("Open sidebar").performClick()
-        composeRule.onNodeWithText("Shell").performClick()
-        composeRule.onNodeWithText("Built-in Terminal").assertIsDisplayed()
-
-        composeRule.onNodeWithContentDescription("Open sidebar").performClick()
-        composeRule.onNodeWithText("Web").performClick()
-        composeRule.onNodeWithText("Ingest Page to RAG").assertIsDisplayed()
-
-        composeRule.onNodeWithContentDescription("Open sidebar").performClick()
-        composeRule.onNodeWithText("Files").performClick()
-        composeRule.onNodeWithText("Files & Local RAG").assertIsDisplayed()
 
         composeRule.onNodeWithContentDescription("Open sidebar").performClick()
         composeRule.onNodeWithText("Models").performClick()
@@ -42,28 +30,34 @@ class LocalAgentComposeUiTest {
 
         composeRule.onNodeWithContentDescription("Open sidebar").performClick()
         composeRule.onNodeWithText("Chat").performClick()
-        composeRule.onNodeWithText("Ask anything...").assertIsDisplayed()
+        composeRule.onNodeWithText("Ask anything or type /grill-me...").assertIsDisplayed()
+    }
+
+    @Test
+    fun inChatCliOverlayRunsCalcCommand() {
+        composeRule.onNodeWithContentDescription("Tools and attachments").performClick()
+        composeRule.onNodeWithText("CLI").performClick()
+        composeRule.onNodeWithText("Built-in CLI").assertIsDisplayed()
+        composeRule.onNodeWithText("calc (12+8)*5").performClick()
+        composeRule.waitUntil(timeoutMillis = 5_000) {
+            composeRule.onAllNodesWithText("100").fetchSemanticsNodes().isNotEmpty()
+        }
     }
 
     @Test
     fun antigravityChatboxSheetsAndHitlApprovalFlow() {
-        // Open [+] Tools & Context sheet -> check Auto/Fast/Planning + GitHub
         composeRule.onNodeWithContentDescription("Tools and attachments").performClick()
         composeRule.onNodeWithText("Tools & Context").assertIsDisplayed()
+        composeRule.onNodeWithText("Open Live Tool Overlay").assertIsDisplayed()
         composeRule.onNodeWithText("Auto").assertIsDisplayed()
-        composeRule.onNodeWithText("Fast").assertIsDisplayed()
-        composeRule.onNodeWithText("Planning").assertIsDisplayed()
-        composeRule.onNodeWithText("GitHub").assertIsDisplayed()
         composeRule.onNodeWithText("Tools & Context").performTouchInput { swipeDown() }
 
-        // Open [Mode ▾] sheet
         composeRule.onNodeWithText("Sandboxed").performClick()
         composeRule.onNodeWithText("Permission Mode").assertIsDisplayed()
         composeRule.onNodeWithText("Unrestricted").assertIsDisplayed()
         composeRule.onNodeWithText("Sandboxed").performClick()
 
-        // Send a write request in Sandboxed mode -> inline HITL approval card
-        composeRule.onNodeWithText("Ask anything...").performTextInput("Create file ui_smoke.txt")
+        composeRule.onNodeWithText("Ask anything or type /grill-me...").performTextInput("Create file ui_smoke.txt")
         composeRule.onNodeWithContentDescription("Send").performClick()
 
         composeRule.waitUntil(timeoutMillis = 8_000) {
@@ -73,16 +67,6 @@ class LocalAgentComposeUiTest {
 
         composeRule.waitUntil(timeoutMillis = 8_000) {
             composeRule.onAllNodesWithText("Completed using local tools:", substring = true).fetchSemanticsNodes().isNotEmpty()
-        }
-    }
-
-    @Test
-    fun builtInTerminalRunsCalcCommand() {
-        composeRule.onNodeWithContentDescription("Open sidebar").performClick()
-        composeRule.onNodeWithText("Shell").performClick()
-        composeRule.onNodeWithText("calc (12+8)*5").performClick()
-        composeRule.waitUntil(timeoutMillis = 5_000) {
-            composeRule.onAllNodesWithText("100").fetchSemanticsNodes().isNotEmpty()
         }
     }
 

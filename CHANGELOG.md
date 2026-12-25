@@ -4,6 +4,26 @@ All notable changes to **AI Assistant Local** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and uses [Semantic Versioning](https://semver.org/).
 
+## [1.4.0] - 2026-12-25
+
+### Fixed
+- **False-Positive `delimiter_breakout` Indirect Prompt Injection Warnings (`AgentGraphEngine.kt`):** Now scans raw *unframed* tool output before wrapping it in `<untrusted_data>...</untrusted_data>`, eliminating false-positive red banners on normal GitHub and web searches while still catching real indirect prompt injections.
+- **GitHub Hallucination & 24/24 Empty-Search Recursion Loops (`VerifyNode.kt`, `HarnessPromptBuilder.kt`):** Added strict anti-hallucination and web-vs-GitHub routing rules plus an empty-result loop breaker that pivots to `web_search` or `ask_user` after 2 consecutive empty searches.
+
+### Added
+- **Real Headless Web Search & Page Fetch Directly Inside Chat (`WebResearchTools.kt`):**
+  - Added OkHttp-backed `web_search` (DuckDuckGo HTML + Instant Answer fallback) and `web_fetch` (clean HTML readability text extraction) so the agent searches the live web for products, specs, and docs directly from Chat without requiring a separate Browser tab to be open.
+- **File-Backed Antigravity / Claude-Style Skill Engine & `/` Command Palette (`SkillEngine.kt`, `ChatScreen.kt`):**
+  - Auto-seeds `AGENTS.md` and editable skills in `.harness/skills/` (`/grill-me`, `/plan`, `/research`, `/customize`, `/review`, plus built-in `/compact`) and auto-discovers any custom `.md` skills you add.
+  - Added a live `/` Slash Command Autocomplete Palette and dedicated `/` skill button right in the composer.
+- **Pure Chat-First Architecture & Live Contextual Tool Overlays (`LocalAgentApp.kt`, `InChatToolSheets.kt`):**
+  - Simplified sidebar navigation to **Chat**, **Models**, and **Lab** (Hick's Law).
+  - Browser, Built-in CLI, and Workspace Files & RAG now open on demand as live interactive Bottom Sheet overlays directly from inline tool cards, clickable Markdown links, the empty-state dock, or `[+]`.
+- **UI/UX Laws & Readability Polish (`TurnTimelineGrouper.kt`, `MarkdownRenderer.kt`, `ChatScreen.kt`):**
+  - **Miller's Law:** Grouped multi-step intermediate Thought + Tool calls into one clean collapsible `Activity · N steps` card while keeping unified diffs and plan checklists surfaced cleanly.
+  - **Jakob's Law:** Wrapped all assistant replies, user bubbles, thoughts, and code blocks in `SelectionContainer` for native Android highlight-to-copy, plus clickable URLs opening the in-chat Browser sheet and wider non-clipping Markdown tables.
+  - **Fitts's & Proximity Laws:** Upgraded `ask_user` quick-replies to full-width stacked numbered touch cards with a `Recommended` pill (fixing horizontal text clipping), bumped composer thumb targets to `40–42dp`, and tightened intra-turn vs inter-turn spacing.
+
 ## [1.3.0] - 2026-12-25
 
 ### Added

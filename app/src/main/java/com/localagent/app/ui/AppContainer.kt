@@ -13,6 +13,7 @@ import com.localagent.app.core.mcp.LocalMcpServer
 import com.localagent.app.core.mcp.McpClientManager
 import com.localagent.app.core.model.ModelProviderType
 import com.localagent.app.core.rag.HybridRagEngine
+import com.localagent.app.core.skills.SkillEngine
 import com.localagent.app.core.storage.*
 import com.localagent.app.core.tools.*
 import kotlinx.serialization.encodeToString
@@ -42,6 +43,7 @@ class AppContainer(val context: Context) {
     val terminalManager = TerminalSessionManager(context, workspaceDir)
     val browserController = BrowserController()
     val ragEngine = HybridRagEngine(ragStore)
+    val skillEngine = SkillEngine(workspaceDir)
     val modelHub = ModelHubRepository(
         context = context,
         modelsDir = modelsDir,
@@ -93,6 +95,7 @@ class AppContainer(val context: Context) {
     val toolRegistry = ToolRegistry().apply {
         registerAll(createFileTools(fileAccessManager))
         registerAll(createTerminalTools(terminalManager))
+        registerAll(createWebResearchTools(browserController))
         registerAll(createBrowserTools(browserController))
         registerAll(createRagTools(ragEngine, fileAccessManager))
         registerAll(createGitHubTools(githubClient) { getGitHubDefaultRepo() })

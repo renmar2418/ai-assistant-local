@@ -59,6 +59,20 @@ class AgentGraphEngine(
     fun deleteThread(threadId: String) = checkpointStore.deleteThread(threadId)
 
     /**
+     * Compacts long conversation history into a concise checkpoint summary (`/compact` command).
+     */
+    fun compactThread(threadId: String, targetTokenBudget: Int = 900): AgentGraphState? {
+        val latest = checkpointStore.getLatestCheckpoint(threadId) ?: return null
+        val compacted = TokenBudgetManager.compactMessages(latest.state.messages, targetTokenBudget)
+        val nextState = latest.state.copy(
+            messages = compacted,
+            updatedAtMs = System.currentTimeMillis()
+        )
+        saveCheckpoint(nextState, parentId = latest.checkpointId)
+        return nextState
+    }
+
+    /**
      * Returns unique workspace file paths that have rollback snapshots from [targetMessageId] onward.
      */
     fun getRollbackFilesFromMessage(threadId: String, targetMessageId: String): List<String> {
@@ -551,6 +565,7 @@ class AgentGraphEngine(
                     var inlinePlanUpdate: ExecutionPlan? = null
                     var askedQuestion: PendingUserQuestion? = null
                     var toolDiagnosticHint: String? = null
+                    var rawUnframedForGuardrail = ""
                     val turnUserMsgId = state.messages.lastOrNull { it.role == ChatRole.USER }?.id.orEmpty()
                     val preEditSnapshot = captureFileSnapshotBeforeMutation(call, state.policy, turnUserMsgId)
 
@@ -565,6 +580,7 @@ class AgentGraphEngine(
                         inlinePlanUpdate = res.updatedPlan
                         askedQuestion = res.askedQuestion
                         toolDiagnosticHint = res.diagnosticHint
+                        rawUnframedForGuardrail = res.output
 
                         val truncatedOut = if (res.success) {
                             TokenBudgetManager.truncateToolOutputWithSpill(
@@ -593,10 +609,10 @@ class AgentGraphEngine(
                         )
                     }
 
-                    // Indirect prompt-injection check on returned tool data
+                    // Indirect prompt-injection check on RAW UNFRAMED tool output (never on our own </untrusted_data> wrapper!)
                     val newWarnings = state.guardrailWarnings.toMutableList()
-                    if (rawResult.untrustedContent && rawResult.success) {
-                        val inj = GuardrailsEngine.detectPromptInjection(rawResult.output)
+                    if (rawResult.untrustedContent && rawResult.success && rawUnframedForGuardrail.isNotBlank()) {
+                        val inj = GuardrailsEngine.detectPromptInjection(rawUnframedForGuardrail)
                         if (inj.detected) {
                             val w = "Indirect prompt injection detected inside '${call.name}' output (${inj.matchedPatterns.joinToString()})"
                             newWarnings.add(w)
