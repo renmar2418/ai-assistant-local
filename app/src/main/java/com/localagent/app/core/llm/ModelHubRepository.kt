@@ -398,6 +398,22 @@ class ModelHubRepository(
             }
         }
 
+    suspend fun importLocalLora(uri: Uri): Result<File> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val ctx = context ?: error("Android Context required to import LoRA adapter")
+                val lorasDir = File(modelsDir.parentFile ?: modelsDir, "loras").apply { mkdirs() }
+                val rawName = uri.lastPathSegment?.substringAfterLast('/')?.substringAfterLast(':')
+                    ?: "lora_${System.currentTimeMillis()}.gguf"
+                val safeName = if (rawName.endsWith(".gguf", true)) rawName else "$rawName.gguf"
+                val dest = File(lorasDir, safeName.replace(Regex("[^A-Za-z0-9._-]"), "_"))
+                ctx.contentResolver.openInputStream(uri)?.use { input ->
+                    FileOutputStream(dest).use { output -> input.copyTo(output, bufferSize = 64 * 1024) }
+                } ?: error("Could not open selected LoRA file")
+                dest
+            }
+        }
+
     fun deleteInstalledModel(model: LocalModelInfo) {
         val f = File(model.filePath)
         if (f.exists()) f.delete()

@@ -68,6 +68,8 @@ data class PermissionPolicy(
     val mode: PermissionMode = PermissionMode.SANDBOXED,
     val toggles: ToolToggles = ToolToggles(),
     val executionStyle: ExecutionStyle = ExecutionStyle.AUTO,
+    val smartContextEnabled: Boolean = true,
+    val promptCacheEnabled: Boolean = true,
     val allFilesAccessEnabled: Boolean = false,
     val allowedDomains: List<String> = emptyList(),
     val blockedDomains: List<String> = listOf("169.254.169.254", "metadata.google.internal"),

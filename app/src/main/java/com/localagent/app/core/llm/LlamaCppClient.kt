@@ -7,9 +7,49 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.nio.CharBuffer
+import java.nio.charset.CodingErrorAction
 
 /**
- * Full local offline GGUF inference provider powered by llama.cpp over JNI/NDK.
+ * Incremental UTF-8 decoder that buffers incomplete trailing byte sequences across
+ * split BPE tokens (e.g. emojis / CJK / accented chars) so streaming never emits garbled text
+ * or triggers Modified UTF-8 JNI errors.
+ */
+class IncrementalUtf8Decoder {
+    private val decoder = Charsets.UTF_8.newDecoder()
+        .onMalformedInput(CodingErrorAction.REPLACE)
+        .onUnmappableCharacter(CodingErrorAction.REPLACE)
+    private val pending = ByteArrayOutputStream()
+
+    fun push(bytes: ByteArray, finish: Boolean = false): String {
+        if (bytes.isNotEmpty()) pending.write(bytes)
+        val raw = pending.toByteArray()
+        if (raw.isEmpty()) return ""
+
+        val inBuf = ByteBuffer.wrap(raw)
+        val outBuf = CharBuffer.allocate(raw.size * 2 + 4)
+        decoder.decode(inBuf, outBuf, finish)
+        if (finish) {
+            decoder.flush(outBuf)
+            decoder.reset()
+        }
+        outBuf.flip()
+
+        pending.reset()
+        if (inBuf.hasRemaining()) {
+            val rem = ByteArray(inBuf.remaining())
+            inBuf.get(rem)
+            pending.write(rem)
+        }
+        return outBuf.toString()
+    }
+}
+
+/**
+ * Full local offline GGUF inference provider powered by llama.cpp over JNI/NDK
+ * with chunked n_batch prefill, KV-cache prefix reuse (prompt caching), and safe UTF-8 byte streaming.
  */
 class LlamaCppClient : LlmClient {
     override val providerType: ModelProviderType = ModelProviderType.LOCAL_GGUF
@@ -20,15 +60,18 @@ class LlamaCppClient : LlmClient {
 
         val compacted = TokenBudgetManager.compactMessages(request.messages, request.config.contextLength - request.config.maxTokens)
         val prompt = formatChatPrompt(compacted, request.tools, request.config.modelName)
-        val raw = LlamaCppBridge.nativeGenerate(
+        val rawBytes = LlamaCppBridge.nativeGenerateBytes(
             prompt = prompt,
             maxTokens = request.config.maxTokens,
             temperature = request.config.temperature,
+            usePromptCache = request.config.promptCacheEnabled,
             callback = null
         )
+        val raw = String(rawBytes, Charsets.UTF_8)
         if (raw.startsWith("ERROR:")) {
             throw IllegalStateException(raw)
         }
+        val (cached, prefill) = parseCacheStats(LlamaCppBridge.lastCacheStats())
         val knownNames = request.tools.map { it.name }.toSet()
         val (cleanText, calls) = ToolSchemaParser.extractToolCalls(raw, knownNames)
         LlmResponse(
@@ -36,6 +79,8 @@ class LlamaCppClient : LlmClient {
             toolCalls = calls,
             promptTokens = TokenBudgetManager.estimateTokens(prompt),
             completionTokens = TokenBudgetManager.estimateTokens(raw),
+            cachedTokens = cached,
+            prefillTokens = prefill,
             latencyMs = System.currentTimeMillis() - start,
             providerName = "llama.cpp (${LlamaCppBridge.loadedPath().substringAfterLast('/')})"
         )
@@ -47,24 +92,34 @@ class LlamaCppClient : LlmClient {
 
         val compacted = TokenBudgetManager.compactMessages(request.messages, request.config.contextLength - request.config.maxTokens)
         val prompt = formatChatPrompt(compacted, request.tools, request.config.modelName)
+        val utf8Decoder = IncrementalUtf8Decoder()
 
-        val sb = StringBuilder()
-        val raw = withContext(Dispatchers.Default) {
-            LlamaCppBridge.nativeGenerate(
+        val rawBytes = withContext(Dispatchers.Default) {
+            LlamaCppBridge.nativeGenerateBytes(
                 prompt = prompt,
                 maxTokens = request.config.maxTokens,
                 temperature = request.config.temperature,
-                callback = object : LlamaCppBridge.TokenCallback {
-                    override fun onToken(piece: String) {
-                        sb.append(piece)
-                        trySend(LlmStreamChunk(delta = piece))
+                usePromptCache = request.config.promptCacheEnabled,
+                callback = object : LlamaCppBridge.ByteTokenCallback {
+                    override fun onTokenBytes(bytes: ByteArray) {
+                        val delta = utf8Decoder.push(bytes, finish = false)
+                        if (delta.isNotEmpty()) {
+                            trySend(LlmStreamChunk(delta = delta))
+                        }
                     }
                 }
             )
         }
+        val tail = utf8Decoder.push(ByteArray(0), finish = true)
+        if (tail.isNotEmpty()) {
+            send(LlmStreamChunk(delta = tail))
+        }
+
+        val raw = String(rawBytes, Charsets.UTF_8)
         if (raw.startsWith("ERROR:")) {
             throw IllegalStateException(raw)
         }
+        val (cached, prefill) = parseCacheStats(LlamaCppBridge.lastCacheStats())
         val knownNames = request.tools.map { it.name }.toSet()
         val (cleanText, calls) = ToolSchemaParser.extractToolCalls(raw, knownNames)
         send(
@@ -75,6 +130,8 @@ class LlamaCppClient : LlmClient {
                     toolCalls = calls,
                     promptTokens = TokenBudgetManager.estimateTokens(prompt),
                     completionTokens = TokenBudgetManager.estimateTokens(raw),
+                    cachedTokens = cached,
+                    prefillTokens = prefill,
                     latencyMs = System.currentTimeMillis() - start,
                     providerName = "llama.cpp"
                 )
@@ -89,17 +146,23 @@ class LlamaCppClient : LlmClient {
         if (!LlamaCppBridge.isBackendCompiled()) {
             throw IllegalStateException(
                 "Native llama.cpp backend is not compiled yet (HAVE_LLAMA_CPP=0). " +
-                    "Run scripts/setup-llama-cpp.ps1 and rebuild, or switch to LAN/OpenAI or Mock provider in Models."
+                    "Install a Cloud Release APK or switch to LAN/OpenAI or Mock provider in Models."
             )
         }
         if (!LlamaCppBridge.isModelLoaded()) {
-            throw IllegalStateException("No local .gguf model loaded. Download or import one in the Models tab and tap Load.")
+            throw IllegalStateException("No local .gguf model loaded. Download or import one in Models and tap Load.")
         }
     }
 
     companion object {
+        fun parseCacheStats(stats: String): Pair<Int, Int> {
+            val cached = Regex("cached=(\\d+)").find(stats)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+            val prefill = Regex("prefill=(\\d+)").find(stats)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+            return cached to prefill
+        }
+
         /**
-         * Formats messages using ChatML or Gemma instruction tags depending on active model name.
+         * Formats messages using ChatML, Gemma, or Llama-3 instruction tags depending on active model name.
          */
         fun formatChatPrompt(
             messages: List<ChatMessage>,
@@ -116,10 +179,7 @@ class LlamaCppClient : LlmClient {
                         append("<start_of_turn>user\n[System Instructions]\n$toolSpec\n")
                     }
                     for (m in messages) {
-                        val turn = when (m.role) {
-                            ChatRole.ASSISTANT -> "model"
-                            else -> "user"
-                        }
+                        val turn = if (m.role == ChatRole.ASSISTANT) "model" else "user"
                         val prefix = when (m.role) {
                             ChatRole.SYSTEM -> "[System] "
                             ChatRole.TOOL -> "[Tool Result: ${m.toolName ?: "tool"}] "
@@ -143,7 +203,6 @@ class LlamaCppClient : LlmClient {
                     }
                     append("<|start_header_id|>assistant<|end_header_id|>\n\n")
                 } else {
-                    // Default ChatML (Qwen, Phi, Hermes, Mistral, etc.)
                     if (toolSpec.isNotBlank()) {
                         append("<|im_start|>system\n$toolSpec<|im_end|>\n")
                     }

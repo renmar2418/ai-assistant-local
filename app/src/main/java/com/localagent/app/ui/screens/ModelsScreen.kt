@@ -42,6 +42,9 @@ fun ModelsScreen(state: MainUiState, vm: MainViewModel) {
     val ggufPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) vm.importLocalGguf(uri)
     }
+    val loraPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) vm.applyLoraFromUri(uri)
+    }
 
     val totalGb = state.totalRamBytes / (1024.0 * 1024.0 * 1024.0)
     val availGb = state.availRamBytes / (1024.0 * 1024.0 * 1024.0)
@@ -239,6 +242,42 @@ fun ModelsScreen(state: MainUiState, vm: MainViewModel) {
                                     }
                                     IconButton(onClick = { vm.deleteLocalModel(m) }) {
                                         Icon(Icons.Default.Delete, contentDescription = "Delete", tint = ext.danger, modifier = Modifier.size(18.dp))
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Optional LoRA Adapter card (Skill 9: Domain fine-tuning adapter)
+                    item {
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = cs.surface),
+                            modifier = Modifier.fillMaxWidth().border(0.75.dp, ext.hairline, RoundedCornerShape(14.dp))
+                        ) {
+                            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text("LoRA Adapter (Optional)", style = MaterialTheme.typography.titleMedium, color = cs.onSurface)
+                                Text(
+                                    if (state.loadedLoraPath.isNotBlank()) "Active: ${state.loadedLoraPath.substringAfterLast('/')}"
+                                    else "Attach a small .gguf LoRA adapter on top of your loaded base model.",
+                                    fontSize = 11.sp,
+                                    color = if (state.loadedLoraPath.isNotBlank()) ext.success else cs.onSurfaceVariant
+                                )
+                                Text("Adapter Scale: ${"%.2f".format(state.loraScale)}", fontSize = 11.sp, color = cs.onSurfaceVariant)
+                                Slider(
+                                    value = state.loraScale,
+                                    onValueChange = { vm.setLoraScale(it) },
+                                    valueRange = 0.2f..1.5f
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    OutlinedButton(
+                                        onClick = { loraPicker.launch(arrayOf("*/*")) },
+                                        shape = RoundedCornerShape(10.dp),
+                                        modifier = Modifier.weight(1f)
+                                    ) { Text("Import & Apply LoRA", fontSize = 12.sp) }
+                                    if (state.loadedLoraPath.isNotBlank()) {
+                                        TextButton(onClick = { vm.clearLora() }) {
+                                            Text("Clear", color = ext.danger, fontSize = 12.sp)
+                                        }
                                     }
                                 }
                             }

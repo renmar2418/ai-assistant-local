@@ -4,6 +4,19 @@ All notable changes to **AI Assistant Local** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and uses [Semantic Versioning](https://semver.org/).
 
+## [1.0.5] - 2026-12-25
+
+### Fixed
+- **Critical `llama_decode failed on prompt` Fix:** Added chunked `n_batch = 512` (`n_ubatch = 512`) prompt prefill in `llama_jni.cpp` so prompts longer than the batch size never overflow `llama_decode`, with cancellation checks inside the prefill loop and detailed error diagnostics (`rc`, `pos`, `chunk`, `total`, `ctx`).
+- **Crash-Proof UTF-8 Streaming:** Switched native JNI streaming from `NewStringUTF` to raw `jbyteArray` (`onTokenBytes` + `nativeGenerateBytes`) backed by `IncrementalUtf8Decoder` in Kotlin, preventing Android ART Modified UTF-8 crashes on split emojis/multi-byte BPE tokens.
+- Stopped emitting raw control tokens (`special = false`) and added clean stop-sequence trimming (`<|im_end|>`, `<end_of_turn>`, `<|eot_id|>`).
+- Replaced deprecated `LocalClipboardManager` with Android `ClipboardManager` (zero compiler warnings).
+
+### Added
+- **Skill 1 — Context Engineering (`ContextEngineer.kt`):** Clean ordered prompt packing (`System Prompt → Top-3 Relevant RAG Docs → Relevant Tool Schemas → Deduplicated History → Question`), omitting all 27 tool schemas on pure chat like `"hello"`. Toggleable in `[+]` (`Smart Auto Context`).
+- **Skill 8 — Real KV-Cache Prompt Caching:** Reuses longest common KV-cache prefix across turns via `llama_memory_seq_rm` (gracefully falling back on hybrid architectures), reporting `cached_tokens` and `prefill_tokens` in OpenTelemetry traces. Toggleable in `[+]` (`KV Prompt Cache`).
+- **Skill 9 — Optional LoRA `.gguf` Adapter Support:** Import and apply domain LoRA adapters with adjustable scale (`0.2..1.5`) directly inside **Models → Installed**.
+
 ## [1.0.4] - 2026-12-25
 
 ### Fixed

@@ -123,7 +123,8 @@ class AppContainer(val context: Context) {
         toolRegistry = toolRegistry,
         checkpointStore = checkpointStore,
         traceStore = traceStore,
-        controlsNode = controlsNode
+        controlsNode = controlsNode,
+        ragEngine = ragEngine
     )
     val multiAgentCoordinator = com.localagent.app.core.multiagent.MultiAgentCoordinator(graphEngine, traceStore)
     val tracingRecorder = TracingRecorder(traceStore)

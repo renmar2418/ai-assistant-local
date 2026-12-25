@@ -50,6 +50,8 @@ data class MainUiState(
     val llmConfig: LlmConfig = LlmConfig(providerType = ModelProviderType.MOCK, modelName = "mock-offline-agent"),
     val nativeBackendCompiled: Boolean = false,
     val loadedGgufPath: String = "",
+    val loadedLoraPath: String = "",
+    val loraScale: Float = 1.0f,
     val installedModels: List<LocalModelInfo> = emptyList(),
     val curatedModels: List<ModelCatalogEntry> = emptyList(),
     val hfSearchResults: List<HfModelSearchResult> = emptyList(),
@@ -113,6 +115,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             it.copy(
                 nativeBackendCompiled = LlamaCppBridge.isBackendCompiled(),
                 loadedGgufPath = LlamaCppBridge.loadedPath(),
+                loadedLoraPath = LlamaCppBridge.loadedLoraPath(),
                 installedModels = container.modelRegistryStore.listModels(),
                 curatedModels = container.modelHub.curatedCatalog(),
                 totalRamBytes = totalRam,
@@ -151,6 +154,55 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setExecutionStyle(style: ExecutionStyle) {
         _uiState.update { it.copy(policy = it.policy.copy(executionStyle = style)) }
+    }
+
+    fun toggleSmartContext() {
+        _uiState.update { it.copy(policy = it.policy.copy(smartContextEnabled = !it.policy.smartContextEnabled)) }
+    }
+
+    fun togglePromptCache() {
+        _uiState.update {
+            val next = !it.policy.promptCacheEnabled
+            container.currentLlmConfig = container.currentLlmConfig.copy(promptCacheEnabled = next)
+            it.copy(
+                policy = it.policy.copy(promptCacheEnabled = next),
+                llmConfig = it.llmConfig.copy(promptCacheEnabled = next)
+            )
+        }
+    }
+
+    fun setLoraScale(scale: Float) {
+        _uiState.update { it.copy(loraScale = scale) }
+    }
+
+    fun applyLoraFromUri(uri: Uri) {
+        viewModelScope.launch {
+            if (!LlamaCppBridge.isModelLoaded()) {
+                _uiState.update { it.copy(statusBanner = "Load a base .gguf model first before applying a LoRA adapter.") }
+                return@launch
+            }
+            val scale = _uiState.value.loraScale
+            container.modelHub.importLocalLora(uri)
+                .onSuccess { file ->
+                    val ok = withContext(Dispatchers.IO) { LlamaCppBridge.applyLora(file.absolutePath, scale) }
+                    _uiState.update {
+                        it.copy(
+                            loadedLoraPath = LlamaCppBridge.loadedLoraPath(),
+                            statusBanner = if (ok) "Applied LoRA ${file.name} (scale=${"%.2f".format(scale)})" else "Failed to apply LoRA (check base model compatibility)"
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(statusBanner = "LoRA import failed: ${err.message}") }
+                }
+        }
+    }
+
+    fun clearLora() {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { LlamaCppBridge.clearLora() }
+            _uiState.update { it.copy(loadedLoraPath = "", statusBanner = "LoRA adapter cleared") }
+        }
     }
 
     fun updatePolicy(transform: (PermissionPolicy) -> PermissionPolicy) {

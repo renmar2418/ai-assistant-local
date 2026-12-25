@@ -1,6 +1,8 @@
 #include <jni.h>
 #include <android/log.h>
+#include <algorithm>
 #include <atomic>
+#include <cstdio>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -17,15 +19,49 @@ namespace {
 std::mutex g_mutex;
 std::atomic<bool> g_cancel{false};
 std::string g_loaded_path;
+std::string g_lora_path;
+std::string g_last_cache_stats = "cached=0,prefill=0";
+
+jbyteArray to_jbytes(JNIEnv* env, const std::string& s) {
+    const jsize len = static_cast<jsize>(s.size());
+    jbyteArray arr = env->NewByteArray(len);
+    if (arr != nullptr && len > 0) {
+        env->SetByteArrayRegion(arr, 0, len, reinterpret_cast<const jbyte*>(s.data()));
+    }
+    return arr;
+}
 
 #if HAVE_LLAMA_CPP
 llama_model* g_model = nullptr;
 llama_context* g_ctx = nullptr;
 const llama_vocab* g_vocab = nullptr;
+llama_adapter_lora* g_lora = nullptr;
+std::vector<llama_token> g_cached_tokens;
 int g_n_ctx = 4096;
+int g_n_batch = 512;
 int g_n_threads = 4;
 
+void clear_kv_locked() {
+    if (g_ctx != nullptr) {
+        llama_memory_clear(llama_get_memory(g_ctx), true);
+    }
+    g_cached_tokens.clear();
+}
+
+void free_lora_locked() {
+    if (g_lora != nullptr) {
+        if (g_ctx != nullptr) {
+            llama_clear_adapter_lora(g_ctx);
+        }
+        llama_adapter_lora_free(g_lora);
+        g_lora = nullptr;
+    }
+    g_lora_path.clear();
+    clear_kv_locked();
+}
+
 void free_locked() {
+    free_lora_locked();
     if (g_ctx != nullptr) {
         llama_free(g_ctx);
         g_ctx = nullptr;
@@ -36,6 +72,12 @@ void free_locked() {
     }
     g_vocab = nullptr;
     g_loaded_path.clear();
+    g_last_cache_stats = "cached=0,prefill=0";
+}
+
+bool ends_with(const std::string& s, const std::string& suffix) {
+    return s.size() >= suffix.size() &&
+           s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
 }
 #endif
 } // namespace
@@ -65,6 +107,18 @@ JNIEXPORT jstring JNICALL
 Java_com_localagent_app_core_llm_LlamaCppBridge_nativeLoadedPath(JNIEnv* env, jobject) {
     std::lock_guard<std::mutex> lock(g_mutex);
     return env->NewStringUTF(g_loaded_path.c_str());
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_localagent_app_core_llm_LlamaCppBridge_nativeLoadedLoraPath(JNIEnv* env, jobject) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    return env->NewStringUTF(g_lora_path.c_str());
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_localagent_app_core_llm_LlamaCppBridge_nativeLastCacheStats(JNIEnv* env, jobject) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    return env->NewStringUTF(g_last_cache_stats.c_str());
 }
 
 JNIEXPORT jboolean JNICALL
@@ -98,14 +152,16 @@ Java_com_localagent_app_core_llm_LlamaCppBridge_nativeLoadModel(
     }
 
     g_vocab = llama_model_get_vocab(g_model);
-    g_n_ctx = nCtx > 256 ? nCtx : 2048;
+    g_n_ctx = nCtx > 512 ? nCtx : 2048;
+    g_n_batch = std::min(512, g_n_ctx);
     g_n_threads = nThreads > 0 ? nThreads : 4;
 
     llama_context_params cparams = llama_context_default_params();
     cparams.n_ctx = static_cast<uint32_t>(g_n_ctx);
+    cparams.n_batch = static_cast<uint32_t>(g_n_batch);
+    cparams.n_ubatch = static_cast<uint32_t>(g_n_batch);
     cparams.n_threads = g_n_threads;
     cparams.n_threads_batch = g_n_threads;
-    cparams.n_batch = 256;
 
     g_ctx = llama_init_from_model(g_model, cparams);
     if (!g_ctx) {
@@ -115,7 +171,8 @@ Java_com_localagent_app_core_llm_LlamaCppBridge_nativeLoadModel(
     }
 
     g_loaded_path = path;
-    LOGI("Loaded GGUF model: %s (ctx=%d, threads=%d)", path.c_str(), g_n_ctx, g_n_threads);
+    g_cached_tokens.clear();
+    LOGI("Loaded GGUF model: %s (ctx=%d, batch=%d, threads=%d)", path.c_str(), g_n_ctx, g_n_batch, g_n_threads);
     return JNI_TRUE;
 #else
     (void)env;
@@ -124,6 +181,60 @@ Java_com_localagent_app_core_llm_LlamaCppBridge_nativeLoadModel(
     (void)nThreads;
     LOGI("nativeLoadModel called but compiled without llama.cpp backend (HAVE_LLAMA_CPP=0)");
     return JNI_FALSE;
+#endif
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_localagent_app_core_llm_LlamaCppBridge_nativeApplyLora(
+    JNIEnv* env,
+    jobject,
+    jstring loraPath,
+    jfloat scale
+) {
+#if HAVE_LLAMA_CPP
+    const char* pathChars = env->GetStringUTFChars(loraPath, nullptr);
+    if (!pathChars) return JNI_FALSE;
+    std::string path(pathChars);
+    env->ReleaseStringUTFChars(loraPath, pathChars);
+
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (!g_model || !g_ctx) {
+        LOGE("Cannot apply LoRA: no base model loaded");
+        return JNI_FALSE;
+    }
+
+    free_lora_locked();
+    g_lora = llama_adapter_lora_init(g_model, path.c_str());
+    if (!g_lora) {
+        LOGE("Failed to init LoRA adapter: %s", path.c_str());
+        return JNI_FALSE;
+    }
+
+    float s = scale;
+    int rc = llama_set_adapters_lora(g_ctx, &g_lora, 1, &s);
+    if (rc != 0) {
+        LOGE("llama_set_adapters_lora failed rc=%d for %s", rc, path.c_str());
+        free_lora_locked();
+        return JNI_FALSE;
+    }
+
+    g_lora_path = path;
+    clear_kv_locked();
+    LOGI("Applied LoRA adapter: %s (scale=%.2f)", path.c_str(), scale);
+    return JNI_TRUE;
+#else
+    (void)env;
+    (void)loraPath;
+    (void)scale;
+    return JNI_FALSE;
+#endif
+}
+
+JNIEXPORT void JNICALL
+Java_com_localagent_app_core_llm_LlamaCppBridge_nativeClearLora(JNIEnv*, jobject) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+#if HAVE_LLAMA_CPP
+    free_lora_locked();
 #endif
 }
 
@@ -140,36 +251,35 @@ Java_com_localagent_app_core_llm_LlamaCppBridge_nativeCancel(JNIEnv*, jobject) {
     g_cancel.store(true);
 }
 
-JNIEXPORT jstring JNICALL
-Java_com_localagent_app_core_llm_LlamaCppBridge_nativeGenerate(
+JNIEXPORT jbyteArray JNICALL
+Java_com_localagent_app_core_llm_LlamaCppBridge_nativeGenerateBytes(
     JNIEnv* env,
     jobject,
     jstring prompt,
     jint maxTokens,
     jfloat temperature,
+    jboolean usePromptCache,
     jobject callback
 ) {
 #if HAVE_LLAMA_CPP
     std::lock_guard<std::mutex> lock(g_mutex);
     if (!g_model || !g_ctx || !g_vocab) {
-        return env->NewStringUTF("ERROR: No GGUF model is loaded.");
+        return to_jbytes(env, "ERROR: No GGUF model is loaded.");
     }
 
     g_cancel.store(false);
     const char* promptChars = env->GetStringUTFChars(prompt, nullptr);
-    if (!promptChars) return env->NewStringUTF("ERROR: Empty prompt.");
+    if (!promptChars) return to_jbytes(env, "ERROR: Empty prompt.");
     std::string promptStr(promptChars);
     env->ReleaseStringUTFChars(prompt, promptChars);
 
-    jmethodID onTokenMethod = nullptr;
+    jmethodID onTokenBytesMethod = nullptr;
     if (callback != nullptr) {
         jclass cbClass = env->GetObjectClass(callback);
-        onTokenMethod = env->GetMethodID(cbClass, "onToken", "(Ljava/lang/String;)V");
+        onTokenBytesMethod = env->GetMethodID(cbClass, "onTokenBytes", "([B)V");
     }
 
-    // Clear KV cache for clean stateless generation per request
-    llama_memory_clear(llama_get_memory(g_ctx), true);
-
+    // Tokenize prompt
     const int n_prompt_max = -llama_tokenize(
         g_vocab,
         promptStr.c_str(),
@@ -180,7 +290,7 @@ Java_com_localagent_app_core_llm_LlamaCppBridge_nativeGenerate(
         true
     );
     if (n_prompt_max <= 0) {
-        return env->NewStringUTF("ERROR: Failed to tokenize prompt.");
+        return to_jbytes(env, "ERROR: Failed to tokenize prompt.");
     }
 
     std::vector<llama_token> tokens(static_cast<size_t>(n_prompt_max));
@@ -193,22 +303,76 @@ Java_com_localagent_app_core_llm_LlamaCppBridge_nativeGenerate(
         true,
         true
     );
-    if (n_tokens < 0) {
-        return env->NewStringUTF("ERROR: Tokenization failed.");
+    if (n_tokens <= 0) {
+        return to_jbytes(env, "ERROR: Tokenization failed.");
     }
     tokens.resize(static_cast<size_t>(n_tokens));
 
-    // Truncate oldest tokens if prompt exceeds context window margin
-    const int max_prompt_tokens = g_n_ctx - 128;
-    if (static_cast<int>(tokens.size()) > max_prompt_tokens && max_prompt_tokens > 0) {
+    // Keep room for generated tokens inside context window
+    const int max_prompt_tokens = std::max(128, g_n_ctx - std::min(512, std::max(128, maxTokens)));
+    if (static_cast<int>(tokens.size()) > max_prompt_tokens) {
         tokens.erase(tokens.begin(), tokens.end() - max_prompt_tokens);
     }
+    n_tokens = static_cast<int>(tokens.size());
 
-    llama_batch batch = llama_batch_get_one(tokens.data(), static_cast<int32_t>(tokens.size()));
-    if (llama_decode(g_ctx, batch) != 0) {
-        return env->NewStringUTF("ERROR: llama_decode failed on prompt.");
+    // Prompt caching: reuse longest common KV-cache prefix across turns!
+    int common = 0;
+    llama_memory_t mem = llama_get_memory(g_ctx);
+    if (usePromptCache == JNI_TRUE && !g_cached_tokens.empty()) {
+        const size_t max_common = std::min(g_cached_tokens.size(), tokens.size());
+        while (common < static_cast<int>(max_common) &&
+               g_cached_tokens[static_cast<size_t>(common)] == tokens[static_cast<size_t>(common)]) {
+            ++common;
+        }
+        // Always decode at least 1 token so logits exist for sampling
+        if (common >= n_tokens) {
+            common = n_tokens - 1;
+        }
+        if (common > 0) {
+            if (!llama_memory_seq_rm(mem, 0, common, -1)) {
+                // Hybrid/recurrent models may not support partial KV trim -> clean reset
+                clear_kv_locked();
+                common = 0;
+            }
+        } else {
+            clear_kv_locked();
+        }
+    } else {
+        clear_kv_locked();
     }
 
+    const int prefill_count = n_tokens - common;
+    char statsBuf[96];
+    std::snprintf(statsBuf, sizeof(statsBuf), "cached=%d,prefill=%d", common, prefill_count);
+    g_last_cache_stats = statsBuf;
+    LOGI("Prefill starting: total=%d, cached=%d, prefill=%d, batch=%d", n_tokens, common, prefill_count, g_n_batch);
+
+    // Chunked prompt prefill respecting g_n_batch (fixes llama_decode failed on prompt!)
+    for (int pos = common; pos < n_tokens; pos += g_n_batch) {
+        if (g_cancel.load()) {
+            clear_kv_locked();
+            return to_jbytes(env, "");
+        }
+        const int chunk = std::min(g_n_batch, n_tokens - pos);
+        llama_batch batch = llama_batch_get_one(tokens.data() + pos, chunk);
+        const int rc = llama_decode(g_ctx, batch);
+        if (rc != 0) {
+            LOGE("llama_decode failed rc=%d pos=%d chunk=%d total=%d ctx=%d", rc, pos, chunk, n_tokens, g_n_ctx);
+            clear_kv_locked();
+            char errBuf[192];
+            std::snprintf(
+                errBuf, sizeof(errBuf),
+                "ERROR: llama_decode failed (rc=%d, pos=%d, chunk=%d, total=%d, ctx=%d).",
+                rc, pos, chunk, n_tokens, g_n_ctx
+            );
+            return to_jbytes(env, errBuf);
+        }
+    }
+
+    // Track cached tokens for next turn
+    g_cached_tokens = tokens;
+
+    // Sampler chain
     auto sparams = llama_sampler_chain_default_params();
     llama_sampler* smpl = llama_sampler_chain_init(sparams);
     llama_sampler_chain_add(smpl, llama_sampler_init_top_k(40));
@@ -216,38 +380,66 @@ Java_com_localagent_app_core_llm_LlamaCppBridge_nativeGenerate(
     llama_sampler_chain_add(smpl, llama_sampler_init_temp(temperature));
     llama_sampler_chain_add(smpl, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
 
+    const std::vector<std::string> stop_seqs = {
+        "<|im_end|>",
+        "<end_of_turn>",
+        "<|eot_id|>"
+    };
+
     std::string output;
     const int limit = maxTokens > 0 ? maxTokens : 512;
     char buf[256];
 
     for (int i = 0; i < limit; ++i) {
         if (g_cancel.load()) break;
+        if (static_cast<int>(g_cached_tokens.size()) >= g_n_ctx - 2) break;
+
         llama_token next = llama_sampler_sample(smpl, g_ctx, -1);
         if (llama_vocab_is_eog(g_vocab, next)) break;
 
-        int n = llama_token_to_piece(g_vocab, next, buf, sizeof(buf) - 1, 0, true);
+        // special=false avoids emitting raw control tags into user-facing text
+        int n = llama_token_to_piece(g_vocab, next, buf, sizeof(buf), 0, false);
         if (n > 0) {
-            buf[n] = '\0';
-            output.append(buf, static_cast<size_t>(n));
-            if (callback != nullptr && onTokenMethod != nullptr) {
-                jstring jPiece = env->NewStringUTF(buf);
-                env->CallVoidMethod(callback, onTokenMethod, jPiece);
-                env->DeleteLocalRef(jPiece);
+            std::string piece(buf, static_cast<size_t>(n));
+            output.append(piece);
+
+            bool hit_stop = false;
+            for (const auto& stop : stop_seqs) {
+                if (ends_with(output, stop)) {
+                    output.erase(output.size() - stop.size());
+                    hit_stop = true;
+                    break;
+                }
+            }
+            if (hit_stop) break;
+
+            if (callback != nullptr && onTokenBytesMethod != nullptr) {
+                jbyteArray jPiece = to_jbytes(env, piece);
+                if (jPiece != nullptr) {
+                    env->CallVoidMethod(callback, onTokenBytesMethod, jPiece);
+                    env->DeleteLocalRef(jPiece);
+                }
             }
         }
 
-        batch = llama_batch_get_one(&next, 1);
-        if (llama_decode(g_ctx, batch) != 0) break;
+        llama_batch batch = llama_batch_get_one(&next, 1);
+        const int rc = llama_decode(g_ctx, batch);
+        if (rc != 0) {
+            LOGE("llama_decode failed during generation rc=%d", rc);
+            break;
+        }
+        g_cached_tokens.push_back(next);
     }
 
     llama_sampler_free(smpl);
-    return env->NewStringUTF(output.c_str());
+    return to_jbytes(env, output);
 #else
     (void)prompt;
     (void)maxTokens;
     (void)temperature;
+    (void)usePromptCache;
     (void)callback;
-    return env->NewStringUTF("ERROR: Native llama.cpp backend is not compiled yet. Run scripts/setup-llama-cpp.ps1 and rebuild, or use OpenAI-compatible LAN / Mock provider.");
+    return to_jbytes(env, "ERROR: Native llama.cpp backend is not compiled yet. Use a Cloud Release APK or LAN/Mock provider.");
 #endif
 }
 

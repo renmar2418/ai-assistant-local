@@ -20,10 +20,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import android.content.ClipData
+import android.content.ClipboardManager
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalClipboardManager
-import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -43,7 +44,11 @@ fun ChatScreen(
 ) {
     val cs = MaterialTheme.colorScheme
     val ext = LocalAgentColors
-    val clipboard = LocalClipboardManager.current
+    val ctx = LocalContext.current
+    val copyToClipboard: (String) -> Unit = { text ->
+        val cm = ctx.getSystemService(ClipboardManager::class.java)
+        cm?.setPrimaryClip(ClipData.newPlainText("AI Assistant Local", text))
+    }
 
     var inputText by remember { mutableStateOf("") }
     var planExpanded by remember { mutableStateOf(false) }
@@ -239,7 +244,7 @@ fun ChatScreen(
                         content = msg.content,
                         label = msg.specialistRole?.label ?: activeModelShort,
                         isStreaming = false,
-                        onCopy = { text -> clipboard.setText(AnnotatedString(text)) }
+                        onCopy = copyToClipboard
                     )
                 }
             }
@@ -496,6 +501,27 @@ fun ChatScreen(
                     }
                 }
                 Text(state.policy.executionStyle.description, fontSize = 11.sp, color = cs.onSurfaceVariant)
+
+                Row(
+                    modifier = Modifier.fillMaxWidth().clickable { vm.toggleSmartContext() }.padding(vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Smart Auto Context", fontSize = 13.sp, color = cs.onSurface)
+                        Text("Omit unused tools & inject top-3 relevant RAG docs", fontSize = 11.sp, color = cs.onSurfaceVariant)
+                    }
+                    Switch(checked = state.policy.smartContextEnabled, onCheckedChange = { vm.toggleSmartContext() })
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth().clickable { vm.togglePromptCache() }.padding(vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("KV Prompt Cache", fontSize = 13.sp, color = cs.onSurface)
+                        Text("Reuse prompt prefix across turns for faster replies", fontSize = 11.sp, color = cs.onSurfaceVariant)
+                    }
+                    Switch(checked = state.policy.promptCacheEnabled, onCheckedChange = { vm.togglePromptCache() })
+                }
 
                 HorizontalDivider(color = ext.hairline)
 
