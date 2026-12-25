@@ -4,6 +4,11 @@ All notable changes to **AI Assistant Local** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and uses [Semantic Versioning](https://semver.org/).
 
+## [1.0.6] - 2026-12-25
+
+### Fixed
+- Replaced removed `llama_clear_adapter_lora(g_ctx)` with `llama_set_adapters_lora(g_ctx, nullptr, 0, nullptr)` for current upstream `ggml-org/llama.cpp` API compatibility (completes `v1.0.5` release cleanly).
+
 ## [1.0.5] - 2026-12-25
 
 ### Fixed

@@ -51,7 +51,7 @@ void clear_kv_locked() {
 void free_lora_locked() {
     if (g_lora != nullptr) {
         if (g_ctx != nullptr) {
-            llama_clear_adapter_lora(g_ctx);
+            llama_set_adapters_lora(g_ctx, nullptr, 0, nullptr);
         }
         llama_adapter_lora_free(g_lora);
         g_lora = nullptr;
