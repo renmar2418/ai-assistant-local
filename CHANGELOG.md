@@ -4,6 +4,21 @@ All notable changes to **AI Assistant Local** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and uses [Semantic Versioning](https://semver.org/).
 
+## [1.2.0] - 2026-12-25
+
+### Added
+- **Built-in Free Cloud Hub (`CloudProviderCatalog.kt`, `ModelsScreen.kt`):**
+  - 1-tap presets for **Google AI Studio (Gemini Free Tier)**, **Groq Cloud (300+ tok/s LPU)**, **OpenRouter (`:free` models)**, **Cerebras Cloud (1,500+ tok/s)**, **GitHub Models (free with GitHub PAT)**, and **Custom LAN / Ollama / LM Studio**.
+  - Added masked API key inputs, direct **"Get Free Key ↗"** browser links, curated tool-calling model quick chips, live `GET /models` fetcher (`Models` button), and a **Test** connection latency checker (`OpenAiCompatibleClient.kt`).
+- **Smart Auto-Failover Chain (`FailoverLlmClient.kt`):**
+  - Automatically rotates to the next configured free cloud provider when hitting **HTTP 429 (rate limit)**, **HTTP 5xx**, or network errors — surfacing a live status notice without splicing streamed tokens.
+  - Optional **Offline Local GGUF Fallback** automatically falls back to your loaded `.gguf` model when your phone has no internet connection.
+- **Full Persistence & Cloud Context Unlock (`AppContainer.kt`, `AgentGraphEngine.kt`):**
+  - Active engine config (`LlmConfig`) and every saved cloud provider profile + API key now persist across app restarts.
+  - Cloud mode automatically unlocks full **32K–128K context** and up to **4,096–8,192 max output tokens** (removing the local 2048-token cap while keeping local GGUF lean).
+- **Instant 1-Tap Cloud Switcher in Chatbox (`ChatScreen.kt`):**
+  - All configured Free Cloud presets now appear directly inside the composer's **`[✦ Model ▾]`** sheet for instant switching between cloud APIs and local `.gguf` models.
+
 ## [1.1.0] - 2026-12-25
 
 ### Added

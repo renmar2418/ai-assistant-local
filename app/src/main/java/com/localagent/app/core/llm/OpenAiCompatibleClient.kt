@@ -83,9 +83,7 @@ class OpenAiCompatibleClient(
         val reqBuilder = Request.Builder()
             .url(endpoint)
             .post(buildRequestBody(request, stream = false).toRequestBody(jsonMediaType))
-        if (cfg.apiKey.isNotBlank()) {
-            reqBuilder.header("Authorization", "Bearer ${cfg.apiKey}")
-        }
+        applyCommonHeaders(reqBuilder, cfg.baseUrl, cfg.apiKey)
 
         httpClient.newCall(reqBuilder.build()).execute().use { resp ->
             val rawBody = resp.body?.string().orEmpty()
@@ -106,9 +104,7 @@ class OpenAiCompatibleClient(
             .url(endpoint)
             .header("Accept", "text/event-stream")
             .post(buildRequestBody(request, stream = true).toRequestBody(jsonMediaType))
-        if (cfg.apiKey.isNotBlank()) {
-            reqBuilder.header("Authorization", "Bearer ${cfg.apiKey}")
-        }
+        applyCommonHeaders(reqBuilder, cfg.baseUrl, cfg.apiKey)
 
         withContext(Dispatchers.IO) {
             httpClient.newCall(reqBuilder.build()).execute().use { resp ->
@@ -292,6 +288,63 @@ class OpenAiCompatibleClient(
             latencyMs = System.currentTimeMillis() - start,
             providerName = "openai-compat (${request.config.modelName})"
         )
+    }
+
+    private fun applyCommonHeaders(builder: Request.Builder, baseUrl: String, apiKey: String) {
+        if (apiKey.isNotBlank()) {
+            builder.header("Authorization", "Bearer ${apiKey.trim()}")
+        }
+        if (baseUrl.contains("openrouter.ai", ignoreCase = true)) {
+            builder.header("HTTP-Referer", "https://github.com/renmar2418/ai-assistant-local")
+            builder.header("X-Title", "AI Assistant Local")
+        }
+    }
+
+    /**
+     * Fetches live model IDs from any OpenAI-compatible `GET /models` endpoint (Gemini, Groq, OpenRouter, Cerebras, Ollama).
+     */
+    suspend fun fetchAvailableModels(baseUrl: String, apiKey: String): Result<List<String>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val endpoint = baseUrl.trimEnd('/') + "/models"
+            val reqBuilder = Request.Builder().url(endpoint).get()
+            applyCommonHeaders(reqBuilder, baseUrl, apiKey)
+            httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    error("HTTP ${resp.code}: ${raw.take(220)}")
+                }
+                val root = json.parseToJsonElement(raw).jsonObject
+                val dataArr = root["data"]?.jsonArray ?: root["models"]?.jsonArray ?: JsonArray(emptyList())
+                dataArr.mapNotNull { elem ->
+                    elem.jsonObject["id"]?.jsonPrimitive?.contentOrNull?.removePrefix("models/")
+                }.distinct().sorted()
+            }
+        }
+    }
+
+    /**
+     * Verifies a cloud endpoint & API key with a quick ping, returning latency in ms and model count or reply snippet.
+     */
+    suspend fun testEndpoint(baseUrl: String, apiKey: String, modelName: String): Result<String> = withContext(Dispatchers.IO) {
+        val start = System.currentTimeMillis()
+        runCatching {
+            val resp = generate(
+                LlmRequest(
+                    messages = listOf(com.localagent.app.core.model.ChatMessage("ping", ChatRole.USER, "Reply with OK")),
+                    config = LlmConfig(
+                        providerType = ModelProviderType.OPENAI_COMPATIBLE,
+                        baseUrl = baseUrl.trim(),
+                        apiKey = apiKey.trim(),
+                        modelName = modelName.trim(),
+                        maxTokens = 16,
+                        temperature = 0f,
+                        contextLength = 4096
+                    )
+                )
+            )
+            val ms = System.currentTimeMillis() - start
+            "Connected to ${modelName.trim()} in ${ms}ms (${resp.content.take(32).ifBlank { "OK" }})"
+        }
     }
 
     private class ToolCallAccumulator {

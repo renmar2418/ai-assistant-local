@@ -8,6 +8,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 
+@kotlinx.serialization.Serializable
 data class LlmConfig(
     val providerType: ModelProviderType = ModelProviderType.MOCK,
     val baseUrl: String = "http://127.0.0.1:11434/v1",
@@ -19,7 +20,10 @@ data class LlmConfig(
     val threads: Int = 4,
     val prefillThreads: Int = 6,
     val performancePreset: PerformancePreset = PerformancePreset.BALANCED,
-    val promptCacheEnabled: Boolean = true
+    val promptCacheEnabled: Boolean = true,
+    val activeCloudPresetId: String = "",
+    val autoFailoverEnabled: Boolean = true,
+    val offlineLocalFallbackEnabled: Boolean = true
 )
 
 data class LlmRequest(

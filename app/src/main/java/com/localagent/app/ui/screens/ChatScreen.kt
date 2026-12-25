@@ -33,6 +33,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.localagent.app.core.llm.CloudProviderCatalog
 import com.localagent.app.core.model.*
 import com.localagent.app.ui.AppTab
 import com.localagent.app.ui.MainUiState
@@ -697,8 +698,14 @@ fun ChatScreen(
         }
     }
 
-    // [✦ Model ▾] Instant Model Switcher Sheet
+    // [✦ Model ▾] Instant Model Switcher Sheet (Free Cloud Presets + Local GGUF + Providers)
     if (showModelSheet) {
+        val readyCloudProfiles = remember(state.cloudProfiles) {
+            state.cloudProfiles.filter { p ->
+                val preset = CloudProviderCatalog.byId(p.presetId)
+                p.isReady(preset?.requiresApiKey ?: true)
+            }
+        }
         ModalBottomSheet(
             onDismissRequest = { showModelSheet = false },
             containerColor = cs.surface
@@ -710,25 +717,98 @@ fun ChatScreen(
                     .padding(bottom = 28.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Text("Switch Model", style = MaterialTheme.typography.titleMedium, color = cs.onSurface)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Switch Model", style = MaterialTheme.typography.titleMedium, color = cs.onSurface, modifier = Modifier.weight(1f))
+                    TextButton(
+                        onClick = {
+                            showModelSheet = false
+                            onNavigateTab(AppTab.MODELS)
+                        },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                    ) {
+                        Text("Configure Cloud", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
 
-                ModelProviderType.entries.forEach { p ->
-                    val selected = state.llmConfig.providerType == p
+                // 1-tap Free Cloud Presets
+                Text("Free Cloud APIs (Fast)", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = cs.onSurfaceVariant)
+                if (readyCloudProfiles.isNotEmpty()) {
+                    readyCloudProfiles.forEach { prof ->
+                        val isActive = state.llmConfig.providerType == ModelProviderType.OPENAI_COMPATIBLE &&
+                            state.llmConfig.activeCloudPresetId == prof.presetId
+                        Surface(
+                            color = if (isActive) ext.success.copy(alpha = 0.13f) else cs.surfaceVariant.copy(alpha = 0.45f),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .border(1.dp, if (isActive) ext.success else ext.hairline, RoundedCornerShape(12.dp))
+                                .clickable {
+                                    vm.activateCloudProfile(prof)
+                                    showModelSheet = false
+                                }
+                        ) {
+                            Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Icon(Icons.Default.Cloud, contentDescription = null, tint = if (isActive) ext.success else cs.primary, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(10.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(prof.displayName, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = cs.onSurface)
+                                    Text(prof.modelName, fontSize = 11.sp, color = cs.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                                if (isActive) {
+                                    Text("Active", fontSize = 11.sp, color = ext.success, fontWeight = FontWeight.Bold)
+                                } else {
+                                    Text("Use", fontSize = 11.sp, color = cs.primary, fontWeight = FontWeight.SemiBold)
+                                }
+                            }
+                        }
+                    }
+                } else {
                     Surface(
-                        color = if (selected) cs.primaryContainer.copy(alpha = 0.65f) else cs.surfaceVariant.copy(alpha = 0.45f),
+                        color = cs.primaryContainer.copy(alpha = 0.35f),
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .border(1.dp, if (selected) cs.primary else ext.hairline, RoundedCornerShape(12.dp))
+                            .border(0.75.dp, cs.primary.copy(alpha = 0.4f), RoundedCornerShape(12.dp))
                             .clickable {
-                                vm.updateLlmConfig(state.llmConfig.copy(providerType = p))
                                 showModelSheet = false
+                                onNavigateTab(AppTab.MODELS)
                             }
                     ) {
                         Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Text(p.label, fontSize = 13.sp, fontWeight = FontWeight.Medium, color = cs.onSurface, modifier = Modifier.weight(1f))
-                            if (selected) Icon(Icons.Default.Check, contentDescription = null, tint = cs.primary, modifier = Modifier.size(18.dp))
+                            Icon(Icons.Default.Bolt, contentDescription = null, tint = cs.primary, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(10.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Add a Free Cloud API (Gemini, Groq, OpenRouter)", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = cs.onSurface)
+                                Text("Get 100–1,500 tok/s speed instead of slow phone CPU inference.", fontSize = 11.sp, color = cs.onSurfaceVariant)
+                            }
+                            Icon(Icons.Default.ChevronRight, contentDescription = null, tint = cs.primary, modifier = Modifier.size(18.dp))
                         }
+                    }
+                }
+
+                HorizontalDivider(color = ext.hairline)
+                Text("Engine Mode", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = cs.onSurfaceVariant)
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    ModelProviderType.entries.forEach { p ->
+                        val selected = state.llmConfig.providerType == p
+                        FilterChip(
+                            selected = selected,
+                            onClick = {
+                                vm.updateLlmConfig(state.llmConfig.copy(providerType = p))
+                                showModelSheet = false
+                            },
+                            label = {
+                                Text(
+                                    when (p) {
+                                        ModelProviderType.LOCAL_GGUF -> "GGUF"
+                                        ModelProviderType.OPENAI_COMPATIBLE -> "Cloud/LAN"
+                                        ModelProviderType.MOCK -> "Mock"
+                                    },
+                                    fontSize = 11.5.sp
+                                )
+                            },
+                            modifier = Modifier.weight(1f)
+                        )
                     }
                 }
 

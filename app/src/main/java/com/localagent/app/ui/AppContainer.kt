@@ -15,14 +15,18 @@ import com.localagent.app.core.model.ModelProviderType
 import com.localagent.app.core.rag.HybridRagEngine
 import com.localagent.app.core.storage.*
 import com.localagent.app.core.tools.*
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import java.io.File
 
 /**
- * Clean manual DI container wiring all 10 roadmap layers without code-generation overhead.
+ * Clean manual DI container wiring all 10 roadmap layers + Dual-Tier Harness + Free Cloud Hub.
  */
 class AppContainer(val context: Context) {
     private val dbHelper = LocalAgentDbHelper(context)
     private val githubPrefs = context.getSharedPreferences("local_agent_github", Context.MODE_PRIVATE)
+    private val llmPrefs = context.getSharedPreferences("local_agent_llm_prefs", Context.MODE_PRIVATE)
+    private val prefsJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     val workspaceDir = File(context.filesDir, "workspace").apply { mkdirs() }
     val modelsDir = File(context.filesDir, "models").apply { mkdirs() }
     val tracesDir = File(context.filesDir, "traces").apply { mkdirs() }
@@ -105,23 +109,123 @@ class AppContainer(val context: Context) {
     val cpuTopology: CpuTopology = DevicePerfTuner.detectAndroidCpuTopology()
 
     @Volatile
-    var currentLlmConfig: LlmConfig = LlmConfig(
-        providerType = ModelProviderType.MOCK,
-        modelName = "mock-offline-agent",
-        maxTokens = PerformancePreset.BALANCED.maxTokens,
-        contextLength = PerformancePreset.BALANCED.contextLength,
-        threads = cpuTopology.recommendedDecodeThreads,
-        prefillThreads = cpuTopology.recommendedPrefillThreads,
-        performancePreset = PerformancePreset.BALANCED
-    )
+    var onFailoverNotice: ((String) -> Unit)? = null
+
+    @Volatile
+    var currentLlmConfig: LlmConfig = loadPersistedLlmConfig()
+
+    fun loadPersistedLlmConfig(): LlmConfig {
+        val raw = llmPrefs.getString("active_llm_config", null)
+        if (!raw.isNullOrBlank()) {
+            runCatching { prefsJson.decodeFromString<LlmConfig>(raw) }.getOrNull()?.let { saved ->
+                return saved
+            }
+        }
+        return LlmConfig(
+            providerType = ModelProviderType.MOCK,
+            modelName = "mock-offline-agent",
+            maxTokens = PerformancePreset.BALANCED.maxTokens,
+            contextLength = PerformancePreset.BALANCED.contextLength,
+            threads = cpuTopology.recommendedDecodeThreads,
+            prefillThreads = cpuTopology.recommendedPrefillThreads,
+            performancePreset = PerformancePreset.BALANCED
+        )
+    }
+
+    fun persistLlmConfig(config: LlmConfig) {
+        currentLlmConfig = config
+        runCatching {
+            llmPrefs.edit().putString("active_llm_config", prefsJson.encodeToString(config)).apply()
+        }
+    }
+
+    fun listSavedCloudProfiles(): List<SavedCloudProfile> {
+        val raw = llmPrefs.getString("cloud_profiles", null)
+        val savedMap = if (!raw.isNullOrBlank()) {
+            runCatching { prefsJson.decodeFromString<List<SavedCloudProfile>>(raw) }
+                .getOrDefault(emptyList())
+                .associateBy { it.presetId }
+        } else emptyMap()
+
+        val githubPat = getGitHubPat().orEmpty()
+        return CloudProviderCatalog.presets.map { preset ->
+            val existing = savedMap[preset.id]
+            if (existing != null) {
+                if (preset.id == "github" && existing.apiKey.isBlank() && githubPat.isNotBlank()) {
+                    existing.copy(apiKey = githubPat)
+                } else existing
+            } else {
+                val defaultKey = if (preset.id == "github") githubPat else ""
+                CloudProviderCatalog.defaultProfileFor(preset, fallbackApiKey = defaultKey)
+            }
+        }
+    }
+
+    fun saveCloudProfile(profile: SavedCloudProfile) {
+        val updated = listSavedCloudProfiles().map {
+            if (it.presetId == profile.presetId) profile else it
+        }
+        runCatching {
+            llmPrefs.edit().putString("cloud_profiles", prefsJson.encodeToString(updated)).apply()
+        }
+    }
+
+    fun buildFailoverCandidates(activeConfig: LlmConfig): List<FailoverCandidate> {
+        val list = mutableListOf<FailoverCandidate>()
+        for (profile in listSavedCloudProfiles()) {
+            val preset = CloudProviderCatalog.byId(profile.presetId)
+            val requiresKey = preset?.requiresApiKey ?: true
+            if (!profile.enabledForFailover || !profile.isReady(requiresKey)) continue
+            // Skip custom localhost unless explicitly chosen as primary
+            if (profile.presetId == "custom" && profile.baseUrl.contains("127.0.0.1")) continue
+            list.add(
+                FailoverCandidate(
+                    id = profile.presetId,
+                    label = "${preset?.shortName ?: profile.displayName} (${profile.modelName})",
+                    client = openAiCompatibleClient,
+                    config = activeConfig.copy(
+                        providerType = ModelProviderType.OPENAI_COMPATIBLE,
+                        baseUrl = profile.baseUrl,
+                        apiKey = profile.apiKey,
+                        modelName = profile.modelName,
+                        contextLength = profile.contextLength,
+                        maxTokens = profile.maxTokens,
+                        activeCloudPresetId = profile.presetId
+                    )
+                )
+            )
+        }
+        if (activeConfig.offlineLocalFallbackEnabled && LlamaCppBridge.isModelLoaded()) {
+            val localName = LlamaCppBridge.loadedPath().substringAfterLast('/').ifBlank { "Local GGUF" }
+            list.add(
+                FailoverCandidate(
+                    id = "local_gguf",
+                    label = "Offline GGUF ($localName)",
+                    client = llamaCppClient,
+                    config = activeConfig.copy(
+                        providerType = ModelProviderType.LOCAL_GGUF,
+                        modelName = localName,
+                        contextLength = activeConfig.performancePreset.contextLength,
+                        maxTokens = activeConfig.performancePreset.maxTokens
+                    )
+                )
+            )
+        }
+        return list
+    }
 
     fun activeLlmClient(): LlmClient {
-        val raw = when (currentLlmConfig.providerType) {
-            ModelProviderType.LOCAL_GGUF -> llamaCppClient
-            ModelProviderType.OPENAI_COMPATIBLE -> openAiCompatibleClient
-            ModelProviderType.MOCK -> mockLlmClient
+        val cfg = currentLlmConfig
+        return when (cfg.providerType) {
+            ModelProviderType.LOCAL_GGUF -> RetryingLlmClient(llamaCppClient, maxRetries = 1)
+            ModelProviderType.OPENAI_COMPATIBLE -> FailoverLlmClient(
+                primaryClient = openAiCompatibleClient,
+                fallbackCandidatesProvider = { buildFailoverCandidates(currentLlmConfig) },
+                autoFailoverEnabled = { currentLlmConfig.autoFailoverEnabled },
+                onFailoverNotice = { msg -> onFailoverNotice?.invoke(msg) }
+            )
+            ModelProviderType.MOCK -> RetryingLlmClient(mockLlmClient, maxRetries = 1)
         }
-        return RetryingLlmClient(raw, maxRetries = 2)
     }
 
     val controlsNode = ControlsNode(toolRegistry, fileAccessManager)

@@ -2,6 +2,7 @@ package com.localagent.app.core.llm
 
 import java.io.File
 
+@kotlinx.serialization.Serializable
 enum class PerformancePreset(
     val label: String,
     val contextLength: Int,

@@ -247,11 +247,16 @@ class AgentGraphEngine(
                         ragBlock = ragPack.block
                     )
                     val reqMessages = listOf(ChatMessage("sys-agent", ChatRole.SYSTEM, systemPrompt)) + dedupHistory
+                    val effectiveMaxTokens = if (llmConfig.providerType == ModelProviderType.OPENAI_COMPATIBLE) {
+                        llmConfig.maxTokens.coerceAtLeast(512)
+                    } else {
+                        minOf(llmConfig.maxTokens, state.policy.tokenBudget / 2)
+                    }
                     val req = LlmRequest(
                         messages = reqMessages,
                         tools = selectedTools,
                         config = llmConfig.copy(
-                            maxTokens = minOf(llmConfig.maxTokens, state.policy.tokenBudget / 2),
+                            maxTokens = effectiveMaxTokens,
                             promptCacheEnabled = state.policy.promptCacheEnabled
                         )
                     )

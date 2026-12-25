@@ -4,9 +4,13 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
@@ -14,12 +18,16 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.localagent.app.core.llm.CloudProviderCatalog
 import com.localagent.app.core.llm.PerformancePreset
+import com.localagent.app.core.llm.SavedCloudProfile
 import com.localagent.app.core.model.ModelProviderType
 import com.localagent.app.ui.MainUiState
 import com.localagent.app.ui.MainViewModel
@@ -30,15 +38,29 @@ fun ModelsScreen(state: MainUiState, vm: MainViewModel) {
     val cs = MaterialTheme.colorScheme
     val ext = LocalAgentColors
 
-    var selectedTab by remember { mutableIntStateOf(if (state.installedModels.isNotEmpty()) 0 else 1) }
+    var selectedTab by remember { mutableIntStateOf(if (state.llmConfig.providerType == ModelProviderType.OPENAI_COMPATIBLE) 2 else if (state.installedModels.isNotEmpty()) 0 else 1) }
     var hfQuery by remember { mutableStateOf("qwen2.5") }
     var hfTokenInput by remember { mutableStateOf("") }
     var showDirectUrlDialog by remember { mutableStateOf(false) }
     var customUrl by remember { mutableStateOf("") }
     var customName by remember { mutableStateOf("custom-model.gguf") }
-    var apiBaseUrl by remember(state.llmConfig.baseUrl) { mutableStateOf(state.llmConfig.baseUrl) }
-    var apiModel by remember(state.llmConfig.modelName) { mutableStateOf(state.llmConfig.modelName) }
-    var apiKey by remember(state.llmConfig.apiKey) { mutableStateOf(state.llmConfig.apiKey) }
+    var selectedPresetId by remember(state.llmConfig.activeCloudPresetId) {
+        mutableStateOf(state.llmConfig.activeCloudPresetId.ifBlank { "gemini" })
+    }
+    val selectedPreset = remember(selectedPresetId) {
+        CloudProviderCatalog.byId(selectedPresetId) ?: CloudProviderCatalog.presets.first()
+    }
+    val savedForSelected = remember(selectedPresetId, state.cloudProfiles) {
+        state.cloudProfiles.firstOrNull { it.presetId == selectedPresetId }
+            ?: CloudProviderCatalog.defaultProfileFor(selectedPreset)
+    }
+    var apiBaseUrl by remember(selectedPresetId, savedForSelected.baseUrl) { mutableStateOf(savedForSelected.baseUrl) }
+    var apiModel by remember(selectedPresetId, savedForSelected.modelName) { mutableStateOf(savedForSelected.modelName) }
+    var apiKey by remember(selectedPresetId, savedForSelected.apiKey) { mutableStateOf(savedForSelected.apiKey) }
+    var showApiKey by remember { mutableStateOf(false) }
+    var enableProfileFailover by remember(selectedPresetId, savedForSelected.enabledForFailover) {
+        mutableStateOf(savedForSelected.enabledForFailover)
+    }
 
     val ggufPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) vm.importLocalGguf(uri)
@@ -469,21 +491,273 @@ fun ModelsScreen(state: MainUiState, vm: MainViewModel) {
                     }
                 }
 
-                // --- PROVIDERS TAB ---
+                // --- PROVIDERS TAB (Free Cloud Hub + Smart Auto-Failover + Tuning) ---
                 2 -> {
                     item {
-                        Card(colors = CardDefaults.cardColors(containerColor = cs.surface), modifier = Modifier.fillMaxWidth().border(0.75.dp, ext.hairline, RoundedCornerShape(14.dp))) {
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = cs.surface),
+                            modifier = Modifier.fillMaxWidth().border(0.75.dp, ext.hairline, RoundedCornerShape(14.dp))
+                        ) {
+                            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text("Free Cloud Hub (Fast API)", style = MaterialTheme.typography.titleMedium, color = cs.onSurface)
+                                        Text(
+                                            "Run 100–1,500 tok/s frontier models on your phone with a free API key.",
+                                            fontSize = 11.5.sp,
+                                            color = cs.onSurfaceVariant
+                                        )
+                                    }
+                                    Surface(
+                                        color = ext.success.copy(alpha = 0.14f),
+                                        shape = RoundedCornerShape(10.dp)
+                                    ) {
+                                        val readyCount = state.cloudProfiles.count { p ->
+                                            val pr = CloudProviderCatalog.byId(p.presetId)
+                                            p.isReady(pr?.requiresApiKey ?: true)
+                                        }
+                                        Text(
+                                            "$readyCount Ready",
+                                            fontSize = 10.5.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = ext.success,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                        )
+                                    }
+                                }
+
+                                // Horizontal 1-tap preset selector chips
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    CloudProviderCatalog.presets.forEach { preset ->
+                                        val prof = state.cloudProfiles.firstOrNull { it.presetId == preset.id }
+                                        val isReady = prof?.isReady(preset.requiresApiKey) == true
+                                        val isSelected = selectedPresetId == preset.id
+                                        val isActive = state.llmConfig.providerType == ModelProviderType.OPENAI_COMPATIBLE &&
+                                            state.llmConfig.activeCloudPresetId == preset.id
+                                        FilterChip(
+                                            selected = isSelected,
+                                            onClick = { selectedPresetId = preset.id },
+                                            label = {
+                                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                                    if (isReady) {
+                                                        Box(
+                                                            modifier = Modifier.size(6.dp).clip(CircleShape)
+                                                                .background(if (isActive) ext.success else cs.primary)
+                                                        )
+                                                    }
+                                                    Text(preset.shortName, fontSize = 12.sp)
+                                                }
+                                            }
+                                        )
+                                    }
+                                }
+
+                                // Selected Preset Header + Get Free Key link
+                                Surface(
+                                    color = cs.surfaceVariant.copy(alpha = 0.45f),
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(selectedPreset.displayName, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = cs.onSurface)
+                                                Text(selectedPreset.badge, fontSize = 11.sp, color = ext.success, fontWeight = FontWeight.Medium)
+                                            }
+                                            if (selectedPreset.keySignupUrl.isNotBlank()) {
+                                                TextButton(
+                                                    onClick = { vm.openExternalUrl(selectedPreset.keySignupUrl) },
+                                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                                ) {
+                                                    Text("Get Free Key", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+                                                    Spacer(Modifier.width(3.dp))
+                                                    Icon(Icons.Default.ArrowOutward, contentDescription = null, modifier = Modifier.size(13.dp))
+                                                }
+                                            }
+                                        }
+                                        if (selectedPreset.notes.isNotBlank()) {
+                                            Text(selectedPreset.notes, fontSize = 11.sp, color = cs.onSurfaceVariant)
+                                        }
+                                    }
+                                }
+
+                                OutlinedTextField(
+                                    value = apiKey,
+                                    onValueChange = { apiKey = it },
+                                    label = {
+                                        Text(
+                                            if (selectedPreset.requiresApiKey) "${selectedPreset.shortName} Free API Key"
+                                            else "API Key (optional for LAN)"
+                                        )
+                                    },
+                                    singleLine = true,
+                                    visualTransformation = if (showApiKey) VisualTransformation.None else PasswordVisualTransformation(),
+                                    trailingIcon = {
+                                        IconButton(onClick = { showApiKey = !showApiKey }) {
+                                            Icon(
+                                                if (showApiKey) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                                contentDescription = "Toggle key visibility",
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                    },
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+
+                                OutlinedTextField(
+                                    value = apiModel,
+                                    onValueChange = { apiModel = it },
+                                    label = { Text("Model ID") },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+
+                                // Curated + Live-fetched quick model chips
+                                val modelSuggestions = remember(selectedPresetId, state.fetchedCloudModels) {
+                                    val live = state.fetchedCloudModels[selectedPresetId].orEmpty()
+                                    (selectedPreset.suggestedModels + live).distinct().take(18)
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    modelSuggestions.forEach { mId ->
+                                        AssistChip(
+                                            onClick = { apiModel = mId },
+                                            label = {
+                                                Text(
+                                                    mId.substringAfterLast('/'),
+                                                    fontSize = 11.sp,
+                                                    color = if (apiModel == mId) cs.primary else cs.onSurfaceVariant
+                                                )
+                                            }
+                                        )
+                                    }
+                                }
+
+                                OutlinedTextField(
+                                    value = apiBaseUrl,
+                                    onValueChange = { apiBaseUrl = it },
+                                    label = { Text("Base URL") },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().clickable { enableProfileFailover = !enableProfileFailover },
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text("Include in Auto-Failover Pool", fontSize = 12.sp, color = cs.onSurface, modifier = Modifier.weight(1f))
+                                    Switch(checked = enableProfileFailover, onCheckedChange = { enableProfileFailover = it })
+                                }
+
+                                // Action buttons: Save & Activate | Test | Fetch /models
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Button(
+                                        onClick = {
+                                            vm.saveCloudProfile(
+                                                SavedCloudProfile(
+                                                    presetId = selectedPreset.id,
+                                                    displayName = selectedPreset.displayName,
+                                                    baseUrl = apiBaseUrl.trim(),
+                                                    modelName = apiModel.trim(),
+                                                    apiKey = apiKey.trim(),
+                                                    contextLength = selectedPreset.defaultContextLength,
+                                                    maxTokens = selectedPreset.defaultMaxTokens,
+                                                    enabledForFailover = enableProfileFailover
+                                                ),
+                                                activate = true
+                                            )
+                                        },
+                                        shape = RoundedCornerShape(12.dp),
+                                        modifier = Modifier.weight(1.3f)
+                                    ) {
+                                        Text("Save & Use", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                    }
+                                    OutlinedButton(
+                                        onClick = { vm.testCloudConnection(selectedPreset.id, apiBaseUrl, apiKey, apiModel) },
+                                        enabled = state.testingCloudPresetId == null,
+                                        shape = RoundedCornerShape(12.dp),
+                                        modifier = Modifier.weight(0.85f)
+                                    ) {
+                                        if (state.testingCloudPresetId == selectedPreset.id) {
+                                            CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                                        } else {
+                                            Text("Test", fontSize = 12.sp)
+                                        }
+                                    }
+                                    OutlinedButton(
+                                        onClick = { vm.fetchCloudModels(selectedPreset.id, apiBaseUrl, apiKey) },
+                                        enabled = state.fetchingCloudModelsFor == null,
+                                        shape = RoundedCornerShape(12.dp),
+                                        modifier = Modifier.weight(0.95f)
+                                    ) {
+                                        if (state.fetchingCloudModelsFor == selectedPreset.id) {
+                                            CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                                        } else {
+                                            Text("Models", fontSize = 12.sp)
+                                        }
+                                    }
+                                }
+
+                                state.cloudTestStatus?.let { status ->
+                                    val isOk = status.startsWith("OK:") || status.startsWith("Loaded")
+                                    Text(
+                                        status,
+                                        fontSize = 11.5.sp,
+                                        color = if (isOk) ext.success else ext.danger
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // Smart Auto-Failover & Active Engine Mode Card
+                    item {
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = cs.surface),
+                            modifier = Modifier.fillMaxWidth().border(0.75.dp, ext.hairline, RoundedCornerShape(14.dp))
+                        ) {
                             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Text("Active Inference Provider", style = MaterialTheme.typography.titleMedium, color = cs.onSurface)
+                                Text("Smart Auto-Failover & Engine", style = MaterialTheme.typography.titleMedium, color = cs.onSurface)
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().clickable { vm.toggleAutoFailover() },
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text("Auto-Failover on 429 / 5xx", fontSize = 13.sp, color = cs.onSurface)
+                                        Text("Rotate automatically to your next configured free cloud API when rate-limited.", fontSize = 11.sp, color = cs.onSurfaceVariant)
+                                    }
+                                    Switch(checked = state.llmConfig.autoFailoverEnabled, onCheckedChange = { vm.toggleAutoFailover() })
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().clickable { vm.toggleOfflineLocalFallback() },
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text("Offline Local GGUF Fallback", fontSize = 13.sp, color = cs.onSurface)
+                                        Text("Fall back to a loaded .gguf model automatically when the phone is offline.", fontSize = 11.sp, color = cs.onSurfaceVariant)
+                                    }
+                                    Switch(checked = state.llmConfig.offlineLocalFallbackEnabled, onCheckedChange = { vm.toggleOfflineLocalFallback() })
+                                }
+
+                                HorizontalDivider(color = ext.hairline)
+                                Text("Inference Engine Mode", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = cs.onSurfaceVariant)
                                 ModelProviderType.entries.forEach { pType ->
                                     val selected = state.llmConfig.providerType == pType
                                     Surface(
                                         color = if (selected) cs.primaryContainer.copy(alpha = 0.6f) else cs.surfaceVariant.copy(alpha = 0.4f),
                                         shape = RoundedCornerShape(12.dp),
-                                        modifier = Modifier.fillMaxWidth().border(1.dp, if (selected) cs.primary else ext.hairline, RoundedCornerShape(12.dp))
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .border(1.dp, if (selected) cs.primary else ext.hairline, RoundedCornerShape(12.dp))
+                                            .clickable { vm.updateLlmConfig(state.llmConfig.copy(providerType = pType)) }
                                     ) {
                                         Row(
-                                            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+                                            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
                                             verticalAlignment = Alignment.CenterVertically
                                         ) {
                                             RadioButton(selected = selected, onClick = { vm.updateLlmConfig(state.llmConfig.copy(providerType = pType)) })
@@ -491,14 +765,6 @@ fun ModelsScreen(state: MainUiState, vm: MainViewModel) {
                                             Text(pType.label, fontSize = 13.sp, color = cs.onSurface, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal)
                                         }
                                     }
-                                }
-                                if (state.llmConfig.providerType == ModelProviderType.OPENAI_COMPATIBLE) {
-                                    OutlinedTextField(value = apiBaseUrl, onValueChange = { apiBaseUrl = it }, label = { Text("Base URL (Ollama/LM Studio/API)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                                    OutlinedTextField(value = apiModel, onValueChange = { apiModel = it }, label = { Text("Model Name") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                                    OutlinedTextField(value = apiKey, onValueChange = { apiKey = it }, label = { Text("API Key (optional for LAN)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                                    Button(onClick = {
-                                        vm.updateLlmConfig(state.llmConfig.copy(baseUrl = apiBaseUrl, modelName = apiModel, apiKey = apiKey))
-                                    }) { Text("Save Endpoint") }
                                 }
                             }
                         }
@@ -532,32 +798,46 @@ fun ModelsScreen(state: MainUiState, vm: MainViewModel) {
                         }
                     }
 
-                    // Local llama.cpp Tuning Sliders
+                    // Inference Tuning Sliders (scales dynamically between Cloud 128K and On-Device 8K)
                     item {
+                        val isCloud = state.llmConfig.providerType == ModelProviderType.OPENAI_COMPATIBLE
+                        val maxCtx = if (isCloud) 131072f else 8192f
                         Card(colors = CardDefaults.cardColors(containerColor = cs.surface), modifier = Modifier.fillMaxWidth().border(0.75.dp, ext.hairline, RoundedCornerShape(14.dp))) {
                             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Text("On-Device Inference Tuning", style = MaterialTheme.typography.titleMedium, color = cs.onSurface)
+                                Text(
+                                    if (isCloud) "Cloud Inference Tuning" else "On-Device Inference Tuning",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = cs.onSurface
+                                )
                                 Text("Context Length: ${state.llmConfig.contextLength}", fontSize = 12.sp, color = cs.onSurfaceVariant)
                                 Slider(
-                                    value = state.llmConfig.contextLength.toFloat(),
+                                    value = state.llmConfig.contextLength.toFloat().coerceIn(1024f, maxCtx),
                                     onValueChange = { vm.updateLlmConfig(state.llmConfig.copy(contextLength = it.toInt())) },
-                                    valueRange = 1024f..8192f,
-                                    steps = 6
+                                    valueRange = 1024f..maxCtx
                                 )
-                                Text("Decode Threads: ${state.llmConfig.threads}", fontSize = 12.sp, color = cs.onSurfaceVariant)
-                                Slider(
-                                    value = state.llmConfig.threads.toFloat(),
-                                    onValueChange = { vm.updateLlmConfig(state.llmConfig.copy(threads = it.toInt())) },
-                                    valueRange = 1f..8f,
-                                    steps = 6
-                                )
-                                Text("Prefill Threads: ${state.llmConfig.prefillThreads}", fontSize = 12.sp, color = cs.onSurfaceVariant)
-                                Slider(
-                                    value = state.llmConfig.prefillThreads.toFloat(),
-                                    onValueChange = { vm.updateLlmConfig(state.llmConfig.copy(prefillThreads = it.toInt())) },
-                                    valueRange = 1f..8f,
-                                    steps = 6
-                                )
+                                if (!isCloud) {
+                                    Text("Decode Threads: ${state.llmConfig.threads}", fontSize = 12.sp, color = cs.onSurfaceVariant)
+                                    Slider(
+                                        value = state.llmConfig.threads.toFloat(),
+                                        onValueChange = { vm.updateLlmConfig(state.llmConfig.copy(threads = it.toInt())) },
+                                        valueRange = 1f..8f,
+                                        steps = 6
+                                    )
+                                    Text("Prefill Threads: ${state.llmConfig.prefillThreads}", fontSize = 12.sp, color = cs.onSurfaceVariant)
+                                    Slider(
+                                        value = state.llmConfig.prefillThreads.toFloat(),
+                                        onValueChange = { vm.updateLlmConfig(state.llmConfig.copy(prefillThreads = it.toInt())) },
+                                        valueRange = 1f..8f,
+                                        steps = 6
+                                    )
+                                } else {
+                                    Text("Max Output Tokens: ${state.llmConfig.maxTokens}", fontSize = 12.sp, color = cs.onSurfaceVariant)
+                                    Slider(
+                                        value = state.llmConfig.maxTokens.toFloat().coerceIn(512f, 8192f),
+                                        onValueChange = { vm.updateLlmConfig(state.llmConfig.copy(maxTokens = it.toInt())) },
+                                        valueRange = 512f..8192f
+                                    )
+                                }
                                 Text("Temperature: ${"%.2f".format(state.llmConfig.temperature)}", fontSize = 12.sp, color = cs.onSurfaceVariant)
                                 Slider(
                                     value = state.llmConfig.temperature,

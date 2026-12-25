@@ -9,10 +9,12 @@ import android.provider.Settings
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.localagent.app.core.evals.EvalReport
+import com.localagent.app.core.llm.CloudProviderCatalog
 import com.localagent.app.core.llm.CpuTopology
 import com.localagent.app.core.llm.LlamaCppBridge
 import com.localagent.app.core.llm.LlmConfig
 import com.localagent.app.core.llm.PerformancePreset
+import com.localagent.app.core.llm.SavedCloudProfile
 import com.localagent.app.core.model.*
 import com.localagent.app.core.rag.RagSearchHit
 import com.localagent.app.core.runtime.AgentRuntimeService
@@ -62,6 +64,11 @@ data class MainUiState(
     val loraScale: Float = 1.0f,
     val installedModels: List<LocalModelInfo> = emptyList(),
     val curatedModels: List<ModelCatalogEntry> = emptyList(),
+    val cloudProfiles: List<SavedCloudProfile> = emptyList(),
+    val fetchedCloudModels: Map<String, List<String>> = emptyMap(),
+    val fetchingCloudModelsFor: String? = null,
+    val testingCloudPresetId: String? = null,
+    val cloudTestStatus: String? = null,
     val hfSearchResults: List<HfModelSearchResult> = emptyList(),
     val hfRepoFiles: Map<String, List<HfRepoFile>> = emptyMap(),
     val hfSearching: Boolean = false,
@@ -115,6 +122,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
         AgentRuntimeService.onStopRequested = { stopRun() }
+        container.onFailoverNotice = { msg ->
+            _uiState.update { it.copy(statusBanner = msg) }
+        }
         refreshAllState()
         viewModelScope.launch {
             val tools = container.mcpClientManager.refreshAndRegisterAll()
@@ -135,6 +145,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 loadedLoraPath = LlamaCppBridge.loadedLoraPath(),
                 installedModels = container.modelRegistryStore.listModels(),
                 curatedModels = container.modelHub.curatedCatalog(),
+                cloudProfiles = container.listSavedCloudProfiles(),
                 totalRamBytes = totalRam,
                 availRamBytes = availRam,
                 workspaceEntries = entries,
@@ -631,10 +642,117 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         refreshAllState()
     }
 
-    // --- Models & Hugging Face Hub ---
+    // --- Models, Free Cloud Hub & Hugging Face ---
     fun updateLlmConfig(config: LlmConfig) {
-        container.currentLlmConfig = config
+        container.persistLlmConfig(config)
         _uiState.update { it.copy(llmConfig = config) }
+    }
+
+    fun saveCloudProfile(profile: SavedCloudProfile, activate: Boolean = true) {
+        container.saveCloudProfile(profile)
+        if (activate) {
+            val nextCfg = _uiState.value.llmConfig.copy(
+                providerType = ModelProviderType.OPENAI_COMPATIBLE,
+                baseUrl = profile.baseUrl.trim(),
+                apiKey = profile.apiKey.trim(),
+                modelName = profile.modelName.trim(),
+                contextLength = profile.contextLength.coerceAtLeast(8192),
+                maxTokens = profile.maxTokens.coerceAtLeast(1024),
+                activeCloudPresetId = profile.presetId
+            )
+            container.persistLlmConfig(nextCfg)
+            _uiState.update {
+                it.copy(
+                    llmConfig = nextCfg,
+                    cloudProfiles = container.listSavedCloudProfiles(),
+                    statusBanner = "Activated ${profile.displayName} (${profile.modelName})"
+                )
+            }
+        } else {
+            _uiState.update {
+                it.copy(
+                    cloudProfiles = container.listSavedCloudProfiles(),
+                    statusBanner = "Saved ${profile.displayName} profile"
+                )
+            }
+        }
+    }
+
+    fun activateCloudProfile(profile: SavedCloudProfile) {
+        val preset = CloudProviderCatalog.byId(profile.presetId)
+        val requiresKey = preset?.requiresApiKey ?: true
+        if (!profile.isReady(requiresKey)) {
+            _uiState.update { it.copy(statusBanner = "Add your free API key for ${profile.displayName} in Models -> Providers first.") }
+            return
+        }
+        saveCloudProfile(profile, activate = true)
+    }
+
+    fun fetchCloudModels(presetId: String, baseUrl: String, apiKey: String) {
+        if (baseUrl.isBlank()) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(fetchingCloudModelsFor = presetId, cloudTestStatus = null) }
+            val res = container.openAiCompatibleClient.fetchAvailableModels(baseUrl, apiKey)
+            res.onSuccess { models ->
+                _uiState.update {
+                    it.copy(
+                        fetchingCloudModelsFor = null,
+                        fetchedCloudModels = it.fetchedCloudModels + (presetId to models),
+                        cloudTestStatus = "Loaded ${models.size} live models from endpoint"
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        fetchingCloudModelsFor = null,
+                        cloudTestStatus = "Model fetch failed: ${err.message}"
+                    )
+                }
+            }
+        }
+    }
+
+    fun testCloudConnection(presetId: String, baseUrl: String, apiKey: String, modelName: String) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(testingCloudPresetId = presetId, cloudTestStatus = "Testing $modelName...") }
+            val res = container.openAiCompatibleClient.testEndpoint(baseUrl, apiKey, modelName)
+            res.onSuccess { okMsg ->
+                _uiState.update {
+                    it.copy(
+                        testingCloudPresetId = null,
+                        cloudTestStatus = "OK: $okMsg",
+                        statusBanner = okMsg
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        testingCloudPresetId = null,
+                        cloudTestStatus = "Error: ${err.message}"
+                    )
+                }
+            }
+        }
+    }
+
+    fun toggleAutoFailover() {
+        val next = _uiState.value.llmConfig.copy(autoFailoverEnabled = !_uiState.value.llmConfig.autoFailoverEnabled)
+        updateLlmConfig(next)
+    }
+
+    fun toggleOfflineLocalFallback() {
+        val next = _uiState.value.llmConfig.copy(offlineLocalFallbackEnabled = !_uiState.value.llmConfig.offlineLocalFallbackEnabled)
+        updateLlmConfig(next)
+    }
+
+    fun openExternalUrl(url: String) {
+        if (url.isBlank()) return
+        runCatching {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            getApplication<Application>().startActivity(intent)
+        }
     }
 
     fun searchHuggingFace(query: String) {
