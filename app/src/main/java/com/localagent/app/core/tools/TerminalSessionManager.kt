@@ -132,13 +132,18 @@ class TerminalSessionManager(
         Result.success(res)
     }
 
-    suspend fun runCommand(command: String, source: String = "user", timeoutSec: Long = 20): Pair<Boolean, String> =
+    suspend fun runCommand(
+        command: String,
+        source: String = "user",
+        timeoutSec: Long = 20,
+        allowOutsideWorkspace: Boolean = false
+    ): Pair<Boolean, String> =
         withContext(Dispatchers.IO) {
             val trimmed = command.trim()
             if (trimmed.isEmpty()) return@withContext true to ""
             appendLine("$ $trimmed", isCommand = true, source = source)
 
-            val builtIn = tryBuiltInCommand(trimmed)
+            val builtIn = tryBuiltInCommand(trimmed, allowOutsideWorkspace)
             if (builtIn != null) {
                 val (ok, out) = builtIn
                 if (out.isNotEmpty()) appendLine(out, isError = !ok, source = source)
@@ -150,10 +155,17 @@ class TerminalSessionManager(
             val procCmd = if (isWindows) listOf("cmd", "/c", trimmed) else listOf("/system/bin/sh", "-c", trimmed)
 
             runCatching {
-                val proc = ProcessBuilder(procCmd)
+                val pb = ProcessBuilder(procCmd)
                     .directory(currentDir)
                     .redirectErrorStream(true)
-                    .start()
+                // Scrub sensitive credentials from child shell environment
+                val env = pb.environment()
+                val sensitiveKeys = env.keys.filter { k ->
+                    val u = k.uppercase()
+                    u.contains("API_KEY") || u.contains("SECRET") || u.contains("TOKEN") || u.contains("PASSWORD")
+                }
+                sensitiveKeys.forEach { env.remove(it) }
+                val proc = pb.start()
                 val finished = proc.waitFor(timeoutSec, TimeUnit.SECONDS)
                 if (!finished) {
                     proc.destroyForcibly()
@@ -172,126 +184,140 @@ class TerminalSessionManager(
             }
         }
 
-    private fun tryBuiltInCommand(raw: String): Pair<Boolean, String>? {
+    private fun tryBuiltInCommand(raw: String, allowOutsideWorkspace: Boolean = false): Pair<Boolean, String>? {
+        // Never treat commands containing shell metacharacters as pure built-ins
+        if (containsShellMetacharacters(raw)) return null
         val parts = raw.split(Regex("\\s+"))
         val cmd = parts[0].lowercase()
         val rest = raw.substringAfter(parts[0], "").trim()
 
-        return when (cmd) {
-            "help" -> true to listOf(
-                "Built-in utilities: help, pwd, ls, cd <dir>, cat <file>, head <file>, tail <file>,",
-                "wc <file>, tree, find <name>, grep <text> [path], calc <expr>, zip <out.zip> <src>,",
-                "unzip <file.zip> [dest], clear. Other commands run via device shell."
-            ).joinToString("\n")
-            "clear" -> { clear(); true to "" }
-            "pwd" -> true to currentDir.absolutePath
-            "ls" -> {
-                val target = if (rest.isBlank()) currentDir else resolveChild(rest)
-                if (!target.exists()) false to "ls: not found: $rest"
-                else if (target.isFile) true to "${target.name} (${target.length()}B)"
-                else {
-                    val items = target.listFiles().orEmpty().sortedBy { it.name.lowercase() }
-                    true to if (items.isEmpty()) "(empty)" else items.joinToString("\n") {
-                        if (it.isDirectory) "${it.name}/" else "${it.name}  (${it.length()}B)"
-                    }
-                }
-            }
-            "cd" -> {
-                val target = if (rest.isBlank() || rest == "~") workspaceDir else resolveChild(rest)
-                if (target.exists() && target.isDirectory) {
-                    currentDir = target.canonicalFile
-                    true to currentDir.absolutePath
-                } else false to "cd: directory not found: $rest"
-            }
-            "cat" -> {
-                if (rest.isBlank()) return false to "Usage: cat <file>"
-                val f = resolveChild(rest)
-                if (!f.exists() || f.isDirectory) false to "cat: file not found: $rest"
-                else true to f.readText(Charsets.UTF_8).take(12_000)
-            }
-            "head" -> {
-                if (rest.isBlank()) return false to "Usage: head <file>"
-                val f = resolveChild(rest)
-                if (!f.exists() || f.isDirectory) false to "head: file not found: $rest"
-                else true to f.readLines().take(20).joinToString("\n")
-            }
-            "tail" -> {
-                if (rest.isBlank()) return false to "Usage: tail <file>"
-                val f = resolveChild(rest)
-                if (!f.exists() || f.isDirectory) false to "tail: file not found: $rest"
-                else true to f.readLines().takeLast(20).joinToString("\n")
-            }
-            "wc" -> {
-                if (rest.isBlank()) return false to "Usage: wc <file>"
-                val f = resolveChild(rest)
-                if (!f.exists() || f.isDirectory) false to "wc: file not found: $rest"
-                else {
-                    val text = f.readText(Charsets.UTF_8)
-                    val lines = if (text.isEmpty()) 0 else text.lines().size
-                    val words = text.trim().split(Regex("\\s+")).count { it.isNotEmpty() }
-                    true to "$lines lines, $words words, ${text.toByteArray().size} bytes"
-                }
-            }
-            "tree" -> {
-                val sb = StringBuilder()
-                fun walk(dir: File, prefix: String, depth: Int) {
-                    if (depth > 4) return
-                    val children = dir.listFiles().orEmpty().sortedBy { it.name.lowercase() }
-                    children.forEachIndexed { idx, f ->
-                        val last = idx == children.lastIndex
-                        sb.append(prefix).append(if (last) "└── " else "├── ").append(f.name)
-                            .append(if (f.isDirectory) "/" else "").append('\n')
-                        if (f.isDirectory) walk(f, prefix + if (last) "    " else "│   ", depth + 1)
-                    }
-                }
-                sb.append(currentDir.name).append("/\n")
-                walk(currentDir, "", 0)
-                true to sb.toString().trimEnd()
-            }
-            "find" -> {
-                val needle = rest.lowercase()
-                val matches = currentDir.walkTopDown().maxDepth(5)
-                    .filter { it != currentDir && (needle.isEmpty() || it.name.lowercase().contains(needle)) }
-                    .take(80)
-                    .map { it.relativeTo(currentDir).path }
-                    .toList()
-                true to if (matches.isEmpty()) "(no matches)" else matches.joinToString("\n")
-            }
-            "grep" -> {
-                if (parts.size < 2) return false to "Usage: grep <pattern> [path]"
-                val pattern = parts[1]
-                val target = if (parts.size >= 3) resolveChild(parts[2]) else currentDir
-                val out = mutableListOf<String>()
-                target.walkTopDown().maxDepth(4).filter { it.isFile && it.length() < 512_000 }.forEach { f ->
-                    runCatching {
-                        f.readLines().forEachIndexed { idx, line ->
-                            if (line.contains(pattern, ignoreCase = true) && out.size < 50) {
-                                out.add("${f.relativeToOrSelf(currentDir).path}:${idx + 1}: ${line.trim()}")
-                            }
+        return runCatching {
+            when (cmd) {
+                "help" -> true to listOf(
+                    "Built-in utilities: help, pwd, ls, cd <dir>, cat <file>, head <file>, tail <file>,",
+                    "wc <file>, tree, find <name>, grep <text> [path], calc <expr>, zip <out.zip> <src>,",
+                    "unzip <file.zip> [dest], clear. Other commands run via device shell."
+                ).joinToString("\n")
+                "clear" -> { clear(); true to "" }
+                "pwd" -> true to currentDir.absolutePath
+                "ls" -> {
+                    val target = if (rest.isBlank()) currentDir else resolveChild(rest, allowOutsideWorkspace)
+                    if (!target.exists()) false to "ls: not found: $rest"
+                    else if (target.isFile) true to "${target.name} (${target.length()}B)"
+                    else {
+                        val items = target.listFiles().orEmpty().sortedBy { it.name.lowercase() }
+                        true to if (items.isEmpty()) "(empty)" else items.joinToString("\n") {
+                            if (it.isDirectory) "${it.name}/" else "${it.name}  (${it.length()}B)"
                         }
                     }
                 }
-                true to if (out.isEmpty()) "(no matches)" else out.joinToString("\n")
+                "cd" -> {
+                    val target = if (rest.isBlank() || rest == "~") workspaceDir.canonicalFile else resolveChild(rest, allowOutsideWorkspace)
+                    if (target.exists() && target.isDirectory) {
+                        currentDir = target.canonicalFile
+                        true to currentDir.absolutePath
+                    } else false to "cd: directory not found: $rest"
+                }
+                "cat" -> {
+                    if (rest.isBlank()) return false to "Usage: cat <file>"
+                    val f = resolveChild(rest, allowOutsideWorkspace)
+                    if (!f.exists() || f.isDirectory) false to "cat: file not found: $rest"
+                    else true to f.readText(Charsets.UTF_8).take(12_000)
+                }
+                "head" -> {
+                    if (rest.isBlank()) return false to "Usage: head <file>"
+                    val f = resolveChild(rest, allowOutsideWorkspace)
+                    if (!f.exists() || f.isDirectory) false to "head: file not found: $rest"
+                    else true to f.readLines().take(20).joinToString("\n")
+                }
+                "tail" -> {
+                    if (rest.isBlank()) return false to "Usage: tail <file>"
+                    val f = resolveChild(rest, allowOutsideWorkspace)
+                    if (!f.exists() || f.isDirectory) false to "tail: file not found: $rest"
+                    else true to f.readLines().takeLast(20).joinToString("\n")
+                }
+                "wc" -> {
+                    if (rest.isBlank()) return false to "Usage: wc <file>"
+                    val f = resolveChild(rest, allowOutsideWorkspace)
+                    if (!f.exists() || f.isDirectory) false to "wc: file not found: $rest"
+                    else {
+                        val text = f.readText(Charsets.UTF_8)
+                        val lines = if (text.isEmpty()) 0 else text.lines().size
+                        val words = text.trim().split(Regex("\\s+")).count { it.isNotEmpty() }
+                        true to "$lines lines, $words words, ${text.toByteArray().size} bytes"
+                    }
+                }
+                "tree" -> {
+                    val sb = StringBuilder()
+                    fun walk(dir: File, prefix: String, depth: Int) {
+                        if (depth > 4) return
+                        val children = dir.listFiles().orEmpty().sortedBy { it.name.lowercase() }
+                        children.forEachIndexed { idx, f ->
+                            val last = idx == children.lastIndex
+                            sb.append(prefix).append(if (last) "└── " else "├── ").append(f.name)
+                                .append(if (f.isDirectory) "/" else "").append('\n')
+                            if (f.isDirectory) walk(f, prefix + if (last) "    " else "│   ", depth + 1)
+                        }
+                    }
+                    sb.append(currentDir.name).append("/\n")
+                    walk(currentDir, "", 0)
+                    true to sb.toString().trimEnd()
+                }
+                "find" -> {
+                    val needle = rest.lowercase()
+                    val matches = currentDir.walkTopDown().maxDepth(5)
+                        .filter { it != currentDir && (needle.isEmpty() || it.name.lowercase().contains(needle)) }
+                        .take(80)
+                        .map { it.relativeTo(currentDir).path }
+                        .toList()
+                    true to if (matches.isEmpty()) "(no matches)" else matches.joinToString("\n")
+                }
+                "grep" -> {
+                    if (parts.size < 2) return false to "Usage: grep <pattern> [path]"
+                    val pattern = parts[1]
+                    val target = if (parts.size >= 3) resolveChild(parts[2], allowOutsideWorkspace) else currentDir
+                    val out = mutableListOf<String>()
+                    target.walkTopDown().maxDepth(4).filter { it.isFile && it.length() < 512_000 }.forEach { f ->
+                        runCatching {
+                            f.readLines().forEachIndexed { idx, line ->
+                                if (line.contains(pattern, ignoreCase = true) && out.size < 50) {
+                                    out.add("${f.relativeToOrSelf(currentDir).path}:${idx + 1}: ${line.trim()}")
+                                }
+                            }
+                        }
+                    }
+                    true to if (out.isEmpty()) "(no matches)" else out.joinToString("\n")
+                }
+                "calc" -> {
+                    if (rest.isBlank()) return false to "Usage: calc <expression>"
+                    evalSimpleMath(rest)
+                }
+                "zip" -> {
+                    if (parts.size < 3) return false to "Usage: zip <archive.zip> <source>"
+                    zipPath(resolveChild(parts[1], allowOutsideWorkspace), resolveChild(parts[2], allowOutsideWorkspace))
+                }
+                "unzip" -> {
+                    if (parts.size < 2) return false to "Usage: unzip <archive.zip> [dest]"
+                    unzipPath(resolveChild(parts[1], allowOutsideWorkspace), if (parts.size >= 3) resolveChild(parts[2], allowOutsideWorkspace) else currentDir)
+                }
+                else -> null
             }
-            "calc" -> {
-                if (rest.isBlank()) return false to "Usage: calc <expression>"
-                evalSimpleMath(rest)
-            }
-            "zip" -> {
-                if (parts.size < 3) return false to "Usage: zip <archive.zip> <source>"
-                zipPath(resolveChild(parts[1]), resolveChild(parts[2]))
-            }
-            "unzip" -> {
-                if (parts.size < 2) return false to "Usage: unzip <archive.zip> [dest]"
-                unzipPath(resolveChild(parts[1]), if (parts.size >= 3) resolveChild(parts[2]) else currentDir)
-            }
-            else -> null
+        }.getOrElse { err ->
+            false to (err.message ?: "Terminal sandbox error")
         }
     }
 
-    private fun resolveChild(path: String): File {
+    private fun resolveChild(path: String, allowOutsideWorkspace: Boolean = false): File {
         val f = File(path)
-        return if (f.isAbsolute) f.canonicalFile else File(currentDir, path).canonicalFile
+        val candidate = if (f.isAbsolute) f.canonicalFile else File(currentDir, path).canonicalFile
+        if (!allowOutsideWorkspace) {
+            val ws = workspaceDir.canonicalFile
+            val inside = candidate.path == ws.path || candidate.path.startsWith(ws.path + File.separator)
+            if (!inside) {
+                throw SecurityException("Blocked terminal path escape outside workspace: '$path'")
+            }
+        }
+        return candidate
     }
 
     private fun evalSimpleMath(expr: String): Pair<Boolean, String> = runCatching {
@@ -384,9 +410,27 @@ class TerminalSessionManager(
     }
 
     companion object {
+        private val SHELL_METACHAR_REGEX = Regex("[;&|`><\\n\\r]|\\$\\(")
+        private val SAFE_UTILITIES = setOf("help", "pwd", "ls", "cat", "head", "tail", "wc", "tree", "find", "grep", "calc")
+
+        fun containsShellMetacharacters(command: String): Boolean =
+            SHELL_METACHAR_REGEX.containsMatchIn(command)
+
         fun isSafeUtilityCommand(command: String): Boolean {
-            val first = command.trim().split(Regex("\\s+")).firstOrNull()?.lowercase().orEmpty()
-            return first in setOf("help", "pwd", "ls", "cat", "head", "tail", "wc", "tree", "find", "grep", "calc")
+            val trimmed = command.trim()
+            if (trimmed.isEmpty()) return false
+            if (containsShellMetacharacters(trimmed)) return false
+            val parts = trimmed.split(Regex("\\s+"))
+            val first = parts.firstOrNull()?.lowercase().orEmpty()
+            if (first !in SAFE_UTILITIES) return false
+            // Block absolute paths or parent-directory traversal from bypassing Balanced-mode approval
+            if (first != "calc" && parts.drop(1).any { arg ->
+                    arg.startsWith("/") || arg.startsWith("\\") || arg.startsWith("~") || arg.contains("..")
+                }
+            ) {
+                return false
+            }
+            return true
         }
     }
 }
@@ -403,7 +447,11 @@ fun createTerminalTools(terminal: TerminalSessionManager): List<AgentTool> = lis
         override suspend fun execute(argumentsJson: String, context: ToolExecutionContext): ToolResult {
             val cmd = parseArgs(argumentsJson)["command"].orEmpty()
             if (cmd.isBlank()) return ToolResult(false, "", "Missing 'command' argument")
-            val (ok, output) = terminal.runCommand(cmd, source = "agent")
+            val (ok, output) = terminal.runCommand(
+                command = cmd,
+                source = "agent",
+                allowOutsideWorkspace = context.policy.allFilesAccessEnabled
+            )
             return ToolResult(success = ok, output = output, errorMessage = if (ok) null else output)
         }
     },

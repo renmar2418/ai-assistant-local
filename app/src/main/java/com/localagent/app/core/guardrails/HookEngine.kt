@@ -1,18 +1,24 @@
 package com.localagent.app.core.guardrails
 
+import com.localagent.app.core.model.ExecutionPlan
+import com.localagent.app.core.model.PlanStepStatus
 import com.localagent.app.core.model.ToolCallRequest
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import javax.xml.parsers.DocumentBuilderFactory
 
 @Serializable
 data class HarnessHookRule(
     val id: String = "rule",
-    val type: String = "rule", // Phase 1: "rule" (forward-compatible for Phase 2 "command" / "http")
+    val type: String = "rule",
     val toolPattern: String = "*",
     val argContainsRegex: String = "",
     val action: String = "require_approval", // "allow" | "require_approval" | "deny"
@@ -22,16 +28,25 @@ data class HarnessHookRule(
 @Serializable
 data class PostToolHookRule(
     val id: String = "audit",
-    val type: String = "audit_log",
+    val type: String = "audit_log", // "audit_log" | "validate_syntax"
     val toolPattern: String = "*",
-    val logFile: String = ".harness/hook_audit.log"
+    val logFile: String = ".harness/hook_audit.log",
+    val message: String = "Post-tool validation failed"
+)
+
+@Serializable
+data class OnStopHookRule(
+    val id: String = "verify-before-stop",
+    val type: String = "validate_edited_files", // "validate_edited_files" | "check_plan"
+    val message: String = "Pre-completion verification failed"
 )
 
 @Serializable
 data class HarnessHooksConfig(
-    val version: Int = 1,
+    val version: Int = 2,
     val preToolUse: List<HarnessHookRule> = emptyList(),
-    val postToolUse: List<PostToolHookRule> = emptyList()
+    val postToolUse: List<PostToolHookRule> = emptyList(),
+    val onStop: List<OnStopHookRule> = emptyList()
 )
 
 sealed class PreHookVerdict {
@@ -40,9 +55,15 @@ sealed class PreHookVerdict {
     data class RequireApproval(val ruleId: String, val reason: String) : PreHookVerdict()
 }
 
+data class HookValidationIssue(
+    val ruleId: String,
+    val message: String
+)
+
 /**
  * Deterministic Lifecycle Hook Engine (`.harness/hooks.json`, inspired by Claude Code & Antigravity).
- * Evaluates pre-tool safety rules outside LLM discretion and records post-tool audit entries.
+ * Evaluates PreToolUse safety rules, PostToolUse audit & syntax validators, and OnStop verification checks
+ * strictly outside LLM discretion.
  */
 class HookEngine(private val workspaceDir: File?) {
     private val json = Json { ignoreUnknownKeys = true; prettyPrint = true; encodeDefaults = true }
@@ -58,7 +79,7 @@ class HookEngine(private val workspaceDir: File?) {
             if (!f.exists()) {
                 f.parentFile?.mkdirs()
                 val defaults = HarnessHooksConfig(
-                    version = 1,
+                    version = 2,
                     preToolUse = listOf(
                         HarnessHookRule(
                             id = "block-root-wipe",
@@ -73,8 +94,22 @@ class HookEngine(private val workspaceDir: File?) {
                         PostToolHookRule(
                             id = "mutation-audit",
                             type = "audit_log",
-                            toolPattern = "file_write|file_edit|file_delete|terminal_*|termux_*",
+                            toolPattern = "file_write|file_edit|file_delete|terminal_*|termux_*|code_exec",
                             logFile = ".harness/hook_audit.log"
+                        ),
+                        PostToolHookRule(
+                            id = "validate-edited-syntax",
+                            type = "validate_syntax",
+                            toolPattern = "file_write|file_edit",
+                            logFile = "",
+                            message = "Syntax check failed on edited file"
+                        )
+                    ),
+                    onStop = listOf(
+                        OnStopHookRule(
+                            id = "verify-edited-files",
+                            type = "validate_edited_files",
+                            message = "One or more edited JSON/XML files have syntax errors"
                         )
                     )
                 )
@@ -128,7 +163,82 @@ class HookEngine(private val workspaceDir: File?) {
         }
     }
 
+    /**
+     * Deterministic PostToolUse validator: immediately validates syntax of edited `.json` and `.xml`
+     * files right after `file_write` / `file_edit` so broken edits are caught before continuing.
+     */
+    fun evaluatePostToolValidation(toolCall: ToolCallRequest): List<HookValidationIssue> {
+        val ws = workspaceDir ?: return emptyList()
+        val cfg = loadConfig()
+        val matchingValidators = cfg.postToolUse.filter {
+            it.type.equals("validate_syntax", ignoreCase = true) && matchesToolPattern(toolCall.name, it.toolPattern)
+        }
+        if (matchingValidators.isEmpty()) return emptyList()
+
+        val relPath = runCatching {
+            json.parseToJsonElement(toolCall.argumentsJson).jsonObject["path"]?.jsonPrimitive?.contentOrNull
+        }.getOrNull()?.takeIf { it.isNotBlank() } ?: return emptyList()
+
+        val target = resolveSafeFile(ws, relPath) ?: return emptyList()
+        val err = validateFileSyntax(target) ?: return emptyList()
+        val ruleId = matchingValidators.first().id
+        return listOf(HookValidationIssue(ruleId, "$relPath: $err"))
+    }
+
+    /**
+     * Deterministic OnStop verification hook: runs before the agent declares `COMPLETED`
+     * to verify modified files and optional plan-completion constraints.
+     */
+    fun evaluateOnStop(
+        editedPaths: List<String>,
+        plan: ExecutionPlan?
+    ): List<HookValidationIssue> {
+        val ws = workspaceDir ?: return emptyList()
+        val cfg = loadConfig()
+        val rules = cfg.onStop.ifEmpty {
+            listOf(OnStopHookRule(id = "default-syntax-check", type = "validate_edited_files"))
+        }
+        val issues = mutableListOf<HookValidationIssue>()
+        for (rule in rules) {
+            when (rule.type.lowercase()) {
+                "validate_edited_files" -> {
+                    for (rel in editedPaths.distinct()) {
+                        val file = resolveSafeFile(ws, rel) ?: continue
+                        val err = validateFileSyntax(file)
+                        if (err != null) {
+                            issues.add(HookValidationIssue(rule.id, "$rel: $err"))
+                        }
+                    }
+                }
+                "check_plan" -> {
+                    val incomplete = plan?.steps?.filter {
+                        it.status == PlanStepStatus.PENDING || it.status == PlanStepStatus.IN_PROGRESS
+                    }.orEmpty()
+                    if (incomplete.isNotEmpty()) {
+                        issues.add(
+                            HookValidationIssue(
+                                rule.id,
+                                "Plan still has ${incomplete.size} unfinished step(s): ${incomplete.joinToString(", ") { it.title }}"
+                            )
+                        )
+                    }
+                }
+            }
+        }
+        return issues
+    }
+
+    private fun resolveSafeFile(ws: File, path: String): File? {
+        val candidate = if (File(path).isAbsolute) File(path).canonicalFile else File(ws, path).canonicalFile
+        val wsCanon = ws.canonicalFile
+        return if (candidate.path == wsCanon.path || candidate.path.startsWith(wsCanon.path + File.separator)) {
+            candidate
+        } else null
+    }
+
     companion object {
+        private val strictJson = Json { ignoreUnknownKeys = false }
+
         fun matchesToolPattern(toolName: String, pattern: String): Boolean {
             val trimmed = pattern.trim()
             if (trimmed.isEmpty() || trimmed == "*") return true
@@ -139,6 +249,37 @@ class HookEngine(private val workspaceDir: File?) {
                     p.endsWith("*") -> toolName.startsWith(p.dropLast(1), ignoreCase = true)
                     else -> toolName.equals(p, ignoreCase = true)
                 }
+            }
+        }
+
+        /**
+         * Deterministic syntax validator for common structured workspace files (JSON, XML).
+         * Returns null if valid or unsupported extension; returns a concrete error message if broken.
+         */
+        fun validateFileSyntax(file: File): String? {
+            if (!file.exists() || !file.isFile || file.length() > 1_000_000L) return null
+            val ext = file.extension.lowercase()
+            return when (ext) {
+                "json" -> {
+                    val content = runCatching { file.readText(Charsets.UTF_8) }.getOrElse { return "Unable to read JSON: ${it.message}" }
+                    if (content.isBlank()) return "JSON file is empty"
+                    runCatching { strictJson.parseToJsonElement(content); null }
+                        .getOrElse { "Invalid JSON syntax: ${it.message?.lines()?.firstOrNull()?.take(180)}" }
+                }
+                "xml" -> {
+                    val content = runCatching { file.readText(Charsets.UTF_8) }.getOrElse { return "Unable to read XML: ${it.message}" }
+                    if (content.isBlank()) return "XML file is empty"
+                    runCatching {
+                        val dbf = DocumentBuilderFactory.newInstance().apply {
+                            runCatching { setFeature("http://apache.org/xml/features/disallow-doctype-decl", true) }
+                            runCatching { setFeature("http://xml.org/sax/features/external-general-entities", false) }
+                            runCatching { setFeature("http://xml.org/sax/features/external-parameter-entities", false) }
+                        }
+                        dbf.newDocumentBuilder().parse(content.byteInputStream(Charsets.UTF_8))
+                        null
+                    }.getOrElse { "Invalid XML syntax: ${it.message?.lines()?.firstOrNull()?.take(180)}" }
+                }
+                else -> null
             }
         }
     }

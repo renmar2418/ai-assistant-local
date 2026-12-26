@@ -104,6 +104,7 @@ class AppContainer(val context: Context) {
     val toolRegistry = ToolRegistry().apply {
         registerAll(createFileTools(fileAccessManager))
         registerAll(createTerminalTools(terminalManager))
+        registerAll(createCodeExecutionTools(fileAccessManager))
         registerAll(createWebResearchTools(browserController, ragEngine))
         registerAll(createBrowserTools(browserController))
         registerAll(createRagTools(ragEngine, fileAccessManager))
@@ -628,7 +629,8 @@ class AppContainer(val context: Context) {
         traceStore = traceStore,
         llmConfigProvider = { currentLlmConfig },
         selectableCloudTargetsProvider = { listSelectableModelTargets() },
-        configResolver = { target, base -> resolveConfigForTarget(target, base) }
+        configResolver = { target, base -> resolveConfigForTarget(target, base) },
+        llmClientProvider = { activeLlmClient() }
     )
     val tracingRecorder = TracingRecorder(traceStore)
     val evalSuite = EvalSuite(context.cacheDir)

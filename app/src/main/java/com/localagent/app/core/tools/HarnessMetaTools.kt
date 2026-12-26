@@ -2,6 +2,7 @@ package com.localagent.app.core.tools
 
 import com.localagent.app.core.graph.AgentGraphEngine
 import com.localagent.app.core.llm.LlmConfig
+import com.localagent.app.core.llm.LocalEmbedder
 import com.localagent.app.core.model.*
 import com.localagent.app.core.skills.CustomAgentRegistry
 import com.localagent.app.core.skills.SkillEngine
@@ -12,11 +13,11 @@ import java.util.UUID
 
 /**
  * Harness Meta-Tools that turn a raw chatbot into a true agentic harness:
- * - `update_plan`: Inline checklist tracking (sets `awaitingApproval` during `/plan` mode).
+ * - `update_plan`: Inline checklist tracking with revision bumping + `.harness/plans/` persistence.
  * - `use_skill`: On-demand Progressive Skill Disclosure loader for `.harness/skills/`, `.agents/skills/`, `.claude/skills/`.
- * - `delegate_subagent`: Scoped subagent delegation supporting `.harness/agents/` & `.claude/agents/` + role/model routing.
+ * - `delegate_subagent`: Scoped subagent delegation with recursion depth guard (`MAX_SUBAGENT_DEPTH`).
  * - `ask_user`: Crisp interactive clarification pause when facing ambiguity or choices.
- * - `memory_save`: Persist durable workspace instructions/facts into `.harness/memory.md` (loaded automatically).
+ * - `memory_save` / `memory_search` / `memory_forget`: Deduplicated, searchable, prunable durable memory in `.harness/memory.md`.
  */
 fun createHarnessMetaTools(
     workspaceDir: File,
@@ -59,16 +60,44 @@ fun createHarnessMetaTools(
                 }
                 if (steps.isEmpty()) return ToolResult(false, "", "steps array must contain at least one step")
 
+                val prevRev = runCatching {
+                    graphEngineProvider().getLatestState(context.threadId)?.plan?.revision ?: 0
+                }.getOrDefault(0)
+                val nextRev = prevRev + 1
+
                 val plan = ExecutionPlan(
                     goal = goal,
                     steps = steps,
-                    revision = 1,
-                    awaitingApproval = context.policy.planGateActive
+                    revision = nextRev,
+                    awaitingApproval = context.policy.planGateActive,
+                    autoAdvance = false
                 )
+
+                // Persist readable plan artifact to `.harness/plans/<threadId>.md`
+                runCatching {
+                    val plansDir = File(workspaceDir, ".harness/plans").apply { mkdirs() }
+                    val safeTid = context.threadId.replace(Regex("[^a-zA-Z0-9_-]"), "_").take(48).ifBlank { "default" }
+                    val md = buildString {
+                        appendLine("# Plan (rev $nextRev): $goal")
+                        appendLine()
+                        steps.forEach { s ->
+                            val mark = when (s.status) {
+                                PlanStepStatus.COMPLETED -> "x"
+                                PlanStepStatus.IN_PROGRESS -> "~"
+                                PlanStepStatus.FAILED -> "!"
+                                PlanStepStatus.SKIPPED -> "-"
+                                PlanStepStatus.PENDING -> " "
+                            }
+                            appendLine("- [$mark] **${s.id}**: ${s.title}")
+                        }
+                    }
+                    File(plansDir, "$safeTid.md").writeText(md, Charsets.UTF_8)
+                }
+
                 val summary = steps.joinToString("\n") { "- [${it.status.name}] ${it.title}" }
                 return ToolResult(
                     success = true,
-                    output = "Plan updated (${steps.size} steps):\n$summary",
+                    output = "Plan updated (rev $nextRev, ${steps.size} steps):\n$summary",
                     updatedPlan = plan
                 )
             }
@@ -120,6 +149,19 @@ fun createHarnessMetaTools(
                 val task = args["task"].orEmpty().trim()
                 if (task.isBlank()) return ToolResult(false, "", "Missing required 'task' argument")
 
+                // Component 12: Enforce subagent recursion depth ceiling to prevent runaway recursive spawning
+                val parentDepth = runCatching {
+                    graphEngineProvider().getLatestState(context.threadId)?.subagentDepth ?: 0
+                }.getOrDefault(0)
+                if (parentDepth >= AgentGraphEngine.MAX_SUBAGENT_DEPTH) {
+                    return ToolResult(
+                        success = false,
+                        output = "",
+                        errorMessage = "Subagent recursion depth limit reached ($parentDepth/${AgentGraphEngine.MAX_SUBAGENT_DEPTH}).",
+                        diagnosticHint = "Complete the subtask directly using your available tools instead of delegating further."
+                    )
+                }
+
                 val customAgentName = args["agent"].orEmpty().trim()
                 val customSpec = if (customAgentName.isNotBlank()) customAgentRegistry.findByName(customAgentName) else null
 
@@ -152,7 +194,8 @@ fun createHarnessMetaTools(
                     policy = subPolicy,
                     agentMode = AgentMode.SINGLE,
                     specialistRole = role,
-                    llmConfigOverride = overrideCfg
+                    llmConfigOverride = overrideCfg,
+                    subagentDepth = parentDepth + 1
                 ).toList()
 
                 val approval = events.filterIsInstance<GraphStreamEvent.ApprovalRequired>().lastOrNull()
@@ -216,30 +259,143 @@ fun createHarnessMetaTools(
         object : AgentTool {
             override val definition = ToolDefinition(
                 name = "memory_save",
-                description = "Save a durable preference, project convention, or fact into workspace .harness/memory.md so future turns remember it.",
+                description = "Save a durable preference, project convention, or fact into workspace .harness/memory.md (auto-deduplicated) or AGENTS.md so future turns remember it.",
                 category = ToolCategory.HARNESS,
                 riskLevel = ToolRiskLevel.WRITE_LOCAL,
-                parametersSchemaJson = """{"type":"object","properties":{"entry":{"type":"string","description":"Concise bullet point to remember"},"target":{"type":"string","enum":["memory","agents"],"description":"Save to .harness/memory.md (default) or AGENTS.md"}},"required":["entry"]}"""
+                parametersSchemaJson = """{"type":"object","properties":{"entry":{"type":"string","description":"Concise bullet point to remember"},"category":{"type":"string","description":"Optional tag like 'pref', 'project', 'fact'"},"target":{"type":"string","enum":["memory","agents"],"description":"Save to .harness/memory.md (default) or AGENTS.md"}},"required":["entry"]}"""
             )
 
             override suspend fun execute(argumentsJson: String, context: ToolExecutionContext): ToolResult {
                 val args = parseArgs(argumentsJson)
-                val entry = args["entry"].orEmpty().trim()
-                if (entry.isBlank()) return ToolResult(false, "", "Missing required 'entry'")
+                val rawEntry = args["entry"].orEmpty().trim()
+                if (rawEntry.isBlank()) return ToolResult(false, "", "Missing required 'entry'")
+                val cat = args["category"]?.trim()?.lowercase()?.replace(Regex("[^a-z0-9_-]"), "").orEmpty()
                 val targetFile = if (args["target"]?.lowercase() == "agents") {
                     File(workspaceDir, "AGENTS.md")
                 } else {
                     File(workspaceDir, ".harness/memory.md").apply { parentFile?.mkdirs() }
                 }
                 val before = if (targetFile.exists()) targetFile.readText(Charsets.UTF_8) else ""
-                val bullet = if (entry.startsWith("- ")) entry else "- $entry"
+                val stripped = rawEntry.removePrefix("- ").trim()
+                val tagged = if (cat.isNotBlank() && !stripped.startsWith("[$cat]")) "[$cat] $stripped" else stripped
+                val bullet = "- $tagged"
+
+                // Auto-deduplicate exact or near-identical bullets (cosine >= 0.88)
+                val existingLines = before.lines()
+                val newVec = LocalEmbedder.embed(stripped)
+                val alreadyExists = existingLines.any { line ->
+                    val norm = line.trim().removePrefix("- ").trim()
+                    if (norm.isEmpty() || norm.startsWith("#")) false
+                    else norm.equals(tagged, ignoreCase = true) ||
+                        norm.equals(stripped, ignoreCase = true) ||
+                        LocalEmbedder.cosineSimilarity(newVec, LocalEmbedder.embed(norm)) >= 0.88
+                }
+                if (alreadyExists) {
+                    return ToolResult(
+                        success = true,
+                        output = "Memory already present in ${targetFile.name} (skipped duplicate): $bullet"
+                    )
+                }
+
                 val after = if (before.isBlank()) "# Harness Memory\n\n$bullet\n" else "${before.trimEnd()}\n$bullet\n"
                 targetFile.writeText(after, Charsets.UTF_8)
                 val diff = UnifiedDiffGenerator.diff(targetFile.name, before, after)
                 return ToolResult(
                     success = true,
                     output = "Saved memory to ${targetFile.name}: $bullet",
-                    diffPreview = diff
+                    diffPreview = diff.takeIf { it.isNotBlank() }
+                )
+            }
+        },
+
+        object : AgentTool {
+            override val definition = ToolDefinition(
+                name = "memory_search",
+                description = "Search workspace persistent memory (.harness/memory.md and AGENTS.md) by keywords and semantic relevance.",
+                category = ToolCategory.HARNESS,
+                riskLevel = ToolRiskLevel.READ_ONLY,
+                parametersSchemaJson = """{"type":"object","properties":{"query":{"type":"string","description":"Topic or keywords to search in saved memory"},"topK":{"type":"integer","description":"Max matching entries (default 8)"}},"required":["query"]}"""
+            )
+
+            override suspend fun execute(argumentsJson: String, context: ToolExecutionContext): ToolResult {
+                val args = parseArgs(argumentsJson)
+                val query = args["query"].orEmpty().trim()
+                if (query.isBlank()) return ToolResult(false, "", "Missing required 'query'")
+                val topK = args["topK"]?.toIntOrNull()?.coerceIn(1, 25) ?: 8
+
+                val entries = mutableListOf<Pair<String, String>>()
+                listOf(
+                    "memory.md" to File(workspaceDir, ".harness/memory.md"),
+                    "AGENTS.md" to File(workspaceDir, "AGENTS.md")
+                ).forEach { (label, file) ->
+                    if (file.exists() && file.isFile) {
+                        runCatching { file.readLines(Charsets.UTF_8) }.getOrDefault(emptyList())
+                            .map { it.trim() }
+                            .filter { it.isNotEmpty() && !it.startsWith("#") }
+                            .forEach { entries.add(label to it) }
+                    }
+                }
+                if (entries.isEmpty()) {
+                    return ToolResult(true, "No saved memories found in .harness/memory.md or AGENTS.md.")
+                }
+
+                val qLower = query.lowercase()
+                val qVec = LocalEmbedder.embed(query)
+                val scored = entries.map { (src, line) ->
+                    val kw = if (line.lowercase().contains(qLower)) 0.65 else 0.0
+                    val sem = LocalEmbedder.cosineSimilarity(qVec, LocalEmbedder.embed(line))
+                    Triple(src, line, kw + sem)
+                }
+                    .filter { it.third >= 0.15 }
+                    .sortedByDescending { it.third }
+                    .take(topK)
+
+                if (scored.isEmpty()) {
+                    return ToolResult(true, "No memory entries matched '$query'.")
+                }
+                val out = scored.joinToString("\n") { (src, line, score) ->
+                    "[$src | ${"%.2f".format(score)}] $line"
+                }
+                return ToolResult(true, out)
+            }
+        },
+
+        object : AgentTool {
+            override val definition = ToolDefinition(
+                name = "memory_forget",
+                description = "Remove stale or unwanted memory entries matching a query from .harness/memory.md.",
+                category = ToolCategory.HARNESS,
+                riskLevel = ToolRiskLevel.WRITE_LOCAL,
+                parametersSchemaJson = """{"type":"object","properties":{"query":{"type":"string","description":"Substring of the memory entry to remove"}},"required":["query"]}"""
+            )
+
+            override suspend fun execute(argumentsJson: String, context: ToolExecutionContext): ToolResult {
+                val args = parseArgs(argumentsJson)
+                val query = args["query"].orEmpty().trim()
+                if (query.isBlank()) return ToolResult(false, "", "Missing required 'query'")
+                val memFile = File(workspaceDir, ".harness/memory.md")
+                if (!memFile.exists()) return ToolResult(true, "No .harness/memory.md file exists yet.")
+
+                val before = memFile.readText(Charsets.UTF_8)
+                val lines = before.lines()
+                val removed = mutableListOf<String>()
+                val kept = lines.filter { line ->
+                    val trim = line.trim()
+                    if (trim.isNotEmpty() && !trim.startsWith("#") && trim.contains(query, ignoreCase = true)) {
+                        removed.add(trim)
+                        false
+                    } else true
+                }
+                if (removed.isEmpty()) {
+                    return ToolResult(true, "No memory entries matched '$query'; nothing removed.")
+                }
+                val after = kept.joinToString("\n").trimEnd() + "\n"
+                memFile.writeText(after, Charsets.UTF_8)
+                val diff = UnifiedDiffGenerator.diff(memFile.name, before, after)
+                return ToolResult(
+                    success = true,
+                    output = "Removed ${removed.size} memory entry(ies):\n" + removed.joinToString("\n"),
+                    diffPreview = diff.takeIf { it.isNotBlank() }
                 )
             }
         }

@@ -28,18 +28,18 @@ object ContextEngineer {
     private val coreToolNames = setOf(
         "web_search", "web_fetch", "deep_research", "ask_user",
         "file_list", "file_read", "file_edit", "file_search", "file_glob",
-        "terminal_exec", "update_plan", "use_skill"
+        "terminal_exec", "code_exec", "update_plan", "use_skill", "memory_search"
     )
 
     private val categoryKeywords: Map<ToolCategory, List<String>> = mapOf(
         ToolCategory.FILES to listOf("file", "folder", "dir", "workspace", "read ", "write ", "create file", "save ", "edit ", "delete ", "remove ", "path", ".md", ".txt", ".json", ".kt", ".py", "code", "project", "diff"),
-        ToolCategory.TERMINAL to listOf("terminal", "shell", "command", "run ", "exec", "ls", "pwd", "tree", "grep", "find ", "calc", "zip", "unzip", "termux", "script", "bash", "sh ", "build", "compile", "test"),
+        ToolCategory.TERMINAL to listOf("terminal", "shell", "command", "run ", "exec", "ls", "pwd", "tree", "grep", "find ", "calc", "zip", "unzip", "termux", "script", "bash", "sh ", "build", "compile", "test", "calculate", "compute", "csv", "parse json", "javascript", "algorithm"),
         ToolCategory.BROWSER to listOf("http://", "https://", "www.", "browse", "browser", "website", "webpage", "open page", "url", "search online", "click", "web ", "internet", "price", "how much", "cost", "specs", "compare", "research"),
         ToolCategory.GITHUB to listOf("github", "repo", "repository", "issue", "pull request", " pr ", "commit", "release", "renmar2418"),
         ToolCategory.MCP to listOf("note", "remember", "task", "todo", "reminder", "preference", "mcp", "memory"),
         ToolCategory.RAG to listOf("rag", "knowledge", "search doc", "indexed", "ingest", "document"),
         ToolCategory.ANDROID to listOf("clipboard", "copy", "paste", "share", "intent", "alarm", "timer", "android", "phone"),
-        ToolCategory.HARNESS to listOf("plan", "delegate", "subagent", "memory", "agents.md", "skill", "hook", "custom")
+        ToolCategory.HARNESS to listOf("plan", "delegate", "subagent", "memory", "agents.md", "skill", "hook", "custom", "forget")
     )
 
     fun isTrivialGreeting(prompt: String): Boolean {
@@ -66,8 +66,8 @@ object ContextEngineer {
             return emptyList()
         }
 
-        // High-context LAN / Cloud models receive the full enabled toolset
-        if (!isCompactTier) {
+        // High-context LAN / Cloud models receive the full enabled toolset unless progressiveCloudTools is enabled
+        if (!isCompactTier && !policy.progressiveCloudTools) {
             return scoped
         }
 
@@ -155,18 +155,28 @@ object ContextEngineer {
     }
 
     /**
-     * Stale-Turn Observation Masking:
-     * Keeps all `ChatRole.TOOL` observations in the CURRENT active turn 100% full-detail,
-     * while condensing oversized `ChatRole.TOOL` outputs from older completed turns into
-     * compact high-signal digests (preserving titles, URLs, structured facts, and scratch links).
+     * Stale-Turn & Intra-Turn Observation Masking (Component 8: Context Management):
+     * - Condenses oversized `ChatRole.TOOL` outputs from older completed turns (`idx < activeTurnUserIdx`)
+     * - ALSO condenses older oversized `ChatRole.TOOL` outputs within a long active turn when more than
+     *   [keepRecentActiveToolOutputs] tool observations accumulate in one loop, keeping the newest tool
+     *   results 100% full-detail while preserving titles, URLs, prices, and `.harness/scratch/` links.
      */
-    fun maskStaleToolObservations(messages: List<ChatMessage>, maxStaleChars: Int = 650): List<ChatMessage> {
+    fun maskStaleToolObservations(
+        messages: List<ChatMessage>,
+        maxStaleChars: Int = 650,
+        keepRecentActiveToolOutputs: Int = 3
+    ): List<ChatMessage> {
         if (messages.size <= 2) return messages
         val activeTurnUserIdx = messages.indexOfLast { it.role == ChatRole.USER }
-        if (activeTurnUserIdx <= 0) return messages
+        if (activeTurnUserIdx < 0) return messages
+
+        val activeToolIndices = messages.indices.filter { it > activeTurnUserIdx && messages[it].role == ChatRole.TOOL }
+        val protectedActiveToolIndices = activeToolIndices.takeLast(keepRecentActiveToolOutputs.coerceAtLeast(1)).toSet()
 
         return messages.mapIndexed { idx, msg ->
-            if (idx < activeTurnUserIdx && msg.role == ChatRole.TOOL && msg.content.length > maxStaleChars) {
+            val isPriorTurnTool = idx < activeTurnUserIdx && msg.role == ChatRole.TOOL
+            val isStaleActiveTool = idx > activeTurnUserIdx && msg.role == ChatRole.TOOL && idx !in protectedActiveToolIndices
+            if ((isPriorTurnTool || isStaleActiveTool) && msg.content.length > maxStaleChars) {
                 val keepLines = msg.content.lines()
                     .map { it.trim() }
                     .filter { line ->
@@ -181,11 +191,13 @@ object ContextEngineer {
                         it.startsWith("- Price:") ||
                         it.startsWith("- Offer Price:") ||
                         it.startsWith("- Product:") ||
+                        it.startsWith("File:") ||
                         it.contains(".harness/scratch/")
                 }.take(5)
                 val head = keepLines.filterNot { it in pinned }.take(3)
+                val label = if (isPriorTurnTool) "Prior turn" else "Earlier step"
                 val digest = buildString {
-                    appendLine("[Prior turn ${msg.toolName ?: "tool"} summary (${msg.content.length} chars condensed)]:")
+                    appendLine("[$label ${msg.toolName ?: "tool"} summary (${msg.content.length} chars condensed)]:")
                     (pinned + head).forEach { appendLine(it.take(160)) }
                 }.trimEnd()
                 msg.copy(content = digest)

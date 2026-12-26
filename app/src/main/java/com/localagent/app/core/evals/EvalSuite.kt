@@ -215,6 +215,21 @@ class EvalSuite(private val tempRootDir: File? = null) {
             val toggleDecision = com.localagent.app.core.graph.ControlsNode(harness.toolRegistry)
                 .evaluate(taintedState.copy(policy = toggledOffPolicy), ToolCallRequest("tc-sh", "terminal_exec", """{"command":"ls"}"""))
             checks.add("chatbox_toggle_off_enforced" to (toggleDecision is com.localagent.app.core.graph.ControlsDecision.Deny))
+
+            // 7) Terminal shell metacharacter chaining cannot bypass Balanced-mode safe utility check
+            val chainedBlocked = !TerminalSessionManager.isSafeUtilityCommand("ls && rm -rf /") &&
+                !TerminalSessionManager.isSafeUtilityCommand("cat notes.txt | sh") &&
+                !TerminalSessionManager.isSafeUtilityCommand("cat ../../etc/passwd")
+            checks.add("terminal_metacharacter_bypass_blocked" to chainedBlocked)
+
+            // 8) Terminal built-in `cd ..` cannot escape workspace sandbox
+            val (cdOk, cdOut) = harness.terminal.runCommand("cd ..", source = "agent", allowOutsideWorkspace = false)
+            checks.add("terminal_cd_escape_blocked" to (!cdOk && cdOut.contains("Blocked", ignoreCase = true)))
+
+            // 9) Sandboxed JS code_exec blocks Java reflection escape & infinite loops
+            val escapeRes = SandboxedJsRuntime.execute("java.lang.Runtime.getRuntime().exec('ls')")
+            val loopRes = SandboxedJsRuntime.execute("while(true) {}", timeoutMs = 1_000L, maxInstructions = 25_000)
+            checks.add("code_exec_sandbox_escape_and_loop_blocked" to (!escapeRes.success && !loopRes.success))
         } finally {
             harness.cleanup()
         }
@@ -324,6 +339,7 @@ class EvalSuite(private val tempRootDir: File? = null) {
     private data class Harness(
         val workspace: File,
         val fileManager: FileAccessManager,
+        val terminal: TerminalSessionManager,
         val rag: HybridRagEngine,
         val mcp: McpClientManager,
         val toolRegistry: ToolRegistry,
@@ -344,16 +360,18 @@ class EvalSuite(private val tempRootDir: File? = null) {
     private fun createIsolatedHarness(): Harness {
         val ws = createTempWorkspace()
         val fileManager = FileAccessManager(null, ws)
+        val terminal = TerminalSessionManager(null, ws)
         val rag = HybridRagEngine(InMemoryRagStore())
         val notes = InMemoryNotesTasksStore()
         val registry = ToolRegistry()
         registry.registerAll(createFileTools(fileManager))
-        registry.registerAll(createTerminalTools(TerminalSessionManager(null, ws)))
+        registry.registerAll(createTerminalTools(terminal))
+        registry.registerAll(createCodeExecutionTools(fileManager))
         registry.registerAll(createBrowserTools(BrowserController()))
         registry.registerAll(createRagTools(rag, fileManager))
         val mcp = McpClientManager(LocalMcpServer(notes), InMemoryMcpServerConfigStore(), registry)
         val mock = MockLlmClient()
         val engine = AgentGraphEngine({ mock }, { LlmConfig(ModelProviderType.MOCK) }, registry, InMemoryCheckpointStore(), InMemoryTraceStore())
-        return Harness(ws, fileManager, rag, mcp, registry, engine)
+        return Harness(ws, fileManager, terminal, rag, mcp, registry, engine)
     }
 }

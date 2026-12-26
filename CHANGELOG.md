@@ -4,6 +4,37 @@ All notable changes to **AI Assistant Local** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and uses [Semantic Versioning](https://semver.org/).
 
+## [1.4.3] - 2026-12-26
+
+### Added
+- **On-Device Sandboxed JavaScript Runtime (`CodeExecutionTool.kt`, `ControlsNode.kt`, `AppContainer.kt`):**
+  - Added `code_exec` powered by Mozilla Rhino (`org.mozilla:rhino:1.7.15`) in Android ART-safe interpreted mode (`optimizationLevel = -1`) with a deny-all `ClassShutter`, `initSafeStandardObjects`, hard instruction-count & wall-clock timeout aborts, bounded `console.log`/`print`, and sandboxed `readWorkspaceFile`/`listWorkspaceFiles` helpers.
+  - Auto-allowed in `Balanced` mode (zero OS/network/write access) while gated in `Sandboxed` mode.
+- **Pre-Completion Verification Gate & Executable Syntax Hooks (`VerifyNode.kt`, `HookEngine.kt`, `AgentGraphEngine.kt`):**
+  - Upgraded `HookEngine` (`.harness/hooks.json` v2) with deterministic `PostToolUse` `validate_syntax` and `OnStop` `validate_edited_files` / `check_plan` hooks that verify `.json` and `.xml` syntax outside LLM discretion.
+  - Added `VerifyNode.verifyBeforeCompletion` in `AgentGraphEngine` to catch broken edited files or unfinished agent-managed plan steps once before accepting `GraphRunStatus.COMPLETED`.
+- **Graceful Budget Wind-Down & Per-Run Token Ceiling (`AgentGraphEngine.kt`, `PermissionModels.kt`):**
+  - Productive multi-step runs that reach `maxSteps`, `recursionLimit`, or `maxRunTokens` now execute one final tool-free synthesis turn (`[Harness Budget Wind-Down]`) instead of discarding accumulated progress.
+- **Searchable, Deduplicated & Prunable Memory + Scratch GC (`HarnessMetaTools.kt`, `HarnessPromptBuilder.kt`, `TokenBudgetManager.kt`):**
+  - Added `memory_search` and `memory_forget` tools plus cosine/exact deduplication and category tagging on `memory_save`.
+  - Replaced blind 2000-char memory truncation with relevance-ranked + recency-aware `HarnessPromptBuilder.loadRelevantMemory`.
+  - Added automatic `.harness/scratch/` garbage collection (`TokenBudgetManager.pruneScratchDir`).
+- **Intra-Turn Observation Masking, Structured Compaction & Skill Frontmatter Scoping (`ContextEngineer.kt`, `TokenBudgetManager.kt`, `SkillEngine.kt`, `MainViewModel.kt`):**
+  - `ContextEngineer.maskStaleToolObservations` now also condenses older tool outputs inside long single turns (keeping the newest 3 active tool observations full-detail) and supports optional `progressiveCloudTools`.
+  - Upgraded `TokenBudgetManager.compactMessages` to structured semantic summaries (`Goals`, `Modified files`, `Tools run`, `Decisions/Findings`, `Prior errors`).
+  - `SkillEngine` now parses YAML `allowed-tools`, `read-only`, and `model` frontmatter and enforces them automatically in `MainViewModel` & `AgentGraphEngine`.
+- **Subagent Depth Guard & Multi-Agent Supervisor Synthesis (`AgentGraphEngine.kt`, `HarnessMetaTools.kt`, `MultiAgentCoordinator.kt`):**
+  - Enforced `MAX_SUBAGENT_DEPTH = 2` to prevent infinite recursive `delegate_subagent` loops.
+  - Added an LLM Supervisor Synthesis pass in `MultiAgentCoordinator` to unify parallel specialist reports into a single deduplicated answer with collapsible raw reports.
+- **Project Micro-Versioning Rule (`AGENTS.md`):** Locked micro-versioning convention (`1.4.2` → `1.4.3`) for future sessions.
+
+### Fixed
+- **Terminal Sandbox Hardening (`TerminalSessionManager.kt`, `EvalSuite.kt`):**
+  - Enforced workspace containment on `resolveChild` and `cd` so built-in terminal commands cannot escape the workspace unless All Files Access is enabled.
+  - Hardened `isSafeUtilityCommand` to reject shell metacharacters (`;`, `&`, `|`, `` ` ``, `$(`, `>`, `<`) and `..`/absolute paths from bypassing `Balanced`-mode HITL approval, and scrubbed sensitive env vars (`API_KEY`, `SECRET`, `TOKEN`, `PASSWORD`) from child shell processes.
+- **KV-Cache Stability (`HarnessPromptBuilder.kt`):** Switched pinned `buildEnvironmentSnapshot` from minute-precision `yyyy-MM-dd HH:mm` to date-only `yyyy-MM-dd` and moved volatile memory/plan/RAG blocks to the tail so `llama.cpp` and cloud prompt caches stay warm across turns.
+- **Agent-Managed Plan Overwrite Bug (`VerifyNode.kt`, `HarnessMetaTools.kt`, `AgentGraphEngine.kt`):** Stopped `VerifyNode` from prematurely marking agent-managed `update_plan` steps `COMPLETED` on every read/search tool call; fixed `update_plan` revision incrementing and added `.harness/plans/<threadId>.md` persistence.
+
 ## [1.4.2] - 2026-12-26
 
 ### Added

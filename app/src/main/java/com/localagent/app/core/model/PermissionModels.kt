@@ -85,6 +85,11 @@ data class PermissionPolicy(
     val maxSteps: Int = 12,
     val recursionLimit: Int = 24,
     val tokenBudget: Int = 4096,
+    val maxRunTokens: Int = 0,
+    val gracefulBudgetWindDown: Boolean = true,
+    val preCompletionVerifyEnabled: Boolean = true,
+    val progressiveCloudTools: Boolean = false,
+    val allowedToolNames: Set<String> = emptySet(),
     val ownerActorId: String = "local-owner",
     val planGateActive: Boolean = false
 )

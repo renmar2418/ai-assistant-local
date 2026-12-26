@@ -222,11 +222,15 @@ class ControlsNode(
     private fun evaluateBalanced(def: ToolDefinition, argsJson: String): String? = when (def.riskLevel) {
         ToolRiskLevel.READ_ONLY, ToolRiskLevel.NETWORK_READ, ToolRiskLevel.WRITE_LOCAL -> null
         ToolRiskLevel.EXECUTE_COMMAND -> {
-            val cmd = runCatching {
-                json.parseToJsonElement(argsJson).jsonObject["command"]?.jsonPrimitive?.contentOrNull.orEmpty()
-            }.getOrDefault("")
-            if (TerminalSessionManager.isSafeUtilityCommand(cmd)) null
-            else "Balanced mode requires approval for shell command: '$cmd'."
+            if (def.name == "code_exec") {
+                null // Strictly sandboxed pure-compute JS runtime
+            } else {
+                val cmd = runCatching {
+                    json.parseToJsonElement(argsJson).jsonObject["command"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                }.getOrDefault("")
+                if (TerminalSessionManager.isSafeUtilityCommand(cmd)) null
+                else "Balanced mode requires approval for shell command: '$cmd'."
+            }
         }
         ToolRiskLevel.NETWORK_WRITE -> "Balanced mode requires approval for interactive web/remote write '${def.name}'."
         ToolRiskLevel.DESTRUCTIVE -> "Balanced mode requires approval for destructive action '${def.name}'."

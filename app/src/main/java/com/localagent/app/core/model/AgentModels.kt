@@ -94,7 +94,8 @@ data class ExecutionPlan(
     val steps: List<PlanStep> = emptyList(),
     val revision: Int = 1,
     val reflectionNotes: String? = null,
-    val awaitingApproval: Boolean = false
+    val awaitingApproval: Boolean = false,
+    val autoAdvance: Boolean = false
 )
 
 @Serializable
@@ -212,6 +213,10 @@ data class AgentGraphState(
     val errorMessage: String? = null,
     val policy: PermissionPolicy = PermissionPolicy(),
     val agentMode: AgentMode = AgentMode.SINGLE,
+    val runTokensUsed: Int = 0,
+    val budgetWindDownTriggered: Boolean = false,
+    val completionVerifyRetries: Int = 0,
+    val subagentDepth: Int = 0,
     val updatedAtMs: Long = System.currentTimeMillis()
 )
 

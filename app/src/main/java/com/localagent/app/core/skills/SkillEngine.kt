@@ -8,7 +8,10 @@ data class HarnessSkill(
     val description: String,
     val filePath: String,
     val instructions: String,
-    val isRuntimeAction: Boolean = false
+    val isRuntimeAction: Boolean = false,
+    val allowedTools: Set<String> = emptySet(),
+    val readOnly: Boolean = false,
+    val preferredModel: String = ""
 )
 
 data class ResolvedSkillPrompt(
@@ -24,7 +27,10 @@ data class MultiSkillResolution(
     val displayPrompt: String,
     val isPlanMode: Boolean,
     val isGrillMe: Boolean,
-    val isCompactAction: Boolean
+    val isCompactAction: Boolean,
+    val allowedTools: Set<String> = emptySet(),
+    val readOnly: Boolean = false,
+    val preferredModel: String = ""
 )
 
 /**
@@ -205,6 +211,9 @@ class SkillEngine(private val workspaceDir: File) {
 
         val isPlan = nonRuntime.any { it.command.equals("plan", ignoreCase = true) }
         val isGrill = nonRuntime.any { it.command.equals("grill-me", ignoreCase = true) }
+        val combinedReadOnly = isPlan || nonRuntime.any { it.readOnly }
+        val combinedAllowedTools = nonRuntime.flatMap { it.allowedTools }.toSet()
+        val resolvedPreferredModel = nonRuntime.firstNotNullOfOrNull { it.preferredModel.takeIf { m -> m.isNotBlank() } }.orEmpty()
 
         val effective = buildString {
             if (nonRuntime.size == 1) {
@@ -223,6 +232,9 @@ class SkillEngine(private val workspaceDir: File) {
             if (isPlan) {
                 appendLine()
                 appendLine("[PLAN MODE GATE ACTIVE: Read-only inspection & `update_plan` are allowed. Do NOT apply mutating writes or shell edits until the user approves the plan.]")
+            } else if (combinedReadOnly) {
+                appendLine()
+                appendLine("[READ-ONLY SKILL GATE ACTIVE: Inspection and analysis only — mutating writes require explicit user approval.]")
             }
             appendLine()
             append(
@@ -238,7 +250,10 @@ class SkillEngine(private val workspaceDir: File) {
             displayPrompt = displayPrompt,
             isPlanMode = isPlan,
             isGrillMe = isGrill,
-            isCompactAction = false
+            isCompactAction = false,
+            allowedTools = combinedAllowedTools,
+            readOnly = combinedReadOnly,
+            preferredModel = resolvedPreferredModel
         )
     }
 
@@ -265,6 +280,9 @@ class SkillEngine(private val workspaceDir: File) {
         val cmd = rawName.lowercase().replace(Regex("[^a-z0-9_-]"), "-")
         var title = cmd.split('-', '_').joinToString(" ") { w -> w.replaceFirstChar { it.uppercase() } }
         var description = "Custom workspace skill (${file.name})"
+        var allowedTools = emptySet<String>()
+        var readOnly = false
+        var preferredModel = ""
         var body = text.trim()
 
         if (body.startsWith("---")) {
@@ -277,6 +295,15 @@ class SkillEngine(private val workspaceDir: File) {
                     when (key) {
                         "title", "name" -> if (value.isNotBlank()) title = value
                         "description" -> if (value.isNotBlank()) description = value
+                        "read-only", "readonly" -> readOnly = value.equals("true", ignoreCase = true)
+                        "model" -> if (value.isNotBlank()) preferredModel = value
+                        "allowed-tools", "allowed_tools", "tools" -> {
+                            allowedTools = value.removeSurrounding("[", "]")
+                                .split(',', ' ')
+                                .map { it.trim().removeSurrounding("\"").removeSurrounding("'") }
+                                .filter { it.isNotBlank() }
+                                .toSet()
+                        }
                     }
                 }
                 body = body.substring(endIdx + 4).trim()
@@ -287,7 +314,10 @@ class SkillEngine(private val workspaceDir: File) {
             title = title,
             description = description,
             filePath = relPath,
-            instructions = body
+            instructions = body,
+            allowedTools = allowedTools,
+            readOnly = readOnly,
+            preferredModel = preferredModel
         )
     }
 

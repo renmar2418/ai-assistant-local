@@ -47,6 +47,7 @@ object TokenBudgetManager {
                 val safeId = toolCallId.replace(Regex("[^a-zA-Z0-9_-]"), "_").take(32).ifBlank { "out" }
                 val file = File(scratchDir, "tool_$safeId.txt")
                 file.writeText(output, Charsets.UTF_8)
+                pruneScratchDir(scratchDir)
                 spillRef = " Full output saved to .harness/scratch/${file.name} — use file_read(path, startLine, endLine) or file_search to inspect."
             }
         }
@@ -144,18 +145,11 @@ object TokenBudgetManager {
 
         val keptTail = keptUnits.flatten()
         val summary = if (droppedMessages.isNotEmpty()) {
-            val highlights = droppedMessages
-                .filter { it.role != ChatRole.TOOL || it.content.length <= 160 }
-                .takeLast(5)
-                .joinToString(" | ") { m ->
-                    val tag = if (m.role == ChatRole.TOOL) "tool(${m.toolName ?: "tool"})" else m.role.name.lowercase()
-                    "$tag: ${m.content.replace('\n', ' ').take(90)}"
-                }
             listOf(
                 ChatMessage(
                     id = "compacted-summary",
                     role = ChatRole.SYSTEM,
-                    content = "[Compacted ${droppedMessages.size} earlier messages to stay within token budget=$safeBudget]: $highlights"
+                    content = buildStructuredCompactionSummary(droppedMessages, safeBudget)
                 )
             )
         } else {
@@ -163,6 +157,99 @@ object TokenBudgetManager {
         }
 
         return systemMessages + summary + keptTail
+    }
+
+    /**
+     * Structured Semantic Compaction (Component 8):
+     * Preserves User Goals, Modified Files, Tools Used, Key Decisions, and Recent Errors instead of
+     * blind 90-character slices when compacting long sessions.
+     */
+    fun buildStructuredCompactionSummary(droppedMessages: List<ChatMessage>, tokenBudget: Int): String {
+        val userGoals = droppedMessages
+            .filter { it.role == ChatRole.USER && it.content.isNotBlank() }
+            .takeLast(3)
+            .map { it.content.replace('\n', ' ').trim().take(110) }
+
+        val modifiedFiles = droppedMessages
+            .filter { it.role == ChatRole.TOOL && !it.diffPreview.isNullOrBlank() }
+            .mapNotNull { m ->
+                m.diffPreview?.lines()?.firstOrNull { it.startsWith("+++ b/") }?.removePrefix("+++ b/")?.trim()
+            }
+            .distinct()
+            .takeLast(8)
+
+        val toolsUsed = droppedMessages
+            .filter { it.role == ChatRole.TOOL && !it.toolName.isNullOrBlank() }
+            .mapNotNull { it.toolName }
+            .groupingBy { it }
+            .eachCount()
+            .entries
+            .sortedByDescending { it.value }
+            .take(6)
+            .map { "${it.key}×${it.value}" }
+
+        val keyReplies = droppedMessages
+            .filter { it.role == ChatRole.ASSISTANT && it.content.isNotBlank() && it.toolCalls.isEmpty() }
+            .takeLast(2)
+            .map { it.content.replace('\n', ' ').trim().take(130) }
+
+        val errors = droppedMessages
+            .filter { it.role == ChatRole.TOOL && !it.toolSuccess }
+            .takeLast(2)
+            .map { "${it.toolName ?: "tool"}: ${it.content.replace('\n', ' ').take(90)}" }
+
+        return buildString {
+            appendLine("[Compacted ${droppedMessages.size} earlier messages (budget=$tokenBudget)]:")
+            if (userGoals.isNotEmpty()) appendLine("- Goals: ${userGoals.joinToString(" | ")}")
+            if (modifiedFiles.isNotEmpty()) appendLine("- Modified files: ${modifiedFiles.joinToString(", ")}")
+            if (toolsUsed.isNotEmpty()) appendLine("- Tools run: ${toolsUsed.joinToString(", ")}")
+            if (keyReplies.isNotEmpty()) appendLine("- Decisions/Findings: ${keyReplies.joinToString(" | ")}")
+            if (errors.isNotEmpty()) appendLine("- Prior errors: ${errors.joinToString(" | ")}")
+        }.trimEnd()
+    }
+
+    /**
+     * Scratch-file garbage collector (Component 5: Filesystem):
+     * Prunes `.harness/scratch/` files exceeding age, count, or total byte ceilings so long-lived
+     * workspaces never accumulate unbounded spilled tool outputs.
+     */
+    fun pruneScratchDir(
+        scratchDir: File,
+        maxFiles: Int = 40,
+        maxTotalBytes: Long = 2_000_000L,
+        maxAgeMs: Long = 7L * 24 * 60 * 60 * 1000L,
+        nowMs: Long = System.currentTimeMillis()
+    ): Int {
+        if (!scratchDir.exists() || !scratchDir.isDirectory) return 0
+        val files = scratchDir.listFiles { f -> f.isFile }?.toMutableList() ?: return 0
+        if (files.isEmpty()) return 0
+
+        var deleted = 0
+        val iter = files.iterator()
+        while (iter.hasNext()) {
+            val f = iter.next()
+            if (nowMs - f.lastModified() > maxAgeMs) {
+                if (runCatching { f.delete() }.getOrDefault(false)) {
+                    deleted++
+                    iter.remove()
+                }
+            }
+        }
+
+        // Oldest first for count and byte-budget trimming
+        files.sortBy { it.lastModified() }
+        var totalBytes = files.sumOf { it.length() }
+        var idx = 0
+        while (idx < files.size && (files.size - idx > maxFiles || totalBytes > maxTotalBytes)) {
+            val f = files[idx]
+            val len = f.length()
+            if (runCatching { f.delete() }.getOrDefault(false)) {
+                deleted++
+                totalBytes -= len
+            }
+            idx++
+        }
+        return deleted
     }
 }
 

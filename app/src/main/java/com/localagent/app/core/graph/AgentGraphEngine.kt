@@ -177,7 +177,8 @@ class AgentGraphEngine(
         sessionAllowedTools: Set<String> = emptySet(),
         llmConfigOverride: LlmConfig? = null,
         displayUserContent: String? = null,
-        attachedChips: List<String> = emptyList()
+        attachedChips: List<String> = emptyList(),
+        subagentDepth: Int = 0
     ): Flow<GraphStreamEvent> = flow {
         val traceId = "tr-${UUID.randomUUID().toString().take(12)}"
         val previousState = checkpointStore.getLatestCheckpoint(threadId)?.state
@@ -218,7 +219,8 @@ class AgentGraphEngine(
             status = GraphRunStatus.RUNNING,
             guardrailWarnings = warnings,
             policy = policy,
-            agentMode = agentMode
+            agentMode = agentMode,
+            subagentDepth = subagentDepth
         )
 
         saveCheckpoint(initialState, parentId = null)
@@ -328,17 +330,49 @@ class AgentGraphEngine(
         var pendingReflectionHint: String? = null
 
         while (state.status == GraphRunStatus.RUNNING) {
-            // Hard recursion & step limit protection
-            if (state.recursionCount >= state.policy.recursionLimit || state.stepCount >= state.policy.maxSteps) {
+            val effectiveMaxRunTokens = when {
+                state.policy.maxRunTokens > 0 -> state.policy.maxRunTokens
+                llmConfig.providerType == ModelProviderType.OPENAI_COMPATIBLE -> 160_000
+                else -> 0
+            }
+            val tokenLimitHit = effectiveMaxRunTokens > 0 && state.runTokensUsed >= effectiveMaxRunTokens
+
+            // Hard recursion & step limit protection (with optional graceful wind-down synthesis for productive runs)
+            val hardLimitHit = state.recursionCount >= state.policy.recursionLimit || state.stepCount >= state.policy.maxSteps || tokenLimitHit
+            if (hardLimitHit) {
+                val canGracefulWindDown = state.policy.gracefulBudgetWindDown &&
+                    !state.budgetWindDownTriggered &&
+                    state.stepCount >= 1 &&
+                    state.consecutiveFailures == 0
+                if (!canGracefulWindDown) {
+                    val reason = if (tokenLimitHit) {
+                        "Stopped: per-run token budget ceiling reached (${state.runTokensUsed}/$effectiveMaxRunTokens tokens)."
+                    } else {
+                        "Stopped: recursion/step limit reached (${state.recursionCount}/${state.policy.recursionLimit})."
+                    }
+                    state = state.copy(
+                        status = GraphRunStatus.RECURSION_LIMIT_REACHED,
+                        currentNode = GraphNodeName.END,
+                        errorMessage = reason,
+                        updatedAtMs = System.currentTimeMillis()
+                    )
+                    lastCheckpointId = saveCheckpoint(state, lastCheckpointId)
+                    emit(GraphStreamEvent.RunFailed(state.errorMessage!!, state))
+                    return@flow
+                }
+                // Trigger 1 final tool-free synthesis turn so accumulated progress isn't lost!
+                val windDownMsg = ChatMessage(
+                    id = "winddown-${UUID.randomUUID().toString().take(8)}",
+                    role = ChatRole.SYSTEM,
+                    content = "[Harness Budget Wind-Down] Step or token budget reached (${state.stepCount}/${state.policy.maxSteps} steps, ${state.runTokensUsed} tokens). Do NOT call any more tools. Provide a concise final summary of everything completed, verified findings, and any remaining TODOs."
+                )
                 state = state.copy(
-                    status = GraphRunStatus.RECURSION_LIMIT_REACHED,
-                    currentNode = GraphNodeName.END,
-                    errorMessage = "Stopped: recursion/step limit reached (${state.recursionCount}/${state.policy.recursionLimit}).",
+                    messages = state.messages + windDownMsg,
+                    pendingToolCalls = emptyList(),
+                    budgetWindDownTriggered = true,
+                    currentNode = GraphNodeName.AGENT,
                     updatedAtMs = System.currentTimeMillis()
                 )
-                lastCheckpointId = saveCheckpoint(state, lastCheckpointId)
-                emit(GraphStreamEvent.RunFailed(state.errorMessage!!, state))
-                return@flow
             }
 
             state = state.copy(recursionCount = state.recursionCount + 1)
@@ -361,15 +395,19 @@ class AgentGraphEngine(
                 }
 
                 GraphNodeName.AGENT -> {
-                    val allEnabledTools = allowedToolsFor(state.policy, specialistRole)
-                    val selectedTools = ContextEngineer.selectToolsForPrompt(
-                        prompt = state.userPrompt,
-                        history = state.messages,
-                        enabledTools = allEnabledTools,
-                        policy = state.policy,
-                        specialistRole = specialistRole,
-                        isCompactTier = isCompactTier
-                    )
+                    val allEnabledTools = allowedToolsFor(state.policy, specialistRole, state.subagentDepth)
+                    val selectedTools = if (state.budgetWindDownTriggered) {
+                        emptyList()
+                    } else {
+                        ContextEngineer.selectToolsForPrompt(
+                            prompt = state.userPrompt,
+                            history = state.messages,
+                            enabledTools = allEnabledTools,
+                            policy = state.policy,
+                            specialistRole = specialistRole,
+                            isCompactTier = isCompactTier
+                        )
+                    }
                     val ragPack = ContextEngineer.buildRagContextBlock(state.userPrompt, ragEngine, state.policy)
                     val dedupHistory = ContextEngineer.maskStaleToolObservations(
                         ContextEngineer.deduplicateHistory(state.messages)
@@ -471,29 +509,64 @@ class AgentGraphEngine(
                         )
                     )?.let { emit(GraphStreamEvent.SpanRecorded(it)) }
 
+                    val turnTokens = (resp.promptTokens + resp.completionTokens).takeIf { it > 0 }
+                        ?: (TokenBudgetManager.estimateTokens(reqMessages) + TokenBudgetManager.estimateTokens(resp.content))
+                    val nextRunTokens = state.runTokensUsed + turnTokens
+
                     if (resp.toolCalls.isNotEmpty()) {
                         state = state.copy(
                             messages = state.messages + assistantMsg,
                             pendingToolCalls = resp.toolCalls,
                             stepCount = state.stepCount + 1,
+                            runTokensUsed = nextRunTokens,
                             currentNode = GraphNodeName.CONTROLS,
                             updatedAtMs = System.currentTimeMillis()
                         )
                     } else {
+                        // Component 11: Pre-Completion Verification Gate before accepting COMPLETED
+                        val preVerify = VerifyNode.verifyBeforeCompletion(
+                            state = state.copy(runTokensUsed = nextRunTokens),
+                            workspaceDir = workspaceDir,
+                            hookEngine = hookEngine
+                        )
+                        if (!preVerify.passed && !preVerify.diagnosticHint.isNullOrBlank()) {
+                            val gateMsg = ChatMessage(
+                                id = "verify-gate-${UUID.randomUUID().toString().take(8)}",
+                                role = ChatRole.SYSTEM,
+                                content = preVerify.diagnosticHint
+                            )
+                            recordAndEmitSpan(
+                                state, "verify_pre_completion", GraphNodeName.VERIFY, spanStart, "BOUNCE",
+                                mapOf("issues" to preVerify.issues.joinToString(" | ").take(200))
+                            )?.let { emit(GraphStreamEvent.SpanRecorded(it)) }
+                            state = state.copy(
+                                messages = state.messages + assistantMsg + gateMsg,
+                                runTokensUsed = nextRunTokens,
+                                completionVerifyRetries = state.completionVerifyRetries + 1,
+                                currentNode = GraphNodeName.AGENT,
+                                updatedAtMs = System.currentTimeMillis()
+                            )
+                            lastCheckpointId = saveCheckpoint(state, lastCheckpointId)
+                            continue
+                        }
+
                         val completedPlan = state.plan?.let { p ->
                             if (state.policy.planGateActive || p.awaitingApproval) {
                                 p.copy(awaitingApproval = true)
-                            } else {
+                            } else if (p.autoAdvance) {
                                 p.copy(
                                     steps = p.steps.map { it.copy(status = PlanStepStatus.COMPLETED) },
                                     awaitingApproval = false
                                 )
+                            } else {
+                                p.copy(awaitingApproval = false)
                             }
                         }
                         state = state.copy(
                             messages = state.messages + assistantMsg,
                             plan = completedPlan,
                             finalAnswer = resp.content,
+                            runTokensUsed = nextRunTokens,
                             status = GraphRunStatus.COMPLETED,
                             currentNode = GraphNodeName.END,
                             updatedAtMs = System.currentTimeMillis()
@@ -809,10 +882,24 @@ class AgentGraphEngine(
                         rawResult.success,
                         if (rawResult.success) rawResult.output else rawResult.errorMessage.orEmpty()
                     )
+                    val postValidationIssues = if (rawResult.success) {
+                        hookEngine?.evaluatePostToolValidation(call).orEmpty()
+                    } else emptyList()
+                    if (postValidationIssues.isNotEmpty()) {
+                        val warn = "Post-tool validation failed: ${postValidationIssues.joinToString("; ") { it.message }}"
+                        newWarnings.add(warn)
+                        emit(GraphStreamEvent.GuardrailWarning(warn))
+                    }
 
                     emit(GraphStreamEvent.ToolFinished(rawResult))
                     val toolBody = if (rawResult.success) {
-                        rawResult.output
+                        if (postValidationIssues.isEmpty()) rawResult.output
+                        else buildString {
+                            appendLine(rawResult.output)
+                            appendLine("[PostTool Hook Validation Warning]:")
+                            postValidationIssues.forEach { appendLine("- [${it.ruleId}] ${it.message}") }
+                            append("Please fix the syntax issue above before finishing.")
+                        }
                     } else {
                         val hint = toolDiagnosticHint ?: VerifyNode.buildDiagnosticHint(call.name, rawResult.errorMessage.orEmpty())
                         "ERROR: ${rawResult.errorMessage}\n[Recovery Hint]: $hint"
@@ -969,12 +1056,13 @@ class AgentGraphEngine(
             } else null
         }
 
-        return parsed ?: ExecutionPlan(
+        return parsed?.copy(autoAdvance = true) ?: ExecutionPlan(
             goal = prompt.take(120),
             steps = listOf(
                 PlanStep("s1", "Inspect context and run relevant tools"),
                 PlanStep("s2", "Verify results and synthesize concise response")
-            )
+            ),
+            autoAdvance = true
         )
     }
 
@@ -1004,9 +1092,18 @@ class AgentGraphEngine(
         )
     }
 
-    private fun allowedToolsFor(policy: PermissionPolicy, specialistRole: SpecialistRole?) =
+    private fun allowedToolsFor(
+        policy: PermissionPolicy,
+        specialistRole: SpecialistRole?,
+        subagentDepth: Int = 0
+    ) =
         toolRegistry.listDefinitions(policy).filter { def ->
-            specialistRole == null || def.category in specialistRole.categories || def.category == ToolCategory.HARNESS
+            val roleOk = specialistRole == null || def.category in specialistRole.categories || def.category == ToolCategory.HARNESS
+            val depthOk = subagentDepth < MAX_SUBAGENT_DEPTH || def.name != "delegate_subagent"
+            val allowlistOk = policy.allowedToolNames.isEmpty() ||
+                def.name in policy.allowedToolNames ||
+                def.category == ToolCategory.HARNESS
+            roleOk && depthOk && allowlistOk
         }
 
     private fun saveCheckpoint(state: AgentGraphState, parentId: String?): String {
@@ -1048,6 +1145,8 @@ class AgentGraphEngine(
     }
 
     companion object {
+        const val MAX_SUBAGENT_DEPTH = 2
+
         private val planningKeywords = listOf(
             "file", "write", "create", "edit", "delete", "remove", "terminal", "shell",
             "command", "run ", "ls", "pwd", "tree", "calc", "browse", "http://", "https://",

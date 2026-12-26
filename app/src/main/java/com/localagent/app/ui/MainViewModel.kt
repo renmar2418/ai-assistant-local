@@ -407,13 +407,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }.trim()
 
         val isPlanMode = resolvedSkills?.isPlanMode == true
+        val isReadOnlySkill = resolvedSkills?.readOnly == true
         val isPlanningPhase = isPlanMode || resolvedSkills?.isGrillMe == true
-        val turnPolicy = s.policy.copy(planGateActive = isPlanMode)
+        val skillAllowedTools = resolvedSkills?.allowedTools.orEmpty()
+        val skillModelHint = resolvedSkills?.preferredModel?.takeIf { it.isNotBlank() }
+        val turnPolicy = s.policy.copy(
+            planGateActive = isPlanMode || isReadOnlySkill,
+            allowedToolNames = skillAllowedTools
+        )
 
-        // Resolve target LLM config: 1 @model override > Role Router (Plan vs Act) > Active Model
+        // Resolve target LLM config: 1 @model override > Skill model hint / Role Router (Plan vs Act) > Active Model
         val singleOverrideConfig: LlmConfig? = when {
             finalModels.size == 1 -> container.resolveConfigForTarget(finalModels.first(), s.llmConfig)
-            finalModels.isEmpty() -> container.resolveRoleConfig(isPlanningTurn = isPlanningPhase, baseConfig = s.llmConfig)
+            finalModels.isEmpty() -> container.resolveRoleConfig(
+                isPlanningTurn = isPlanningPhase,
+                modelHint = skillModelHint,
+                baseConfig = s.llmConfig
+            )
             else -> null
         }
         val activeTurnModelLabel = when {
