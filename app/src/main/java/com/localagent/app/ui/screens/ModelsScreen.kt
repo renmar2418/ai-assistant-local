@@ -640,17 +640,22 @@ fun ModelsScreen(state: MainUiState, vm: MainViewModel) {
                                     }
                                 }
 
-                                // Connected Cloud Keys quick switcher
+                                // Connected Cloud Keys quick switcher (supports multiple keys per provider + health badges)
                                 val readyClouds = state.cloudProfiles.filter { p ->
                                     val pr = CloudProviderCatalog.byId(p.presetId)
                                     p.isReady(pr?.requiresApiKey ?: true) && p.presetId != "custom"
                                 }
                                 if (readyClouds.isNotEmpty()) {
                                     HorizontalDivider(color = ext.hairline)
-                                    Text("Connected Free Keys", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = cs.onSurfaceVariant)
+                                    Text("Connected API Keys (${readyClouds.size})", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = cs.onSurfaceVariant)
                                     readyClouds.forEach { prof ->
+                                        val effId = prof.effectiveId()
+                                        val preset = CloudProviderCatalog.byId(prof.presetId)
+                                        val activeProfId = state.llmConfig.activeCloudProfileId.ifBlank { state.llmConfig.activeCloudPresetId }
                                         val isActive = state.llmConfig.providerType == ModelProviderType.OPENAI_COMPATIBLE &&
-                                            state.llmConfig.activeCloudPresetId == prof.presetId
+                                            activeProfId == effId
+                                        val health = state.providerHealth[effId]
+                                        val coolingSec = health?.cooldownRemainingSec() ?: 0L
                                         Row(
                                             modifier = Modifier
                                                 .fillMaxWidth()
@@ -659,11 +664,27 @@ fun ModelsScreen(state: MainUiState, vm: MainViewModel) {
                                                 .padding(horizontal = 10.dp, vertical = 8.dp),
                                             verticalAlignment = Alignment.CenterVertically
                                         ) {
-                                            Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(if (isActive) ext.success else cs.primary))
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(7.dp)
+                                                    .clip(CircleShape)
+                                                    .background(if (coolingSec > 0L) ext.warning else if (isActive) ext.success else cs.primary)
+                                            )
                                             Spacer(Modifier.width(8.dp))
                                             Column(modifier = Modifier.weight(1f)) {
-                                                Text(prof.displayName, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = cs.onSurface)
-                                                Text(prof.modelName, fontSize = 11.sp, color = cs.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                Text(
+                                                    "${prof.friendlyAccountName(preset)} · ${prof.rosterModels(preset).size} models",
+                                                    fontSize = 12.5.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = cs.onSurface
+                                                )
+                                                Text(
+                                                    if (coolingSec > 0L) "Cooldown ${coolingSec}s · ${prof.modelName}" else prof.modelName,
+                                                    fontSize = 11.sp,
+                                                    color = if (coolingSec > 0L) ext.warning else cs.onSurfaceVariant,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
                                             }
                                             Text(
                                                 if (isActive) "Active" else "Use",
@@ -671,6 +692,12 @@ fun ModelsScreen(state: MainUiState, vm: MainViewModel) {
                                                 fontWeight = FontWeight.Bold,
                                                 color = if (isActive) ext.success else cs.primary
                                             )
+                                            IconButton(
+                                                onClick = { vm.deleteCloudProfile(effId) },
+                                                modifier = Modifier.size(26.dp)
+                                            ) {
+                                                Icon(Icons.Default.DeleteOutline, contentDescription = "Remove", tint = cs.onSurfaceVariant, modifier = Modifier.size(15.dp))
+                                            }
                                         }
                                     }
                                 }

@@ -22,6 +22,7 @@ data class LlmConfig(
     val performancePreset: PerformancePreset = PerformancePreset.BALANCED,
     val promptCacheEnabled: Boolean = true,
     val activeCloudPresetId: String = "",
+    val activeCloudProfileId: String = "",
     val autoFailoverEnabled: Boolean = true,
     val offlineLocalFallbackEnabled: Boolean = true
 )

@@ -28,7 +28,7 @@ object ContextEngineer {
     private val coreToolNames = setOf(
         "web_search", "web_fetch", "deep_research", "ask_user",
         "file_list", "file_read", "file_edit", "file_search", "file_glob",
-        "terminal_exec", "update_plan"
+        "terminal_exec", "update_plan", "use_skill"
     )
 
     private val categoryKeywords: Map<ToolCategory, List<String>> = mapOf(
@@ -39,7 +39,7 @@ object ContextEngineer {
         ToolCategory.MCP to listOf("note", "remember", "task", "todo", "reminder", "preference", "mcp", "memory"),
         ToolCategory.RAG to listOf("rag", "knowledge", "search doc", "indexed", "ingest", "document"),
         ToolCategory.ANDROID to listOf("clipboard", "copy", "paste", "share", "intent", "alarm", "timer", "android", "phone"),
-        ToolCategory.HARNESS to listOf("plan", "delegate", "subagent", "memory", "agents.md")
+        ToolCategory.HARNESS to listOf("plan", "delegate", "subagent", "memory", "agents.md", "skill", "hook", "custom")
     )
 
     fun isTrivialGreeting(prompt: String): Boolean {

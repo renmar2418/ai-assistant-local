@@ -14,16 +14,16 @@ data class FailoverCandidate(
 )
 
 /**
- * Smart Auto-Failover LLM Client:
- * - Rotates through configured free cloud providers automatically when hitting HTTP 429 (rate limit),
- *   HTTP 5xx, or network/timeout errors.
- * - Optionally falls back to a loaded on-device local `.gguf` model when offline.
+ * Smart Health-Aware Auto-Failover LLM Client:
+ * - Uses [ProviderHealthTracker] to skip keys currently cooling down after HTTP 429 (`Retry-After`).
+ * - Rotates cleanly through same-key fallback models, cross-provider healthy keys, and optional offline `.gguf`.
  * - In streaming mode, fails over cleanly before any visible tokens are emitted so responses never splice.
  */
 class FailoverLlmClient(
     private val primaryClient: LlmClient,
     private val fallbackCandidatesProvider: () -> List<FailoverCandidate>,
     private val autoFailoverEnabled: () -> Boolean = { true },
+    private val healthTracker: ProviderHealthTracker? = null,
     private val onFailoverNotice: (String) -> Unit = {}
 ) : LlmClient {
     override val providerType: ModelProviderType get() = primaryClient.providerType
@@ -33,23 +33,36 @@ class FailoverLlmClient(
         var lastError: Throwable? = null
 
         for ((idx, candidate) in chain.withIndex()) {
+            val healthKey = healthTracker?.keyFor(candidate.config).orEmpty()
+            val start = System.currentTimeMillis()
             try {
                 val resp = candidate.client.generate(request.copy(config = candidate.config))
+                healthTracker?.recordSuccess(
+                    profileKey = healthKey,
+                    latencyMs = System.currentTimeMillis() - start,
+                    estimatedTokens = resp.promptTokens + resp.completionTokens
+                )
                 if (idx > 0) {
-                    onFailoverNotice("Switched to ${candidate.label} (${shortReason(lastError)})")
+                    val reason = if (lastError != null) shortReason(lastError) else "cooldown skip"
+                    onFailoverNotice("Switched to ${candidate.label} ($reason)")
                 }
                 return resp
             } catch (err: Throwable) {
                 lastError = err
+                if (isRateLimitError(err)) {
+                    val retrySec = ProviderHealthTracker.parseRetryAfterSeconds(err.message)
+                    healthTracker?.recordRateLimit(healthKey, retrySec)
+                }
                 val canRotate = autoFailoverEnabled() && idx < chain.lastIndex && isFailoverWorthy(err)
                 if (canRotate) {
                     continue
                 }
                 if (idx == chain.lastIndex && isRateLimitError(err)) {
-                    // Single respectful retry on final provider if rate-limited
                     delay(1200L)
                     try {
-                        return candidate.client.generate(request.copy(config = candidate.config))
+                        val retryResp = candidate.client.generate(request.copy(config = candidate.config))
+                        healthTracker?.recordSuccess(healthKey, System.currentTimeMillis() - start, retryResp.promptTokens + retryResp.completionTokens)
+                        return retryResp
                     } catch (retryErr: Throwable) {
                         throw retryErr
                     }
@@ -65,20 +78,32 @@ class FailoverLlmClient(
         var lastError: Throwable? = null
 
         for ((idx, candidate) in chain.withIndex()) {
+            val healthKey = healthTracker?.keyFor(candidate.config).orEmpty()
+            val start = System.currentTimeMillis()
             var emittedAnyVisible = false
+            var totalTokens = 0
             try {
                 if (idx > 0) {
-                    onFailoverNotice("Failover -> ${candidate.label} (${shortReason(lastError)})")
+                    val reason = if (lastError != null) shortReason(lastError) else "cooldown skip"
+                    onFailoverNotice("Failover -> ${candidate.label} ($reason)")
                 }
                 candidate.client.streamGenerate(request.copy(config = candidate.config)).collect { chunk ->
                     if (chunk.delta.isNotEmpty() || chunk.thinkingDelta.isNotEmpty() || chunk.toolCallDraftName != null) {
                         emittedAnyVisible = true
                     }
+                    chunk.finalResponse?.let { fr ->
+                        totalTokens = fr.promptTokens + fr.completionTokens
+                    }
                     emit(chunk)
                 }
+                healthTracker?.recordSuccess(healthKey, System.currentTimeMillis() - start, totalTokens)
                 return@flow
             } catch (err: Throwable) {
                 lastError = err
+                if (isRateLimitError(err)) {
+                    val retrySec = ProviderHealthTracker.parseRetryAfterSeconds(err.message)
+                    healthTracker?.recordRateLimit(healthKey, retrySec)
+                }
                 val canRotate = !emittedAnyVisible && autoFailoverEnabled() && idx < chain.lastIndex && isFailoverWorthy(err)
                 if (canRotate) {
                     continue
@@ -101,9 +126,15 @@ class FailoverLlmClient(
         val extras = fallbackCandidatesProvider().filterNot {
             it.config.providerType == primaryConfig.providerType &&
                 it.config.baseUrl.equals(primaryConfig.baseUrl, ignoreCase = true) &&
-                it.config.modelName == primaryConfig.modelName
+                it.config.modelName == primaryConfig.modelName &&
+                it.config.apiKey == primaryConfig.apiKey
         }
-        return listOf(primary) + extras
+        val combined = listOf(primary) + extras
+        val tracker = healthTracker ?: return combined
+        // Prefer healthy (non-cooling) providers ahead of rate-limited keys!
+        val healthy = combined.filterNot { tracker.isCoolingDown(tracker.keyFor(it.config)) }
+        val cooling = combined.filter { tracker.isCoolingDown(tracker.keyFor(it.config)) }
+        return if (healthy.isNotEmpty()) healthy + cooling else combined
     }
 
     companion object {

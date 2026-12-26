@@ -1,6 +1,8 @@
 package com.localagent.app.core.graph
 
 import com.localagent.app.core.guardrails.GuardrailsEngine
+import com.localagent.app.core.guardrails.HookEngine
+import com.localagent.app.core.llm.CloudProviderCatalog
 import com.localagent.app.core.llm.ContextEngineer
 import com.localagent.app.core.llm.HarnessPromptBuilder
 import com.localagent.app.core.llm.LlmClient
@@ -50,7 +52,9 @@ class AgentGraphEngine(
     private val controlsNode: ControlsNode = ControlsNode(toolRegistry),
     private val ragEngine: HybridRagEngine? = null,
     private val workspaceDir: File? = null,
-    private val fileAccessManager: FileAccessManager? = null
+    private val fileAccessManager: FileAccessManager? = null,
+    private val hookEngine: HookEngine? = null,
+    private val llmClientForConfigProvider: ((LlmConfig) -> LlmClient)? = null
 ) {
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
@@ -170,7 +174,10 @@ class AgentGraphEngine(
         agentMode: AgentMode = AgentMode.SINGLE,
         existingMessages: List<ChatMessage> = emptyList(),
         specialistRole: SpecialistRole? = null,
-        sessionAllowedTools: Set<String> = emptySet()
+        sessionAllowedTools: Set<String> = emptySet(),
+        llmConfigOverride: LlmConfig? = null,
+        displayUserContent: String? = null,
+        attachedChips: List<String> = emptyList()
     ): Flow<GraphStreamEvent> = flow {
         val traceId = "tr-${UUID.randomUUID().toString().take(12)}"
         val previousState = checkpointStore.getLatestCheckpoint(threadId)?.state
@@ -180,11 +187,12 @@ class AgentGraphEngine(
         val initialMessages = baseHistory + ChatMessage(
             id = "msg-${UUID.randomUUID().toString().take(8)}",
             role = ChatRole.USER,
-            content = userPrompt
+            content = userPrompt,
+            attachedChips = attachedChips
         )
 
         val warnings = mutableListOf<String>()
-        val inj = GuardrailsEngine.detectPromptInjection(userPrompt)
+        val inj = GuardrailsEngine.detectPromptInjection(displayUserContent ?: userPrompt)
         if (inj.detected) {
             val w = "Prompt-injection pattern detected (${inj.severity}): ${inj.matchedPatterns.joinToString(", ")}"
             warnings.add(w)
@@ -201,7 +209,7 @@ class AgentGraphEngine(
         val initialState = AgentGraphState(
             threadId = threadId,
             traceId = traceId,
-            userPrompt = userPrompt,
+            userPrompt = displayUserContent?.takeIf { it.isNotBlank() } ?: userPrompt,
             messages = initialMessages,
             plan = previousState?.plan,
             sessionAllowedTools = inheritedSessionAllowed,
@@ -214,7 +222,7 @@ class AgentGraphEngine(
         )
 
         saveCheckpoint(initialState, parentId = null)
-        executeLoop(initialState, specialistRole).collect { emit(it) }
+        executeLoop(initialState, specialistRole, llmConfigOverride).collect { emit(it) }
     }
 
     /**
@@ -304,11 +312,17 @@ class AgentGraphEngine(
 
     private fun executeLoop(
         startState: AgentGraphState,
-        specialistRole: SpecialistRole?
+        specialistRole: SpecialistRole?,
+        llmConfigOverride: LlmConfig? = null
     ): Flow<GraphStreamEvent> = flow {
         var state = startState
-        val llmClient = llmClientProvider()
-        val llmConfig = llmConfigProvider()
+        val llmConfig = llmConfigOverride ?: llmConfigProvider()
+        val llmClient = llmClientForConfigProvider?.invoke(llmConfig) ?: llmClientProvider()
+        val activeModelDisplay = when (llmConfig.providerType) {
+            ModelProviderType.OPENAI_COMPATIBLE -> CloudProviderCatalog.formatFriendlyModelName(llmConfig.modelName)
+            ModelProviderType.LOCAL_GGUF -> llmConfig.modelName.ifBlank { "GGUF" }
+            ModelProviderType.MOCK -> "Mock"
+        }
         val isCompactTier = HarnessPromptBuilder.isCompactLocalTier(llmConfig)
         var lastCheckpointId: String? = checkpointStore.getLatestCheckpoint(state.threadId)?.checkpointId
         var pendingReflectionHint: String? = null
@@ -435,7 +449,8 @@ class AgentGraphEngine(
                         specialistRole = specialistRole,
                         thinking = resp.thinking,
                         perfSummary = perfSummary,
-                        durationMs = elapsedMs
+                        durationMs = elapsedMs,
+                        modelLabel = activeModelDisplay
                     )
                     emit(GraphStreamEvent.AssistantMessage(assistantMsg))
 
@@ -466,7 +481,14 @@ class AgentGraphEngine(
                         )
                     } else {
                         val completedPlan = state.plan?.let { p ->
-                            p.copy(steps = p.steps.map { it.copy(status = PlanStepStatus.COMPLETED) })
+                            if (state.policy.planGateActive || p.awaitingApproval) {
+                                p.copy(awaitingApproval = true)
+                            } else {
+                                p.copy(
+                                    steps = p.steps.map { it.copy(status = PlanStepStatus.COMPLETED) },
+                                    awaitingApproval = false
+                                )
+                            }
                         }
                         state = state.copy(
                             messages = state.messages + assistantMsg,
@@ -690,6 +712,11 @@ class AgentGraphEngine(
                                 if (out.result.success) "OK" else "ERROR",
                                 mapOf("latency_ms" to out.result.latencyMs.toString(), "parallel_batch" to parallelBatch.size.toString())
                             )?.let { emit(GraphStreamEvent.SpanRecorded(it)) }
+                            hookEngine?.recordPostToolUse(
+                                out.call,
+                                out.result.success,
+                                if (out.result.success) out.result.output else out.result.errorMessage.orEmpty()
+                            )
                         }
 
                         val remaining = state.pendingToolCalls.drop(parallelBatch.size)
@@ -777,6 +804,11 @@ class AgentGraphEngine(
                     if (inlinePlanUpdate != null) {
                         emit(GraphStreamEvent.PlanUpdated(inlinePlanUpdate))
                     }
+                    hookEngine?.recordPostToolUse(
+                        call,
+                        rawResult.success,
+                        if (rawResult.success) rawResult.output else rawResult.errorMessage.orEmpty()
+                    )
 
                     emit(GraphStreamEvent.ToolFinished(rawResult))
                     val toolBody = if (rawResult.success) {

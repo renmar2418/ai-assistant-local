@@ -1,6 +1,8 @@
 package com.localagent.app.core.llm
 
 import com.localagent.app.core.model.*
+import com.localagent.app.core.skills.CustomAgentRegistry
+import com.localagent.app.core.skills.SkillEngine
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -28,6 +30,12 @@ object HarnessPromptBuilder {
         val staticCore = buildStaticBehavioralCore(specialistRole, compact)
         val envBlock = buildEnvironmentSnapshot(state.policy, workspaceDir, compact)
         val memoryBlock = loadWorkspaceMemory(workspaceDir, maxChars = if (compact) 600 else 2000)
+        val progressiveIndex = if (!compact && workspaceDir != null) {
+            listOf(
+                SkillEngine(workspaceDir).buildCompactSkillIndex(),
+                CustomAgentRegistry(workspaceDir).buildCompactIndex()
+            ).filter { it.isNotBlank() }.joinToString("\n\n")
+        } else ""
         val planBlock = state.plan?.let { p ->
             val steps = p.steps.joinToString("\n") { s ->
                 val icon = when (s.status) {
@@ -42,7 +50,7 @@ object HarnessPromptBuilder {
             "Active Plan (rev ${p.revision} — ${p.goal}):\n$steps"
         }.orEmpty()
 
-        return listOf(staticCore, envBlock, memoryBlock, planBlock, ragBlock)
+        return listOf(staticCore, envBlock, memoryBlock, progressiveIndex, planBlock, ragBlock)
             .filter { it.isNotBlank() }
             .joinToString("\n\n")
     }

@@ -412,6 +412,32 @@ fun LocalAgentApp(vm: MainViewModel = viewModel()) {
                                 }
                             }
                             if (activeTab == AppTab.CHAT) {
+                                // Live Context Window Meter Pill in Header (keeps mobile composer bar spacious!)
+                                if (state.messages.isNotEmpty() && state.contextMaxTokens > 0) {
+                                    val pct = ((state.contextUsedTokens * 100) / state.contextMaxTokens).coerceIn(1, 100)
+                                    val meterColor = when {
+                                        pct >= 85 -> ext.danger
+                                        pct >= 65 -> ext.warning
+                                        else -> ext.success
+                                    }
+                                    Surface(
+                                        color = meterColor.copy(alpha = 0.13f),
+                                        shape = RoundedCornerShape(12.dp),
+                                        modifier = Modifier
+                                            .padding(end = 2.dp)
+                                            .border(0.75.dp, meterColor.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
+                                            .clickable(enabled = !state.isRunning) { vm.compactCurrentThread() }
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                        ) {
+                                            Icon(Icons.Default.Compress, contentDescription = "Compact context", tint = meterColor, modifier = Modifier.size(12.dp))
+                                            Text("$pct%", fontSize = 10.5.sp, fontWeight = FontWeight.Bold, color = meterColor)
+                                        }
+                                    }
+                                }
                                 IconButton(onClick = { vm.newThread() }) {
                                     Icon(Icons.Default.EditNote, contentDescription = "New Chat", tint = cs.onSurfaceVariant)
                                 }

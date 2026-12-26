@@ -10,20 +10,31 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.localagent.app.core.evals.EvalReport
 import com.localagent.app.core.llm.CloudProviderCatalog
+import com.localagent.app.core.llm.ComposerContextPin
+import com.localagent.app.core.llm.ContextPinResolver
 import com.localagent.app.core.llm.CpuTopology
 import com.localagent.app.core.llm.LlamaCppBridge
 import com.localagent.app.core.llm.LlmConfig
+import com.localagent.app.core.llm.LlmRequest
+import com.localagent.app.core.llm.ModelRoleRoutingConfig
 import com.localagent.app.core.llm.PerformancePreset
+import com.localagent.app.core.llm.ProviderHealthStats
 import com.localagent.app.core.llm.SavedCloudProfile
+import com.localagent.app.core.llm.SelectableModelTarget
+import com.localagent.app.core.llm.TokenBudgetManager
 import com.localagent.app.core.model.*
 import com.localagent.app.core.rag.RagSearchHit
 import com.localagent.app.core.runtime.AgentRuntimeService
+import com.localagent.app.core.skills.CustomAgentSpec
 import com.localagent.app.core.skills.HarnessSkill
 import com.localagent.app.core.tools.SafFolderGrant
 import com.localagent.app.core.tools.UnifiedFileEntry
 import com.localagent.app.ui.theme.ThemePreference
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -47,8 +58,12 @@ data class MainUiState(
     val allThreads: List<CheckpointRecord> = emptyList(),
     val threadMetadata: Map<String, ThreadMetadata> = emptyMap(),
     val availableSkills: List<HarnessSkill> = emptyList(),
+    val customAgents: List<CustomAgentSpec> = emptyList(),
     val activeSkillBadge: String? = null,
+    val activeTurnModelLabel: String? = null,
     val quickConnecting: Boolean = false,
+    val contextUsedTokens: Int = 0,
+    val contextMaxTokens: Int = 32768,
     val streamingText: String = "",
     val streamingThinking: String = "",
     val draftingToolName: String? = null,
@@ -70,6 +85,9 @@ data class MainUiState(
     val installedModels: List<LocalModelInfo> = emptyList(),
     val curatedModels: List<ModelCatalogEntry> = emptyList(),
     val cloudProfiles: List<SavedCloudProfile> = emptyList(),
+    val selectableModels: List<SelectableModelTarget> = emptyList(),
+    val roleRouting: ModelRoleRoutingConfig = ModelRoleRoutingConfig(),
+    val providerHealth: Map<String, ProviderHealthStats> = emptyMap(),
     val fetchedCloudModels: Map<String, List<String>> = emptyMap(),
     val fetchingCloudModelsFor: String? = null,
     val testingCloudPresetId: String? = null,
@@ -141,16 +159,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val (totalRam, availRam) = container.modelHub.getDeviceMemoryInfo()
         val entries = container.fileAccessManager.listEntries(".", _uiState.value.policy.allFilesAccessEnabled)
             .getOrDefault(emptyList())
+        val installed = container.modelRegistryStore.listModels()
+        val loadedPath = LlamaCppBridge.loadedPath()
+        val cfg = container.currentLlmConfig
         _uiState.update {
+            val usedTok = TokenBudgetManager.estimateTokens(it.messages)
+            val maxTok = cfg.contextLength.coerceAtLeast(1024)
             it.copy(
-                llmConfig = container.currentLlmConfig,
+                llmConfig = cfg,
                 cpuTopology = container.cpuTopology,
                 nativeBackendCompiled = LlamaCppBridge.isBackendCompiled(),
-                loadedGgufPath = LlamaCppBridge.loadedPath(),
+                loadedGgufPath = loadedPath,
                 loadedLoraPath = LlamaCppBridge.loadedLoraPath(),
-                installedModels = container.modelRegistryStore.listModels(),
+                installedModels = installed,
                 curatedModels = container.modelHub.curatedCatalog(),
                 cloudProfiles = container.listSavedCloudProfiles(),
+                selectableModels = container.listSelectableModelTargets(installed, loadedPath, cfg),
+                roleRouting = container.loadRoleRoutingConfig(),
+                providerHealth = container.providerHealthTracker.snapshot(),
+                contextUsedTokens = usedTok,
+                contextMaxTokens = maxTok,
                 totalRamBytes = totalRam,
                 availRamBytes = availRam,
                 workspaceEntries = entries,
@@ -169,6 +197,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     .filter { cp -> cp.status == GraphRunStatus.WAITING_APPROVAL || cp.status == GraphRunStatus.RUNNING },
                 threadMetadata = container.listThreadMetadata(),
                 availableSkills = container.skillEngine.listSkills(),
+                customAgents = container.customAgentRegistry.listAgents(),
                 allThreads = run {
                     val meta = container.listThreadMetadata()
                     container.graphEngine.listThreads()
@@ -326,31 +355,87 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun sendMessage(prompt: String) {
-        val text = prompt.trim()
-        if (text.isEmpty() || _uiState.value.isRunning) return
+    fun sendMessage(
+        prompt: String,
+        attachedSkillCommands: List<String> = emptyList(),
+        attachedModelTargets: List<SelectableModelTarget> = emptyList(),
+        attachedContextPins: List<ComposerContextPin> = emptyList()
+    ) {
+        val rawText = prompt.trim()
+        if ((rawText.isEmpty() && attachedSkillCommands.isEmpty()) || _uiState.value.isRunning) return
 
-        // Resolve built-in & custom `.harness/skills/*.md` slash commands (`/grill-me`, `/plan`, `/compact`, etc.)
-        val resolvedSkill = container.skillEngine.resolvePrompt(text)
-        if (resolvedSkill?.skill?.command == "compact") {
+        // 1) Resolve multi-skill commands (`/grill-me` + `/plan` stacked together, or `/compact`)
+        val resolvedSkills = container.skillEngine.resolveMultiPrompt(rawText, attachedSkillCommands)
+        if (resolvedSkills?.isCompactAction == true) {
             compactCurrentThread()
             return
         }
 
         val s = _uiState.value
-        runStartMs = System.currentTimeMillis()
-        val effectivePrompt = resolvedSkill?.effectivePrompt ?: text
+        // Auto-compact safeguard above 88% context utilization
+        val maxCtx = s.llmConfig.contextLength.coerceAtLeast(1024)
+        val curUsed = TokenBudgetManager.estimateTokens(s.messages)
+        if (s.messages.size >= 6 && curUsed > (maxCtx * 0.88).toInt()) {
+            container.graphEngine.compactThread(s.threadId, targetTokenBudget = (maxCtx * 0.55).toInt())
+            _uiState.update { it.copy(statusBanner = "Auto-compacted older context to keep responses fast") }
+        }
 
+        // 2) Extract inline `@model` handles & inline `@file/@browser/@terminal/@url/@memory` pins
+        var workingText = resolvedSkills?.cleanedUserTask ?: rawText
+        val inlineModels = mutableListOf<SelectableModelTarget>()
+        for (target in s.selectableModels) {
+            val handleToken = "@${target.mentionHandle}"
+            if (workingText.contains(handleToken, ignoreCase = true)) {
+                inlineModels.add(target)
+                workingText = workingText.replace(handleToken, " ", ignoreCase = true)
+            }
+        }
+        val workspacePaths = s.workspaceEntries.map { it.path }
+        val (cleanAfterPins, inlinePins) = ContextPinResolver.extractInlineContextPins(workingText, workspacePaths)
+
+        val finalModels = (attachedModelTargets + inlineModels).distinctBy { it.targetId }
+        val finalPins = (attachedContextPins + inlinePins).distinctBy { "${it.type}:${it.value}" }
+        val skillChips = resolvedSkills?.skills?.map { "/${it.command}" }.orEmpty()
+        val modelChips = finalModels.map { "@${it.shortLabel}" }
+        val pinChips = finalPins.map { it.label }
+        val allDisplayChips = (skillChips + modelChips + pinChips).distinct()
+
+        val displayUserText = buildString {
+            if (cleanAfterPins.isNotBlank()) append(cleanAfterPins)
+            else if (rawText.isNotBlank()) append(rawText)
+            else append(skillChips.joinToString(" "))
+        }.trim()
+
+        val isPlanMode = resolvedSkills?.isPlanMode == true
+        val isPlanningPhase = isPlanMode || resolvedSkills?.isGrillMe == true
+        val turnPolicy = s.policy.copy(planGateActive = isPlanMode)
+
+        // Resolve target LLM config: 1 @model override > Role Router (Plan vs Act) > Active Model
+        val singleOverrideConfig: LlmConfig? = when {
+            finalModels.size == 1 -> container.resolveConfigForTarget(finalModels.first(), s.llmConfig)
+            finalModels.isEmpty() -> container.resolveRoleConfig(isPlanningTurn = isPlanningPhase, baseConfig = s.llmConfig)
+            else -> null
+        }
+        val activeTurnModelLabel = when {
+            finalModels.size >= 2 -> "${finalModels.size} models comparing"
+            singleOverrideConfig != null -> CloudProviderCatalog.formatFriendlyModelName(singleOverrideConfig.modelName)
+            else -> CloudProviderCatalog.formatFriendlyModelName(s.llmConfig.modelName)
+        }
+
+        runStartMs = System.currentTimeMillis()
         val userMsg = ChatMessage(
             id = "u-${UUID.randomUUID().toString().take(8)}",
             role = ChatRole.USER,
-            content = text
+            content = displayUserText,
+            attachedChips = allDisplayChips
         )
+        val priorMessages = _uiState.value.messages
         _uiState.update {
             it.copy(
                 messages = it.messages + userMsg,
                 isRunning = true,
-                activeSkillBadge = resolvedSkill?.skill?.let { sk -> "/${sk.command}" },
+                activeSkillBadge = skillChips.takeIf { c -> c.isNotEmpty() }?.joinToString(" "),
+                activeTurnModelLabel = activeTurnModelLabel,
                 pendingApproval = null,
                 pendingQuestion = null,
                 streamingText = "",
@@ -361,20 +446,238 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 toolActivity = emptyList(),
                 multiAgentStatus = emptyMap(),
                 guardrailWarnings = emptyList(),
-                activeNodeLabel = if (s.policy.executionStyle == ExecutionStyle.PLANNING) "PLAN" else "AGENT"
+                activeNodeLabel = when {
+                    finalModels.size >= 2 -> "COMPARE"
+                    isPlanMode -> "PLAN"
+                    else -> "AGENT"
+                }
             )
         }
 
-        val flow = if (s.agentMode == AgentMode.MULTI_AGENT) {
-            container.multiAgentCoordinator.runTeam(s.threadId, effectivePrompt, s.policy)
-        } else {
-            container.graphEngine.startRun(s.threadId, effectivePrompt, s.policy, s.agentMode, s.messages)
-        }
+        AgentRuntimeService.startOrUpdate(
+            getApplication(),
+            if (finalModels.size >= 2) "Comparing ${finalModels.size} API models..."
+            else skillChips.firstOrNull()?.let { "Running $it..." } ?: "Thinking..."
+        )
 
-        AgentRuntimeService.startOrUpdate(getApplication(), resolvedSkill?.skill?.let { "Running /${it.command}..." } ?: "Thinking...")
         runJob = viewModelScope.launch {
+            val resolvedPins = if (finalPins.isNotEmpty()) {
+                withContext(Dispatchers.IO) {
+                    container.contextPinResolver.resolvePins(finalPins, turnPolicy, displayUserText)
+                }
+            } else {
+                com.localagent.app.core.llm.ResolvedContextPins("", emptyList())
+            }
+
+            val baseEffective = resolvedSkills?.effectivePrompt ?: displayUserText
+            val effectivePrompt = if (resolvedPins.block.isNotBlank()) {
+                "${resolvedPins.block}\n\n$baseEffective"
+            } else {
+                baseEffective
+            }
+
+            // CASE C: 2+ @model chips -> Parallel Multi-Model Comparison Arena!
+            if (finalModels.size >= 2) {
+                runParallelModelComparison(
+                    threadId = s.threadId,
+                    userDisplay = displayUserText,
+                    effectivePrompt = effectivePrompt,
+                    priorMessages = priorMessages,
+                    targets = finalModels,
+                    policy = turnPolicy
+                )
+                return@launch
+            }
+
+            // CASE A / B: Standard single-model or 1-@model override full tool-calling AgentGraphEngine
+            val flow = if (s.agentMode == AgentMode.MULTI_AGENT && finalModels.isEmpty()) {
+                container.multiAgentCoordinator.runTeam(s.threadId, effectivePrompt, turnPolicy)
+            } else {
+                container.graphEngine.startRun(
+                    threadId = s.threadId,
+                    userPrompt = effectivePrompt,
+                    policy = turnPolicy,
+                    agentMode = s.agentMode,
+                    existingMessages = priorMessages,
+                    llmConfigOverride = singleOverrideConfig,
+                    displayUserContent = displayUserText,
+                    attachedChips = allDisplayChips
+                )
+            }
             collectGraphEvents(flow)
         }
+    }
+
+    private suspend fun runParallelModelComparison(
+        threadId: String,
+        userDisplay: String,
+        effectivePrompt: String,
+        priorMessages: List<ChatMessage>,
+        targets: List<SelectableModelTarget>,
+        policy: PermissionPolicy
+    ) {
+        try {
+            val baseConfig = container.currentLlmConfig
+            val reqHistory = priorMessages.takeLast(14) + ChatMessage("cmp-u", ChatRole.USER, effectivePrompt)
+            val sysMsg = ChatMessage(
+                "cmp-sys",
+                ChatRole.SYSTEM,
+                "You are AI Assistant Local. Answer concisely, accurately, and in well-structured Markdown."
+            )
+            val fullReqMsgs = listOf(sysMsg) + reqHistory
+
+            val cloudTargets = targets.filter { it.providerType == ModelProviderType.OPENAI_COMPATIBLE }
+            val localTargets = targets.filter { it.providerType != ModelProviderType.OPENAI_COMPATIBLE }
+
+            val cloudVariants = coroutineScope {
+                cloudTargets.map { target ->
+                    async(Dispatchers.IO) {
+                        executeSingleComparisonVariant(target, baseConfig, fullReqMsgs)
+                    }
+                }.awaitAll()
+            }
+            val localVariants = localTargets.map { target ->
+                withContext(Dispatchers.IO) {
+                    executeSingleComparisonVariant(target, baseConfig, fullReqMsgs)
+                }
+            }
+
+            val byId = (cloudVariants + localVariants).associateBy { it.targetId }
+            val orderedVariants = targets.mapNotNull { byId[it.targetId] }
+            val bestIdx = orderedVariants.indexOfFirst { !it.isError }.coerceAtLeast(0)
+            val chosen = orderedVariants.getOrNull(bestIdx)
+            val replyMsg = ChatMessage(
+                id = "cmp-${UUID.randomUUID().toString().take(8)}",
+                role = ChatRole.ASSISTANT,
+                content = chosen?.content ?: "No model returned a response.",
+                thinking = chosen?.thinking.orEmpty(),
+                perfSummary = chosen?.perfSummary.orEmpty(),
+                durationMs = chosen?.durationMs ?: 0L,
+                modelLabel = chosen?.modelLabel ?: "Multi-Model",
+                modelVariants = orderedVariants,
+                selectedVariantIndex = bestIdx
+            )
+
+            AgentRuntimeService.finish(getApplication())
+            _uiState.update {
+                it.copy(
+                    messages = it.messages + replyMsg,
+                    isRunning = false,
+                    activeTurnModelLabel = null,
+                    streamingText = "",
+                    streamingThinking = "",
+                    activeNodeLabel = "READY",
+                    statusBanner = "Compared ${orderedVariants.size} models — tap tabs to switch or Keep Answer"
+                )
+            }
+            // Persist into thread checkpoint so comparison history survives app restart
+            val latest = container.checkpointStore.getLatestCheckpoint(threadId)
+            val updatedMsgs = _uiState.value.messages
+            val nextState = (latest?.state ?: AgentGraphState(threadId = threadId, traceId = "cmp-${UUID.randomUUID().toString().take(8)}", userPrompt = userDisplay, policy = policy)).copy(
+                userPrompt = userDisplay,
+                messages = updatedMsgs,
+                finalAnswer = replyMsg.content,
+                status = GraphRunStatus.COMPLETED,
+                currentNode = GraphNodeName.END,
+                updatedAtMs = System.currentTimeMillis()
+            )
+            container.checkpointStore.saveCheckpoint(
+                CheckpointRecord(
+                    threadId = threadId,
+                    checkpointId = "cp-${UUID.randomUUID().toString().take(10)}",
+                    parentCheckpointId = latest?.checkpointId,
+                    state = nextState,
+                    status = GraphRunStatus.COMPLETED
+                )
+            )
+            refreshAllState()
+        } catch (t: Throwable) {
+            AgentRuntimeService.finish(getApplication())
+            _uiState.update {
+                it.copy(
+                    isRunning = false,
+                    activeTurnModelLabel = null,
+                    activeNodeLabel = "ERROR",
+                    statusBanner = "Comparison failed: ${t.message}"
+                )
+            }
+        }
+    }
+
+    private suspend fun executeSingleComparisonVariant(
+        target: SelectableModelTarget,
+        baseConfig: LlmConfig,
+        messages: List<ChatMessage>
+    ): ModelComparisonVariant {
+        val cfg = container.resolveConfigForTarget(target, baseConfig)
+        val client = container.clientForConfig(cfg, allowFailover = false)
+        val healthKey = container.providerHealthTracker.keyFor(cfg)
+        val start = System.currentTimeMillis()
+        return try {
+            val resp = client.generate(LlmRequest(messages = messages, tools = emptyList(), config = cfg))
+            val ms = (System.currentTimeMillis() - start).coerceAtLeast(1L)
+            container.providerHealthTracker.recordSuccess(healthKey, ms, resp.promptTokens + resp.completionTokens)
+            val tps = if (resp.tokensPerSec > 0.0) "${String.format(java.util.Locale.US, "%.1f", resp.tokensPerSec)} tok/s"
+            else if (resp.completionTokens > 0) "${String.format(java.util.Locale.US, "%.1f", resp.completionTokens * 1000.0 / ms)} tok/s"
+            else ""
+            ModelComparisonVariant(
+                targetId = target.targetId,
+                modelLabel = target.shortLabel,
+                providerBadge = target.providerBadge,
+                content = resp.content.ifBlank { "(Empty response)" },
+                thinking = resp.thinking,
+                perfSummary = tps,
+                durationMs = ms,
+                isError = false
+            )
+        } catch (err: Throwable) {
+            val ms = (System.currentTimeMillis() - start).coerceAtLeast(1L)
+            if (com.localagent.app.core.llm.FailoverLlmClient.isRateLimitError(err)) {
+                val retrySec = com.localagent.app.core.llm.ProviderHealthTracker.parseRetryAfterSeconds(err.message)
+                container.providerHealthTracker.recordRateLimit(healthKey, retrySec)
+            }
+            ModelComparisonVariant(
+                targetId = target.targetId,
+                modelLabel = target.shortLabel,
+                providerBadge = target.providerBadge,
+                content = "Error: ${err.message ?: err::class.java.simpleName}",
+                durationMs = ms,
+                isError = true
+            )
+        }
+    }
+
+    fun selectComparisonVariant(messageId: String, variantIndex: Int) {
+        _uiState.update { state ->
+            val updated = state.messages.map { m ->
+                if (m.id == messageId && variantIndex in m.modelVariants.indices) {
+                    val chosen = m.modelVariants[variantIndex]
+                    m.copy(
+                        selectedVariantIndex = variantIndex,
+                        content = chosen.content,
+                        thinking = chosen.thinking,
+                        perfSummary = chosen.perfSummary,
+                        durationMs = chosen.durationMs,
+                        modelLabel = chosen.modelLabel
+                    )
+                } else m
+            }
+            state.copy(
+                messages = updated,
+                statusBanner = "Kept answer from ${updated.firstOrNull { it.id == messageId }?.modelLabel.orEmpty()}"
+            )
+        }
+    }
+
+    fun proceedWithCurrentPlan() {
+        val plan = _uiState.value.currentPlan ?: return
+        _uiState.update {
+            it.copy(
+                currentPlan = plan.copy(awaitingApproval = false),
+                policy = it.policy.copy(planGateActive = false)
+            )
+        }
+        sendMessage("Proceed with the approved plan step-by-step.")
     }
 
     fun compactCurrentThread() {
@@ -513,46 +816,79 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun quickConnectApiKey(rawKey: String, overridePresetId: String? = null) {
+    fun quickConnectApiKey(rawKey: String, overridePresetId: String? = null, customLabel: String? = null) {
         val key = rawKey.trim()
         if (key.isBlank()) return
-        val preset = overridePresetId?.let { CloudProviderCatalog.byId(it) }
-            ?: CloudProviderCatalog.detectFromApiKey(key)
-        if (preset == null) {
+        val profile = container.connectApiKeyProfile(key, overridePresetId, customLabel)
+        if (profile == null) {
             _uiState.update { it.copy(statusBanner = "Unrecognized key prefix — pick a provider chip below.") }
             return
         }
-        val profile = SavedCloudProfile(
-            presetId = preset.id,
-            displayName = preset.displayName,
-            baseUrl = preset.baseUrl,
-            modelName = preset.defaultModel,
-            apiKey = key,
-            contextLength = preset.defaultContextLength,
-            maxTokens = preset.defaultMaxTokens,
-            enabledForFailover = true
-        )
+        val preset = CloudProviderCatalog.byId(profile.presetId)
         saveCloudProfile(profile, activate = true)
         viewModelScope.launch {
-            _uiState.update { it.copy(quickConnecting = true, cloudTestStatus = "Connecting to ${preset.shortName} (${preset.defaultModel})...") }
+            _uiState.update { it.copy(quickConnecting = true, cloudTestStatus = "Connecting to ${profile.friendlyAccountName(preset)} (${profile.modelName})...") }
             val res = container.openAiCompatibleClient.testEndpoint(profile.baseUrl, profile.apiKey, profile.modelName)
             res.onSuccess { okMsg ->
                 _uiState.update {
                     it.copy(
                         quickConnecting = false,
                         cloudTestStatus = "OK: $okMsg",
-                        statusBanner = "Connected: ${preset.shortName} · ${preset.defaultModel}"
+                        statusBanner = "Connected: ${profile.friendlyAccountName(preset)} · ${profile.modelName}"
                     )
                 }
+                refreshAllState()
             }.onFailure { err ->
                 _uiState.update {
                     it.copy(
                         quickConnecting = false,
                         cloudTestStatus = "Saved key, ping warning: ${err.message}",
-                        statusBanner = "Saved ${preset.shortName} key (${err.message?.take(80)})"
+                        statusBanner = "Saved ${profile.friendlyAccountName(preset)} key (${err.message?.take(80)})"
                     )
                 }
+                refreshAllState()
             }
+        }
+    }
+
+    fun activateModelTarget(target: SelectableModelTarget) {
+        when (target.providerType) {
+            ModelProviderType.OPENAI_COMPATIBLE -> {
+                val prof = container.listSavedCloudProfiles().firstOrNull { it.effectiveId() == target.profileId } ?: return
+                val updated = prof.copy(
+                    modelName = target.modelName,
+                    pinnedModels = (listOf(target.modelName) + prof.pinnedModels).distinct()
+                )
+                saveCloudProfile(updated, activate = true)
+            }
+            ModelProviderType.LOCAL_GGUF -> {
+                target.localGguf?.let { loadGgufModel(it) }
+            }
+            ModelProviderType.MOCK -> {
+                updateLlmConfig(_uiState.value.llmConfig.copy(providerType = ModelProviderType.MOCK))
+            }
+        }
+    }
+
+    fun togglePinModelOnProfile(profileId: String, modelName: String) {
+        container.togglePinnedCloudModel(profileId, modelName)
+        refreshAllState()
+    }
+
+    fun deleteCloudProfile(profileId: String) {
+        container.deleteCloudProfile(profileId)
+        refreshAllState()
+        _uiState.update { it.copy(statusBanner = "Removed saved API key profile") }
+    }
+
+    fun updateRoleRouting(transform: (ModelRoleRoutingConfig) -> ModelRoleRoutingConfig) {
+        val next = transform(container.loadRoleRoutingConfig())
+        container.saveRoleRoutingConfig(next)
+        _uiState.update {
+            it.copy(
+                roleRouting = next,
+                statusBanner = "Updated Plan / Act / Subagent model routing"
+            )
         }
     }
 
@@ -862,22 +1198,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 modelName = profile.modelName.trim(),
                 contextLength = profile.contextLength.coerceAtLeast(8192),
                 maxTokens = profile.maxTokens.coerceAtLeast(1024),
-                activeCloudPresetId = profile.presetId
+                activeCloudPresetId = profile.presetId,
+                activeCloudProfileId = profile.effectiveId()
             )
             container.persistLlmConfig(nextCfg)
             _uiState.update {
                 it.copy(
                     llmConfig = nextCfg,
                     cloudProfiles = container.listSavedCloudProfiles(),
-                    statusBanner = "Activated ${profile.displayName} (${profile.modelName})"
+                    statusBanner = "Activated ${profile.friendlyAccountName()} (${profile.modelName})"
                 )
             }
+            refreshAllState()
         } else {
+            refreshAllState()
             _uiState.update {
-                it.copy(
-                    cloudProfiles = container.listSavedCloudProfiles(),
-                    statusBanner = "Saved ${profile.displayName} profile"
-                )
+                it.copy(statusBanner = "Saved ${profile.friendlyAccountName()} profile")
             }
         }
     }

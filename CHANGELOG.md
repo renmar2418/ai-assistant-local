@@ -4,6 +4,25 @@ All notable changes to **AI Assistant Local** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and uses [Semantic Versioning](https://semver.org/).
 
+## [1.4.2] - 2026-12-26
+
+### Added
+- **Universal 14-Provider Multi-Key Cloud Roster & API Key Efficiency (`CloudProviderCatalog.kt`, `ProviderHealthTracker.kt`, `ModelRosterSheet.kt`):**
+  - Expanded provider catalog from 8 to **14 presets** (added **Anthropic `sk-ant-`**, **Mistral Free**, **SambaNova Free**, **DeepSeek**, **xAI `xai-`**, and **Fireworks `fw_`**) with automatic Paste-Key prefix detection and multi-key storage per provider (100% backward-compatible with existing saved keys).
+  - Added **1-Tap "Get Free Key"** chips inside `[✦ Model ▾]` opening signup pages right in the in-chat Live Browser overlay plus **Clipboard API-Key Auto-Detect** ("Connect detected key" in 1 tap).
+  - Added `ProviderHealthTracker` (`Retry-After` 429 cooldown skipping & per-key request/latency stats) integrated into `FailoverLlmClient`, plus inline live `/models` star-pinning (`☆ / ★`).
+- **Plan / Act / Subagent Role-Based Multi-API Routing (`AppContainer.kt`, `MainViewModel.kt`, `ModelRosterSheet.kt`):**
+  - Optional role bindings let a reasoning model power `/plan` & `/grill-me`, a fast model execute `Act / Proceed` turns, and a dedicated fast/free tier power `delegate_subagent` workers (defaulting cleanly to Active Model).
+- **Antigravity Chatbox Chips, Full `@`-Context Pinning & Parallel Multi-Model Arena (`ComposerChipsBar.kt`, `ContextPinResolver.kt`, `MultiModelComparisonCard.kt`):**
+  - Stack multiple `/skills` (`/grill-me` + `/plan` together) and pin `@model`, `@file`, `@folder`, `@browser`, `@terminal`, `@url:<link>`, `@rag`, and `@memory` as removable chips inside the composer card and Gemini Start Screen.
+  - Attaching **1 `@model` chip** runs the full tool-calling agent on that model for the turn; attaching **2+ `@model` chips** executes them concurrently and renders a **Tabbed Multi-Model Comparison Card** with **`Keep This Answer`** (plus a gentle warning when 2+ models share 1 free key).
+  - Multi-Agent Team mode now distributes specialists round-robin across ready Cloud API models.
+- **Antigravity `/plan` Proceed Gate, Progressive Skill Disclosure, `.claude/` Compat & Rule Hooks (`SkillEngine.kt`, `CustomAgentRegistry.kt`, `HookEngine.kt`, `ControlsNode.kt`, `HarnessMetaTools.kt`):**
+  - `/plan` enforces read-only inspection while gating mutating edits until the user taps **`Proceed with Plan`** on `PlanChecklistCard`.
+  - Added compact **Progressive Skill Disclosure** index + `use_skill(command)` tool, auto-discovery for `.agents/skills/`, `.claude/skills/`, `.harness/agents/`, and `.claude/agents/` (with YAML `model:` routing), and deterministic `.harness/hooks.json` `PreToolUse` / `PostToolUse` rules.
+- **Top-Bar Live Context Window Meter (`LocalAgentApp.kt`, `MainViewModel.kt`):**
+  - Compact color-coded token usage pill (`%`) in the Chat header with 1-tap `/compact` and an automatic `88%` compaction guard, keeping narrow mobile composer bars spacious.
+
 ## [1.4.1] - 2026-12-25
 
 ### Added

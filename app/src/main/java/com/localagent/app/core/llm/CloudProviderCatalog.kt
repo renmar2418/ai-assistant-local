@@ -1,10 +1,13 @@
 package com.localagent.app.core.llm
 
+import com.localagent.app.core.model.LocalModelInfo
+import com.localagent.app.core.model.ModelProviderType
 import kotlinx.serialization.Serializable
 
 /**
- * Curated catalog of free-tier & major OpenAI-compatible cloud providers with
- * automatic API-key prefix detection (Paste-Key-Only UX) and same-key smart fallback models.
+ * Curated catalog of 14 free-tier & major OpenAI-compatible cloud providers with
+ * automatic API-key prefix detection (Paste-Key-Only UX), multi-account support,
+ * and same-key smart fallback models.
  */
 @Serializable
 data class CloudProviderPreset(
@@ -32,10 +35,54 @@ data class SavedCloudProfile(
     val apiKey: String = "",
     val contextLength: Int = 32768,
     val maxTokens: Int = 4096,
-    val enabledForFailover: Boolean = true
+    val enabledForFailover: Boolean = true,
+    val profileId: String = "",
+    val accountLabel: String = "",
+    val pinnedModels: List<String> = emptyList()
 ) {
+    fun effectiveId(): String = profileId.ifBlank { presetId }
+
+    fun friendlyAccountName(preset: CloudProviderPreset? = null): String =
+        accountLabel.ifBlank { preset?.shortName ?: displayName }
+
+    fun rosterModels(preset: CloudProviderPreset? = null): List<String> {
+        val base = if (pinnedModels.isNotEmpty()) pinnedModels else preset?.suggestedModels.orEmpty()
+        return (listOf(modelName) + base).map { it.trim() }.filter { it.isNotBlank() }.distinct()
+    }
+
     fun isReady(requiresKey: Boolean): Boolean =
         baseUrl.isNotBlank() && modelName.isNotBlank() && (!requiresKey || apiKey.isNotBlank())
+}
+
+/**
+ * Unified selectable model entry displayed inside the Antigravity chatbox `[✦ Model ▾]` sheet,
+ * `@` mention palette, and Start Screen quick-insert bar.
+ */
+data class SelectableModelTarget(
+    val targetId: String,
+    val mentionHandle: String,
+    val shortLabel: String,
+    val providerBadge: String,
+    val providerType: ModelProviderType,
+    val profileId: String = "",
+    val presetId: String = "",
+    val modelName: String,
+    val localGguf: LocalModelInfo? = null,
+    val isActive: Boolean = false
+)
+
+/**
+ * Phase & Role-based Multi-API Model Routing (Claude Code `opusplan` + Cline Plan/Act + Subagents).
+ * Empty targetId falls back cleanly to the user's current active model.
+ */
+@Serializable
+data class ModelRoleRoutingConfig(
+    val planningTargetId: String = "",
+    val executionTargetId: String = "",
+    val subagentTargetId: String = ""
+) {
+    fun hasAnyCustomBinding(): Boolean =
+        planningTargetId.isNotBlank() || executionTargetId.isNotBlank() || subagentTargetId.isNotBlank()
 }
 
 object CloudProviderCatalog {
@@ -49,8 +96,8 @@ object CloudProviderCatalog {
             defaultModel = "gemini-2.5-flash",
             suggestedModels = listOf(
                 "gemini-2.5-flash",
-                "gemini-2.5-flash-lite",
                 "gemini-2.5-pro",
+                "gemini-2.5-flash-lite",
                 "gemini-2.0-flash"
             ),
             fallbackModels = listOf("gemini-2.5-flash-lite", "gemini-2.0-flash"),
@@ -59,6 +106,31 @@ object CloudProviderCatalog {
             defaultContextLength = 65536,
             defaultMaxTokens = 4096,
             notes = "Free API key (starts with AIza). Fast reasoning, huge context & top-tier tool calling."
+        ),
+        CloudProviderPreset(
+            id = "openrouter",
+            displayName = "OpenRouter (:free)",
+            shortName = "OpenRouter",
+            badge = "Free · Auto Router",
+            baseUrl = "https://openrouter.ai/api/v1",
+            defaultModel = "openrouter/free",
+            suggestedModels = listOf(
+                "openrouter/free",
+                "nvidia/nemotron-3.5-lightning:free",
+                "z-ai/glm-5.3:free",
+                "deepseek/deepseek-r1:free",
+                "google/gemma-3-27b-it:free"
+            ),
+            fallbackModels = listOf(
+                "openrouter/free",
+                "nvidia/nemotron-3.5-lightning:free",
+                "z-ai/glm-5.3:free"
+            ),
+            keySignupUrl = "https://openrouter.ai/settings/keys",
+            requiresApiKey = true,
+            defaultContextLength = 32768,
+            defaultMaxTokens = 4096,
+            notes = "Paste sk-or-v1-... key. Defaults to openrouter/free so dead upstream models auto-recover."
         ),
         CloudProviderPreset(
             id = "groq",
@@ -78,33 +150,7 @@ object CloudProviderCatalog {
             requiresApiKey = true,
             defaultContextLength = 32768,
             defaultMaxTokens = 4096,
-            notes = "Ultra-fast free tier (starts with gsk_). Instant mobile responses."
-        ),
-        CloudProviderPreset(
-            id = "openrouter",
-            displayName = "OpenRouter (:free)",
-            shortName = "OpenRouter",
-            badge = "Free · Auto Router",
-            baseUrl = "https://openrouter.ai/api/v1",
-            defaultModel = "openrouter/free",
-            suggestedModels = listOf(
-                "openrouter/free",
-                "nvidia/nemotron-3.5-lightning:free",
-                "nvidia/nemotron-3.5-super-vl:free",
-                "z-ai/glm-5.3:free",
-                "scaledown/toolcall:free",
-                "nvidia/nemotron-3-ultra-550b-a55b:free"
-            ),
-            fallbackModels = listOf(
-                "openrouter/free",
-                "nvidia/nemotron-3.5-lightning:free",
-                "z-ai/glm-5.3:free"
-            ),
-            keySignupUrl = "https://openrouter.ai/settings/keys",
-            requiresApiKey = true,
-            defaultContextLength = 32768,
-            defaultMaxTokens = 4096,
-            notes = "Paste sk-or-v1-... key. Defaults to openrouter/free so dead upstream models auto-recover."
+            notes = "Ultra-fast free tier (starts with gsk_). Instant mobile Act/Execution responses."
         ),
         CloudProviderPreset(
             id = "cerebras",
@@ -124,6 +170,44 @@ object CloudProviderCatalog {
             defaultContextLength = 32768,
             defaultMaxTokens = 4096,
             notes = "Blazing-fast wafer-scale inference (starts with csk-)."
+        ),
+        CloudProviderPreset(
+            id = "sambanova",
+            displayName = "SambaNova Cloud",
+            shortName = "SambaNova",
+            badge = "Free · RDU Fast",
+            baseUrl = "https://api.sambanova.ai/v1",
+            defaultModel = "Meta-Llama-3.3-70B-Instruct",
+            suggestedModels = listOf(
+                "Meta-Llama-3.3-70B-Instruct",
+                "DeepSeek-R1-Distill-Llama-70B",
+                "Qwen2.5-Coder-32B-Instruct"
+            ),
+            fallbackModels = listOf("Meta-Llama-3.3-70B-Instruct"),
+            keySignupUrl = "https://cloud.sambanova.ai/apis",
+            requiresApiKey = true,
+            defaultContextLength = 32768,
+            defaultMaxTokens = 4096,
+            notes = "Fast free-tier RDU cloud hosting Llama 3.3 70B & DeepSeek-R1."
+        ),
+        CloudProviderPreset(
+            id = "mistral",
+            displayName = "Mistral La Plateforme",
+            shortName = "Mistral",
+            badge = "Free Experiment Tier",
+            baseUrl = "https://api.mistral.ai/v1",
+            defaultModel = "mistral-small-latest",
+            suggestedModels = listOf(
+                "mistral-small-latest",
+                "codestral-latest",
+                "mistral-large-latest"
+            ),
+            fallbackModels = listOf("mistral-small-latest"),
+            keySignupUrl = "https://console.mistral.ai/api-keys/",
+            requiresApiKey = true,
+            defaultContextLength = 32768,
+            defaultMaxTokens = 4096,
+            notes = "Free Experiment tier with strong coding & tool calling."
         ),
         CloudProviderPreset(
             id = "github",
@@ -165,6 +249,79 @@ object CloudProviderCatalog {
             notes = "Direct NVIDIA API key (starts with nvapi-)."
         ),
         CloudProviderPreset(
+            id = "anthropic",
+            displayName = "Anthropic (Claude API)",
+            shortName = "Claude",
+            badge = "OpenAI-Compat",
+            baseUrl = "https://api.anthropic.com/v1",
+            defaultModel = "claude-sonnet-4-20250514",
+            suggestedModels = listOf(
+                "claude-sonnet-4-20250514",
+                "claude-3-5-haiku-latest",
+                "claude-opus-4-20250514"
+            ),
+            fallbackModels = listOf("claude-3-5-haiku-latest"),
+            keySignupUrl = "https://console.anthropic.com/settings/keys",
+            requiresApiKey = true,
+            defaultContextLength = 65536,
+            defaultMaxTokens = 4096,
+            notes = "Direct Claude Developer API key (starts with sk-ant-) via Anthropic's OpenAI-compatible layer."
+        ),
+        CloudProviderPreset(
+            id = "deepseek",
+            displayName = "DeepSeek API",
+            shortName = "DeepSeek",
+            badge = "Reasoning & Code",
+            baseUrl = "https://api.deepseek.com/v1",
+            defaultModel = "deepseek-chat",
+            suggestedModels = listOf(
+                "deepseek-chat",
+                "deepseek-reasoner"
+            ),
+            fallbackModels = listOf("deepseek-chat"),
+            keySignupUrl = "https://platform.deepseek.com/api_keys",
+            requiresApiKey = true,
+            defaultContextLength = 65536,
+            defaultMaxTokens = 4096,
+            notes = "DeepSeek V3 / R1 direct API."
+        ),
+        CloudProviderPreset(
+            id = "xai",
+            displayName = "xAI (Grok)",
+            shortName = "xAI",
+            badge = "Direct API",
+            baseUrl = "https://api.x.ai/v1",
+            defaultModel = "grok-3-mini",
+            suggestedModels = listOf(
+                "grok-3-mini",
+                "grok-3"
+            ),
+            fallbackModels = listOf("grok-3-mini"),
+            keySignupUrl = "https://console.x.ai/",
+            requiresApiKey = true,
+            defaultContextLength = 65536,
+            defaultMaxTokens = 4096,
+            notes = "Direct xAI Grok key (starts with xai-)."
+        ),
+        CloudProviderPreset(
+            id = "fireworks",
+            displayName = "Fireworks AI",
+            shortName = "Fireworks",
+            badge = "Fast Serverless",
+            baseUrl = "https://api.fireworks.ai/inference/v1",
+            defaultModel = "accounts/fireworks/models/llama-v3p3-70b-instruct",
+            suggestedModels = listOf(
+                "accounts/fireworks/models/llama-v3p3-70b-instruct",
+                "accounts/fireworks/models/deepseek-r1"
+            ),
+            fallbackModels = listOf("accounts/fireworks/models/llama-v3p3-70b-instruct"),
+            keySignupUrl = "https://fireworks.ai/account/api-keys",
+            requiresApiKey = true,
+            defaultContextLength = 32768,
+            defaultMaxTokens = 4096,
+            notes = "Fast serverless inference (starts with fw_)."
+        ),
+        CloudProviderPreset(
             id = "openai",
             displayName = "OpenAI API",
             shortName = "OpenAI",
@@ -203,6 +360,9 @@ object CloudProviderCatalog {
         )
     )
 
+    val freeKeyGrabberPresets: List<CloudProviderPreset>
+        get() = listOf("gemini", "openrouter", "groq", "cerebras", "sambanova", "mistral").mapNotNull { byId(it) }
+
     fun byId(id: String): CloudProviderPreset? = presets.firstOrNull { it.id == id }
 
     /**
@@ -211,20 +371,39 @@ object CloudProviderCatalog {
      */
     fun detectFromApiKey(rawKey: String): CloudProviderPreset? {
         val k = rawKey.trim()
-        if (k.length < 6) return null
+        if (k.length < 6 || k.contains(' ') || k.contains('\n')) return null
         return when {
             k.startsWith("sk-or-v1-", ignoreCase = true) || k.startsWith("sk-or-", ignoreCase = true) -> byId("openrouter")
+            k.startsWith("sk-ant-", ignoreCase = true) -> byId("anthropic")
             k.startsWith("AIza") -> byId("gemini")
             k.startsWith("gsk_") -> byId("groq")
             k.startsWith("csk-") -> byId("cerebras")
             k.startsWith("ghp_") || k.startsWith("github_pat_") -> byId("github")
             k.startsWith("nvapi-") -> byId("nvidia")
-            k.startsWith("sk-proj-") || (k.startsWith("sk-") && !k.startsWith("sk-ant-")) -> byId("openai")
+            k.startsWith("xai-") -> byId("xai")
+            k.startsWith("fw_") -> byId("fireworks")
+            k.startsWith("sk-proj-") || (k.startsWith("sk-") && k.length >= 20) -> byId("openai")
             else -> null
         }
     }
 
-    fun defaultProfileFor(preset: CloudProviderPreset, fallbackApiKey: String = ""): SavedCloudProfile =
+    fun formatFriendlyModelName(modelName: String): String {
+        val raw = modelName.trim()
+        if (raw.isBlank()) return "Cloud API"
+        val tail = raw.substringAfterLast('/')
+        return if (tail.equals("free", ignoreCase = true) || tail.equals("auto", ignoreCase = true)) {
+            raw
+        } else {
+            tail
+        }
+    }
+
+    fun defaultProfileFor(
+        preset: CloudProviderPreset,
+        fallbackApiKey: String = "",
+        profileId: String = preset.id,
+        accountLabel: String = preset.shortName
+    ): SavedCloudProfile =
         SavedCloudProfile(
             presetId = preset.id,
             displayName = preset.displayName,
@@ -233,6 +412,9 @@ object CloudProviderCatalog {
             apiKey = fallbackApiKey,
             contextLength = preset.defaultContextLength,
             maxTokens = preset.defaultMaxTokens,
-            enabledForFailover = true
+            enabledForFailover = true,
+            profileId = profileId,
+            accountLabel = accountLabel,
+            pinnedModels = preset.suggestedModels
         )
 }

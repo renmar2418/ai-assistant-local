@@ -40,6 +40,18 @@ data class ToolCallResult(
 )
 
 @Serializable
+data class ModelComparisonVariant(
+    val targetId: String,
+    val modelLabel: String,
+    val providerBadge: String,
+    val content: String,
+    val thinking: String = "",
+    val perfSummary: String = "",
+    val durationMs: Long = 0L,
+    val isError: Boolean = false
+)
+
+@Serializable
 data class ChatMessage(
     val id: String,
     val role: ChatRole,
@@ -55,7 +67,11 @@ data class ChatMessage(
     val durationMs: Long = 0L,
     val toolSuccess: Boolean = true,
     val diffPreview: String? = null,
-    val planSnapshot: ExecutionPlan? = null
+    val planSnapshot: ExecutionPlan? = null,
+    val modelLabel: String = "",
+    val attachedChips: List<String> = emptyList(),
+    val modelVariants: List<ModelComparisonVariant> = emptyList(),
+    val selectedVariantIndex: Int = 0
 )
 
 @Serializable
@@ -77,7 +93,8 @@ data class ExecutionPlan(
     val goal: String,
     val steps: List<PlanStep> = emptyList(),
     val revision: Int = 1,
-    val reflectionNotes: String? = null
+    val reflectionNotes: String? = null,
+    val awaitingApproval: Boolean = false
 )
 
 @Serializable

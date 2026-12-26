@@ -1,6 +1,8 @@
 package com.localagent.app.core.graph
 
 import com.localagent.app.core.guardrails.GuardrailsEngine
+import com.localagent.app.core.guardrails.HookEngine
+import com.localagent.app.core.guardrails.PreHookVerdict
 import com.localagent.app.core.llm.LlmClient
 import com.localagent.app.core.llm.LlmConfig
 import com.localagent.app.core.llm.ToolSchemaParser
@@ -30,7 +32,8 @@ sealed class ControlsDecision {
  */
 class ControlsNode(
     private val toolRegistry: ToolRegistry,
-    private val fileAccessManager: FileAccessManager? = null
+    private val fileAccessManager: FileAccessManager? = null,
+    private val hookEngine: HookEngine? = null
 ) {
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -48,6 +51,33 @@ class ControlsNode(
         // 1) Per-tool toggle check
         if (!policy.toggles.isEnabled(def.category)) {
             return ControlsDecision.Deny("Tool category '${def.category.label}' is toggled OFF in chatbox permissions.")
+        }
+
+        // 1b) Deterministic Lifecycle Hooks (`.harness/hooks.json` PreToolUse — runs outside LLM discretion)
+        if (toolCall.id !in state.approvedToolCallIds) {
+            when (val verdict = hookEngine?.evaluatePreToolUse(toolCall)) {
+                is PreHookVerdict.Deny -> return ControlsDecision.Deny("Hook '${verdict.ruleId}': ${verdict.reason}")
+                is PreHookVerdict.RequireApproval -> {
+                    val hookDiff = computePreApprovalDiff(toolCall, state.policy)
+                    return ControlsDecision.RequireApproval(
+                        PendingApproval(
+                            approvalId = "apr-${UUID.randomUUID().toString().take(8)}",
+                            threadId = state.threadId,
+                            toolCall = toolCall.copy(
+                                idempotencyKey = toolCall.idempotencyKey.ifBlank {
+                                    ToolSchemaParser.computeIdempotencyKey(toolCall.name, toolCall.argumentsJson)
+                                }
+                            ),
+                            category = def.category,
+                            riskLevel = def.riskLevel,
+                            reason = "Hook '${verdict.ruleId}': ${verdict.reason}",
+                            whoMayResume = policy.ownerActorId,
+                            diffPreview = hookDiff
+                        )
+                    )
+                }
+                else -> Unit
+            }
         }
 
         // 2) Idempotency key deduplication on checkpoint resume
@@ -96,6 +126,29 @@ class ControlsNode(
                     riskLevel = def.riskLevel,
                     reason = trifecta.reason,
                     lethalTrifectaFlagged = true,
+                    whoMayResume = policy.ownerActorId,
+                    diffPreview = diffPreview
+                )
+            )
+        }
+
+        // 5b) Antigravity / Claude Plan Mode Gate: allow read-only exploration & planning, gate mutations until Proceed
+        val isMutating = def.riskLevel in setOf(
+            ToolRiskLevel.WRITE_LOCAL,
+            ToolRiskLevel.EXECUTE_COMMAND,
+            ToolRiskLevel.NETWORK_WRITE,
+            ToolRiskLevel.DESTRUCTIVE
+        )
+        if (policy.planGateActive && isMutating) {
+            return ControlsDecision.RequireApproval(
+                PendingApproval(
+                    approvalId = "apr-${UUID.randomUUID().toString().take(8)}",
+                    threadId = state.threadId,
+                    toolCall = toolCall.copy(idempotencyKey = idemKey),
+                    category = def.category,
+                    riskLevel = def.riskLevel,
+                    reason = "Plan Mode (/plan) active — review the plan and tap 'Proceed with Plan' or approve this edit.",
+                    lethalTrifectaFlagged = trifecta.flagged,
                     whoMayResume = policy.ownerActorId,
                     diffPreview = diffPreview
                 )

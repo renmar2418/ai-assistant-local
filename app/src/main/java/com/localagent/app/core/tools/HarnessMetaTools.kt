@@ -1,7 +1,10 @@
 package com.localagent.app.core.tools
 
 import com.localagent.app.core.graph.AgentGraphEngine
+import com.localagent.app.core.llm.LlmConfig
 import com.localagent.app.core.model.*
+import com.localagent.app.core.skills.CustomAgentRegistry
+import com.localagent.app.core.skills.SkillEngine
 import kotlinx.coroutines.flow.toList
 import kotlinx.serialization.json.*
 import java.io.File
@@ -9,13 +12,17 @@ import java.util.UUID
 
 /**
  * Harness Meta-Tools that turn a raw chatbot into a true agentic harness:
- * - `update_plan`: Inline checklist tracking without an extra KV-thrashing upfront LLM call.
- * - `delegate_subagent`: On-demand scoped subagent delegation with isolated context window.
+ * - `update_plan`: Inline checklist tracking (sets `awaitingApproval` during `/plan` mode).
+ * - `use_skill`: On-demand Progressive Skill Disclosure loader for `.harness/skills/`, `.agents/skills/`, `.claude/skills/`.
+ * - `delegate_subagent`: Scoped subagent delegation supporting `.harness/agents/` & `.claude/agents/` + role/model routing.
  * - `ask_user`: Crisp interactive clarification pause when facing ambiguity or choices.
  * - `memory_save`: Persist durable workspace instructions/facts into `.harness/memory.md` (loaded automatically).
  */
 fun createHarnessMetaTools(
     workspaceDir: File,
+    skillEngine: SkillEngine = SkillEngine(workspaceDir),
+    customAgentRegistry: CustomAgentRegistry = CustomAgentRegistry(workspaceDir),
+    subagentConfigResolver: (String?) -> LlmConfig? = { null },
     graphEngineProvider: () -> AgentGraphEngine
 ): List<AgentTool> {
     val json = Json { ignoreUnknownKeys = true }
@@ -52,7 +59,12 @@ fun createHarnessMetaTools(
                 }
                 if (steps.isEmpty()) return ToolResult(false, "", "steps array must contain at least one step")
 
-                val plan = ExecutionPlan(goal = goal, steps = steps, revision = 1)
+                val plan = ExecutionPlan(
+                    goal = goal,
+                    steps = steps,
+                    revision = 1,
+                    awaitingApproval = context.policy.planGateActive
+                )
                 val summary = steps.joinToString("\n") { "- [${it.status.name}] ${it.title}" }
                 return ToolResult(
                     success = true,
@@ -64,11 +76,43 @@ fun createHarnessMetaTools(
 
         object : AgentTool {
             override val definition = ToolDefinition(
-                name = "delegate_subagent",
-                description = "Delegate a scoped research or coding subtask to an isolated specialist subagent and receive its concise summary.",
+                name = "use_skill",
+                description = "Progressive Skill Disclosure: load the full markdown instructions for a workspace skill (e.g. 'research', 'plan', 'grill-me', 'review', 'customize').",
                 category = ToolCategory.HARNESS,
                 riskLevel = ToolRiskLevel.READ_ONLY,
-                parametersSchemaJson = """{"type":"object","properties":{"role":{"type":"string","enum":["FILE_RAG","TERMINAL_CODE","BROWSER_RESEARCH","NOTES_MCP"]},"task":{"type":"string","description":"Clear self-contained subtask and what to return"}},"required":["task"]}"""
+                parametersSchemaJson = """{"type":"object","properties":{"command":{"type":"string","description":"Skill command name without leading slash, e.g. 'research' or 'review'"}},"required":["command"]}"""
+            )
+
+            override suspend fun execute(argumentsJson: String, context: ToolExecutionContext): ToolResult {
+                val args = parseArgs(argumentsJson)
+                val cmd = args["command"].orEmpty().trim().removePrefix("/")
+                if (cmd.isBlank()) {
+                    val available = skillEngine.listSkills().filterNot { it.isRuntimeAction }.joinToString(", ") { "/${it.command}" }
+                    return ToolResult(false, "", "Missing 'command'. Available skills: $available")
+                }
+                val skill = skillEngine.findByCommand(cmd)
+                    ?: return ToolResult(
+                        false,
+                        "",
+                        "Skill '/$cmd' not found. Available: ${skillEngine.listSkills().filterNot { it.isRuntimeAction }.joinToString(", ") { "/${it.command}" }}"
+                    )
+                if (skill.isRuntimeAction) {
+                    return ToolResult(true, "Skill '/${skill.command}' is a UI/runtime action (${skill.description}).")
+                }
+                return ToolResult(
+                    success = true,
+                    output = "[LOADED SKILL: /${skill.command} — ${skill.title} (${skill.filePath})]\n${skill.instructions}"
+                )
+            }
+        },
+
+        object : AgentTool {
+            override val definition = ToolDefinition(
+                name = "delegate_subagent",
+                description = "Delegate a scoped research or coding subtask to an isolated specialist or custom subagent (.harness/agents/ or .claude/agents/) and receive its concise summary.",
+                category = ToolCategory.HARNESS,
+                riskLevel = ToolRiskLevel.READ_ONLY,
+                parametersSchemaJson = """{"type":"object","properties":{"agent":{"type":"string","description":"Optional custom subagent name from .harness/agents/ or .claude/agents/ (e.g. 'research-scout', 'code-reviewer')"},"role":{"type":"string","enum":["FILE_RAG","TERMINAL_CODE","BROWSER_RESEARCH","NOTES_MCP"]},"modelTier":{"type":"string","enum":["default","fast","reasoning"],"description":"Optional model routing hint"},"task":{"type":"string","description":"Clear self-contained subtask and what to return"}},"required":["task"]}"""
             )
 
             override suspend fun execute(argumentsJson: String, context: ToolExecutionContext): ToolResult {
@@ -76,21 +120,39 @@ fun createHarnessMetaTools(
                 val task = args["task"].orEmpty().trim()
                 if (task.isBlank()) return ToolResult(false, "", "Missing required 'task' argument")
 
+                val customAgentName = args["agent"].orEmpty().trim()
+                val customSpec = if (customAgentName.isNotBlank()) customAgentRegistry.findByName(customAgentName) else null
+
                 val roleName = args["role"]?.uppercase()?.trim()
-                val role = SpecialistRole.entries.firstOrNull { it.name == roleName } ?: SpecialistRole.FILE_RAG
+                val role = customSpec?.role
+                    ?: SpecialistRole.entries.firstOrNull { it.name == roleName }
+                    ?: SpecialistRole.FILE_RAG
+
+                val modelHint = args["modelTier"]?.trim()?.takeIf { it.isNotBlank() && it != "default" }
+                    ?: customSpec?.model?.takeIf { it.isNotBlank() && it != "default" }
+                val overrideCfg = subagentConfigResolver(modelHint)
+
+                val effectiveTask = if (customSpec != null && customSpec.systemPrompt.isNotBlank()) {
+                    "[CUSTOM SUBAGENT: ${customSpec.name} (${customSpec.filePath})]\n${customSpec.systemPrompt}\n\nSubtask: $task"
+                } else {
+                    task
+                }
+
                 val childThread = "${context.threadId}_sub_${UUID.randomUUID().toString().take(6)}"
                 val subPolicy = context.policy.copy(
                     executionStyle = ExecutionStyle.FAST,
+                    planGateActive = false,
                     maxSteps = minOf(6, context.policy.maxSteps),
                     recursionLimit = minOf(12, context.policy.recursionLimit)
                 )
 
                 val events = graphEngineProvider().startRun(
                     threadId = childThread,
-                    userPrompt = task,
+                    userPrompt = effectiveTask,
                     policy = subPolicy,
                     agentMode = AgentMode.SINGLE,
-                    specialistRole = role
+                    specialistRole = role,
+                    llmConfigOverride = overrideCfg
                 ).toList()
 
                 val approval = events.filterIsInstance<GraphStreamEvent.ApprovalRequired>().lastOrNull()
@@ -98,16 +160,18 @@ fun createHarnessMetaTools(
                     return ToolResult(
                         success = false,
                         output = "",
-                        errorMessage = "Subagent (${role.label}) paused for approval: ${approval.approval.reason}",
+                        errorMessage = "Subagent (${customSpec?.name ?: role.label}) paused for approval: ${approval.approval.reason}",
                         diagnosticHint = "Perform the gated action directly in the main thread so the user can approve it."
                     )
                 }
                 val completed = events.filterIsInstance<GraphStreamEvent.RunCompleted>().lastOrNull()
                 val failed = events.filterIsInstance<GraphStreamEvent.RunFailed>().lastOrNull()
+                val tag = customSpec?.name ?: role.label
+                val modelSuffix = overrideCfg?.modelName?.takeIf { it.isNotBlank() }?.let { " via $it" }.orEmpty()
                 return if (completed != null) {
                     ToolResult(
                         success = true,
-                        output = "[Subagent ${role.label} Result]\n${completed.state.finalAnswer.orEmpty().ifBlank { "Completed." }}"
+                        output = "[Subagent $tag$modelSuffix Result]\n${completed.state.finalAnswer.orEmpty().ifBlank { "Completed." }}"
                     )
                 } else {
                     ToolResult(

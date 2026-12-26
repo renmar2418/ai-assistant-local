@@ -8,20 +8,25 @@ import com.localagent.app.core.github.GitHubClient
 import com.localagent.app.core.github.createGitHubTools
 import com.localagent.app.core.graph.AgentGraphEngine
 import com.localagent.app.core.graph.ControlsNode
+import com.localagent.app.core.guardrails.HookEngine
 import com.localagent.app.core.llm.*
 import com.localagent.app.core.mcp.LocalMcpServer
 import com.localagent.app.core.mcp.McpClientManager
+import com.localagent.app.core.model.LocalModelInfo
 import com.localagent.app.core.model.ModelProviderType
 import com.localagent.app.core.rag.HybridRagEngine
+import com.localagent.app.core.skills.CustomAgentRegistry
 import com.localagent.app.core.skills.SkillEngine
 import com.localagent.app.core.storage.*
 import com.localagent.app.core.tools.*
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
+import java.util.UUID
 
 /**
- * Clean manual DI container wiring all 10 roadmap layers + Dual-Tier Harness + Free Cloud Hub.
+ * Clean manual DI container wiring all 10 roadmap layers + Dual-Tier Harness +
+ * 14-Provider Multi-Key Cloud Hub + Role Routing + Custom Subagents & Lifecycle Hooks.
  */
 class AppContainer(val context: Context) {
     private val dbHelper = LocalAgentDbHelper(context)
@@ -44,6 +49,10 @@ class AppContainer(val context: Context) {
     val browserController = BrowserController()
     val ragEngine = HybridRagEngine(ragStore)
     val skillEngine = SkillEngine(workspaceDir)
+    val customAgentRegistry = CustomAgentRegistry(workspaceDir)
+    val hookEngine = HookEngine(workspaceDir)
+    val providerHealthTracker = ProviderHealthTracker()
+
     val modelHub = ModelHubRepository(
         context = context,
         modelsDir = modelsDir,
@@ -102,6 +111,15 @@ class AppContainer(val context: Context) {
         registerAll(createAndroidOperatorTools(context, fileAccessManager))
     }
 
+    val contextPinResolver = ContextPinResolver(
+        workspaceDir = workspaceDir,
+        fileAccessManager = fileAccessManager,
+        terminalManager = terminalManager,
+        browserController = browserController,
+        ragEngine = ragEngine,
+        toolRegistry = toolRegistry
+    )
+
     val localMcpServer = LocalMcpServer(notesTasksStore)
     val mcpClientManager = McpClientManager(localMcpServer, mcpServerConfigStore, toolRegistry)
 
@@ -142,35 +160,328 @@ class AppContainer(val context: Context) {
         }
     }
 
+    // --- Role-Based Multi-API Routing (Plan / Act / Subagent) ---
+    fun loadRoleRoutingConfig(): ModelRoleRoutingConfig {
+        val raw = llmPrefs.getString("role_routing_config", null) ?: return ModelRoleRoutingConfig()
+        return runCatching { prefsJson.decodeFromString<ModelRoleRoutingConfig>(raw) }
+            .getOrDefault(ModelRoleRoutingConfig())
+    }
+
+    fun saveRoleRoutingConfig(config: ModelRoleRoutingConfig) {
+        runCatching {
+            llmPrefs.edit().putString("role_routing_config", prefsJson.encodeToString(config)).apply()
+        }
+    }
+
+    // --- Multi-Key & Multi-Model Cloud Roster (100% backward-compatible migration) ---
     fun listSavedCloudProfiles(): List<SavedCloudProfile> {
         val raw = llmPrefs.getString("cloud_profiles", null)
-        val savedMap = if (!raw.isNullOrBlank()) {
+        val savedList = if (!raw.isNullOrBlank()) {
             runCatching { prefsJson.decodeFromString<List<SavedCloudProfile>>(raw) }
                 .getOrDefault(emptyList())
-                .associateBy { it.presetId }
-        } else emptyMap()
+        } else emptyList()
+
+        val normalizedSaved = savedList.map { p ->
+            val preset = CloudProviderCatalog.byId(p.presetId)
+            val effId = p.effectiveId()
+            val pins = if (p.pinnedModels.isNotEmpty()) p.pinnedModels else preset?.suggestedModels.orEmpty()
+            p.copy(
+                profileId = effId,
+                accountLabel = p.accountLabel.ifBlank { preset?.shortName ?: p.displayName },
+                pinnedModels = (listOf(p.modelName) + pins).filter { it.isNotBlank() }.distinct()
+            )
+        }
 
         val githubPat = getGitHubPat().orEmpty()
-        return CloudProviderCatalog.presets.map { preset ->
-            val existing = savedMap[preset.id]
-            if (existing != null) {
-                if (preset.id == "github" && existing.apiKey.isBlank() && githubPat.isNotBlank()) {
-                    existing.copy(apiKey = githubPat)
-                } else existing
+        val result = mutableListOf<SavedCloudProfile>()
+        val seenIds = mutableSetOf<String>()
+
+        // Preserve all presets in catalog order, plus any additional multi-key accounts for each preset
+        for (preset in CloudProviderCatalog.presets) {
+            val matches = normalizedSaved.filter { it.presetId == preset.id }
+            if (matches.isNotEmpty()) {
+                for (m in matches) {
+                    val patched = if (preset.id == "github" && m.apiKey.isBlank() && githubPat.isNotBlank()) {
+                        m.copy(apiKey = githubPat)
+                    } else m
+                    if (seenIds.add(patched.effectiveId())) {
+                        result.add(patched)
+                    }
+                }
             } else {
                 val defaultKey = if (preset.id == "github") githubPat else ""
-                CloudProviderCatalog.defaultProfileFor(preset, fallbackApiKey = defaultKey)
+                val def = CloudProviderCatalog.defaultProfileFor(preset, fallbackApiKey = defaultKey)
+                if (seenIds.add(def.effectiveId())) {
+                    result.add(def)
+                }
             }
+        }
+        // Keep any custom profiles whose presetId is non-standard
+        for (extra in normalizedSaved) {
+            if (seenIds.add(extra.effectiveId())) {
+                result.add(extra)
+            }
+        }
+        return result
+    }
+
+    private fun persistCloudProfilesList(profiles: List<SavedCloudProfile>) {
+        runCatching {
+            llmPrefs.edit().putString("cloud_profiles", prefsJson.encodeToString(profiles)).apply()
         }
     }
 
     fun saveCloudProfile(profile: SavedCloudProfile) {
-        val updated = listSavedCloudProfiles().map {
-            if (it.presetId == profile.presetId) profile else it
+        val preset = CloudProviderCatalog.byId(profile.presetId)
+        val normalized = profile.copy(
+            profileId = profile.effectiveId(),
+            accountLabel = profile.accountLabel.ifBlank { preset?.shortName ?: profile.displayName },
+            pinnedModels = (listOf(profile.modelName) + profile.pinnedModels.ifEmpty { preset?.suggestedModels.orEmpty() })
+                .map { it.trim() }.filter { it.isNotBlank() }.distinct()
+        )
+        val current = listSavedCloudProfiles().toMutableList()
+        val idx = current.indexOfFirst { it.effectiveId() == normalized.effectiveId() }
+        if (idx >= 0) {
+            current[idx] = normalized
+        } else {
+            current.add(normalized)
         }
-        runCatching {
-            llmPrefs.edit().putString("cloud_profiles", prefsJson.encodeToString(updated)).apply()
+        persistCloudProfilesList(current)
+    }
+
+    /**
+     * Multi-Key Connect: if pasting a key for an empty preset or matching an existing key, updates it;
+     * if pasting a SECOND distinct key for an already-connected provider, appends a new account profile!
+     */
+    fun connectApiKeyProfile(
+        rawKey: String,
+        overridePresetId: String? = null,
+        customLabel: String? = null
+    ): SavedCloudProfile? {
+        val key = rawKey.trim()
+        if (key.isBlank()) return null
+        val preset = overridePresetId?.let { CloudProviderCatalog.byId(it) }
+            ?: CloudProviderCatalog.detectFromApiKey(key)
+            ?: return null
+
+        val all = listSavedCloudProfiles()
+        val sameKey = all.firstOrNull { it.presetId == preset.id && it.apiKey.trim() == key }
+        if (sameKey != null) {
+            saveCloudProfile(sameKey)
+            return sameKey
         }
+        val emptySlot = all.firstOrNull { it.presetId == preset.id && it.apiKey.isBlank() }
+        if (emptySlot != null) {
+            val filled = emptySlot.copy(
+                apiKey = key,
+                baseUrl = preset.baseUrl,
+                modelName = emptySlot.modelName.ifBlank { preset.defaultModel },
+                accountLabel = customLabel?.takeIf { it.isNotBlank() } ?: preset.shortName,
+                pinnedModels = (listOf(preset.defaultModel) + preset.suggestedModels).distinct(),
+                enabledForFailover = true
+            )
+            saveCloudProfile(filled)
+            return filled
+        }
+        // Additional distinct key for same provider -> add as new account!
+        val existingCount = all.count { it.presetId == preset.id }
+        val newId = "${preset.id}-${UUID.randomUUID().toString().take(4)}"
+        val label = customLabel?.takeIf { it.isNotBlank() } ?: "${preset.shortName} #${existingCount + 1}"
+        val created = SavedCloudProfile(
+            presetId = preset.id,
+            displayName = "${preset.displayName} (#${existingCount + 1})",
+            baseUrl = preset.baseUrl,
+            modelName = preset.defaultModel,
+            apiKey = key,
+            contextLength = preset.defaultContextLength,
+            maxTokens = preset.defaultMaxTokens,
+            enabledForFailover = true,
+            profileId = newId,
+            accountLabel = label,
+            pinnedModels = preset.suggestedModels
+        )
+        saveCloudProfile(created)
+        return created
+    }
+
+    fun togglePinnedCloudModel(profileId: String, modelId: String): SavedCloudProfile? {
+        val cleanModel = modelId.trim()
+        if (cleanModel.isBlank()) return null
+        val all = listSavedCloudProfiles()
+        val target = all.firstOrNull { it.effectiveId() == profileId } ?: return null
+        val preset = CloudProviderCatalog.byId(target.presetId)
+        val currentPins = target.rosterModels(preset).toMutableList()
+        if (currentPins.contains(cleanModel)) {
+            if (currentPins.size > 1 && cleanModel != target.modelName) {
+                currentPins.remove(cleanModel)
+            }
+        } else {
+            currentPins.add(cleanModel)
+        }
+        val updated = target.copy(pinnedModels = currentPins.distinct())
+        saveCloudProfile(updated)
+        return updated
+    }
+
+    fun deleteCloudProfile(profileId: String) {
+        val all = listSavedCloudProfiles().toMutableList()
+        val idx = all.indexOfFirst { it.effectiveId() == profileId }
+        if (idx < 0) return
+        val victim = all[idx]
+        val samePresetCount = all.count { it.presetId == victim.presetId }
+        if (samePresetCount > 1) {
+            all.removeAt(idx)
+        } else {
+            // Reset base preset slot to empty key instead of removing preset from catalog
+            val preset = CloudProviderCatalog.byId(victim.presetId)
+            if (preset != null) {
+                all[idx] = CloudProviderCatalog.defaultProfileFor(preset)
+            } else {
+                all.removeAt(idx)
+            }
+        }
+        persistCloudProfilesList(all)
+    }
+
+    fun listSelectableModelTargets(
+        installedModels: List<LocalModelInfo> = modelRegistryStore.listModels(),
+        loadedGgufPath: String = LlamaCppBridge.loadedPath(),
+        activeConfig: LlmConfig = currentLlmConfig
+    ): List<SelectableModelTarget> {
+        val targets = mutableListOf<SelectableModelTarget>()
+        val activeProfileId = activeConfig.activeCloudProfileId.ifBlank { activeConfig.activeCloudPresetId }
+
+        for (prof in listSavedCloudProfiles()) {
+            val preset = CloudProviderCatalog.byId(prof.presetId)
+            val requiresKey = preset?.requiresApiKey ?: true
+            if (!prof.isReady(requiresKey)) continue
+            val effId = prof.effectiveId()
+            val badge = prof.friendlyAccountName(preset)
+            val handlePrefix = effId.lowercase().replace(Regex("[^a-z0-9_-]"), "")
+            for (m in prof.rosterModels(preset)) {
+                val friendly = CloudProviderCatalog.formatFriendlyModelName(m)
+                val mention = if (m.equals("openrouter/free", ignoreCase = true) && effId == "openrouter") {
+                    "openrouter/free"
+                } else {
+                    "$handlePrefix/${friendly.lowercase().replace(' ', '-')}"
+                }
+                val isAct = activeConfig.providerType == ModelProviderType.OPENAI_COMPATIBLE &&
+                    activeProfileId == effId &&
+                    activeConfig.modelName.equals(m, ignoreCase = true)
+                targets.add(
+                    SelectableModelTarget(
+                        targetId = "cloud:$effId:$m",
+                        mentionHandle = mention,
+                        shortLabel = friendly,
+                        providerBadge = badge,
+                        providerType = ModelProviderType.OPENAI_COMPATIBLE,
+                        profileId = effId,
+                        presetId = prof.presetId,
+                        modelName = m,
+                        isActive = isAct
+                    )
+                )
+            }
+        }
+
+        for (local in installedModels) {
+            val isAct = activeConfig.providerType == ModelProviderType.LOCAL_GGUF &&
+                loadedGgufPath == local.filePath
+            val cleanName = local.name.lowercase().replace(Regex("[^a-z0-9._-]"), "-")
+            targets.add(
+                SelectableModelTarget(
+                    targetId = "gguf:${local.id}",
+                    mentionHandle = "gguf/$cleanName",
+                    shortLabel = local.name,
+                    providerBadge = "GGUF",
+                    providerType = ModelProviderType.LOCAL_GGUF,
+                    modelName = local.name,
+                    localGguf = local,
+                    isActive = isAct
+                )
+            )
+        }
+        return targets
+    }
+
+    fun resolveConfigForTarget(target: SelectableModelTarget, baseConfig: LlmConfig = currentLlmConfig): LlmConfig {
+        return when (target.providerType) {
+            ModelProviderType.OPENAI_COMPATIBLE -> {
+                val prof = listSavedCloudProfiles().firstOrNull { it.effectiveId() == target.profileId }
+                if (prof != null) {
+                    baseConfig.copy(
+                        providerType = ModelProviderType.OPENAI_COMPATIBLE,
+                        baseUrl = OpenAiCompatibleClient.normalizeBaseUrl(prof.baseUrl),
+                        apiKey = prof.apiKey.trim(),
+                        modelName = target.modelName,
+                        contextLength = prof.contextLength.coerceAtLeast(8192),
+                        maxTokens = prof.maxTokens.coerceAtLeast(1024),
+                        activeCloudPresetId = prof.presetId,
+                        activeCloudProfileId = prof.effectiveId()
+                    )
+                } else {
+                    baseConfig.copy(modelName = target.modelName)
+                }
+            }
+            ModelProviderType.LOCAL_GGUF -> {
+                baseConfig.copy(
+                    providerType = ModelProviderType.LOCAL_GGUF,
+                    modelName = target.modelName,
+                    contextLength = baseConfig.performancePreset.contextLength,
+                    maxTokens = baseConfig.performancePreset.maxTokens
+                )
+            }
+            ModelProviderType.MOCK -> baseConfig.copy(providerType = ModelProviderType.MOCK)
+        }
+    }
+
+    /**
+     * Phase & Role-Based Multi-API Resolver (Claude Code `opusplan` + Cline Plan/Act + Subagent model tiers).
+     */
+    fun resolveRoleConfig(
+        isPlanningTurn: Boolean = false,
+        isSubagent: Boolean = false,
+        modelHint: String? = null,
+        baseConfig: LlmConfig = currentLlmConfig
+    ): LlmConfig? {
+        val targets = listSelectableModelTargets(activeConfig = baseConfig)
+        if (targets.isEmpty()) return null
+        val routing = loadRoleRoutingConfig()
+
+        // 1) Explicit model hint from custom subagent YAML (`model: fast | reasoning | <handle>`)
+        val hint = modelHint?.trim().orEmpty()
+        if (hint.isNotBlank() && !hint.equals("default", ignoreCase = true)) {
+            when (hint.lowercase()) {
+                "reasoning", "plan" -> {
+                    targets.firstOrNull { it.targetId == routing.planningTargetId }?.let {
+                        return resolveConfigForTarget(it, baseConfig)
+                    }
+                }
+                "fast", "act" -> {
+                    val chosen = targets.firstOrNull { it.targetId == routing.subagentTargetId }
+                        ?: targets.firstOrNull { it.targetId == routing.executionTargetId }
+                    if (chosen != null) return resolveConfigForTarget(chosen, baseConfig)
+                }
+                else -> {
+                    targets.firstOrNull {
+                        it.targetId.equals(hint, ignoreCase = true) ||
+                            it.mentionHandle.equals(hint, ignoreCase = true) ||
+                            it.modelName.equals(hint, ignoreCase = true) ||
+                            it.shortLabel.equals(hint, ignoreCase = true)
+                    }?.let { return resolveConfigForTarget(it, baseConfig) }
+                }
+            }
+        }
+
+        // 2) Role-bound target ID
+        val desiredTargetId = when {
+            isSubagent -> routing.subagentTargetId.ifBlank { routing.executionTargetId }
+            isPlanningTurn -> routing.planningTargetId
+            else -> routing.executionTargetId
+        }
+        if (desiredTargetId.isBlank()) return null
+        val found = targets.firstOrNull { it.targetId == desiredTargetId } ?: return null
+        return resolveConfigForTarget(found, baseConfig)
     }
 
     fun buildFailoverCandidates(activeConfig: LlmConfig): List<FailoverCandidate> {
@@ -197,7 +508,7 @@ class AppContainer(val context: Context) {
             }
         }
 
-        // 2) Cross-Provider Failover across all other ready saved cloud profiles
+        // 2) Cross-Provider & Multi-Key Failover across all ready saved cloud profiles
         for (profile in listSavedCloudProfiles()) {
             val preset = CloudProviderCatalog.byId(profile.presetId)
             val requiresKey = preset?.requiresApiKey ?: true
@@ -205,8 +516,8 @@ class AppContainer(val context: Context) {
             if (profile.presetId == "custom" && profile.baseUrl.contains("127.0.0.1")) continue
             list.add(
                 FailoverCandidate(
-                    id = profile.presetId,
-                    label = "${preset?.shortName ?: profile.displayName} (${profile.modelName})",
+                    id = profile.effectiveId(),
+                    label = "${profile.friendlyAccountName(preset)} (${profile.modelName})",
                     client = openAiCompatibleClient,
                     config = activeConfig.copy(
                         providerType = ModelProviderType.OPENAI_COMPATIBLE,
@@ -215,7 +526,8 @@ class AppContainer(val context: Context) {
                         modelName = profile.modelName,
                         contextLength = profile.contextLength,
                         maxTokens = profile.maxTokens,
-                        activeCloudPresetId = profile.presetId
+                        activeCloudPresetId = profile.presetId,
+                        activeCloudProfileId = profile.effectiveId()
                     )
                 )
             )
@@ -277,21 +589,27 @@ class AppContainer(val context: Context) {
         }
     }
 
-    fun activeLlmClient(): LlmClient {
-        val cfg = currentLlmConfig
+    fun clientForConfig(cfg: LlmConfig, allowFailover: Boolean = true): LlmClient {
         return when (cfg.providerType) {
             ModelProviderType.LOCAL_GGUF -> RetryingLlmClient(llamaCppClient, maxRetries = 1)
-            ModelProviderType.OPENAI_COMPATIBLE -> FailoverLlmClient(
-                primaryClient = openAiCompatibleClient,
-                fallbackCandidatesProvider = { buildFailoverCandidates(currentLlmConfig) },
-                autoFailoverEnabled = { currentLlmConfig.autoFailoverEnabled },
-                onFailoverNotice = { msg -> onFailoverNotice?.invoke(msg) }
-            )
+            ModelProviderType.OPENAI_COMPATIBLE -> if (allowFailover) {
+                FailoverLlmClient(
+                    primaryClient = openAiCompatibleClient,
+                    fallbackCandidatesProvider = { buildFailoverCandidates(cfg) },
+                    autoFailoverEnabled = { cfg.autoFailoverEnabled },
+                    healthTracker = providerHealthTracker,
+                    onFailoverNotice = { msg -> onFailoverNotice?.invoke(msg) }
+                )
+            } else {
+                openAiCompatibleClient
+            }
             ModelProviderType.MOCK -> RetryingLlmClient(mockLlmClient, maxRetries = 1)
         }
     }
 
-    val controlsNode = ControlsNode(toolRegistry, fileAccessManager)
+    fun activeLlmClient(): LlmClient = clientForConfig(currentLlmConfig, allowFailover = true)
+
+    val controlsNode = ControlsNode(toolRegistry, fileAccessManager, hookEngine)
     val graphEngine: AgentGraphEngine = AgentGraphEngine(
         llmClientProvider = { activeLlmClient() },
         llmConfigProvider = { currentLlmConfig },
@@ -301,18 +619,30 @@ class AppContainer(val context: Context) {
         controlsNode = controlsNode,
         ragEngine = ragEngine,
         workspaceDir = workspaceDir,
-        fileAccessManager = fileAccessManager
+        fileAccessManager = fileAccessManager,
+        hookEngine = hookEngine,
+        llmClientForConfigProvider = { cfg -> clientForConfig(cfg, allowFailover = true) }
     )
     val multiAgentCoordinator = com.localagent.app.core.multiagent.MultiAgentCoordinator(
         graphEngine = graphEngine,
         traceStore = traceStore,
-        llmConfigProvider = { currentLlmConfig }
+        llmConfigProvider = { currentLlmConfig },
+        selectableCloudTargetsProvider = { listSelectableModelTargets() },
+        configResolver = { target, base -> resolveConfigForTarget(target, base) }
     )
     val tracingRecorder = TracingRecorder(traceStore)
     val evalSuite = EvalSuite(context.cacheDir)
 
     init {
-        toolRegistry.registerAll(createHarnessMetaTools(workspaceDir) { graphEngine })
+        toolRegistry.registerAll(
+            createHarnessMetaTools(
+                workspaceDir = workspaceDir,
+                graphEngineProvider = { graphEngine },
+                skillEngine = skillEngine,
+                customAgentRegistry = customAgentRegistry,
+                subagentConfigResolver = { hint -> resolveRoleConfig(isSubagent = true, modelHint = hint) }
+            )
+        )
         seedInitialWorkspaceIfEmpty()
     }
 
@@ -321,25 +651,14 @@ class AppContainer(val context: Context) {
         if (!readme.exists()) {
             readme.writeText(
                 """
-                # Welcome to AI Assistant Local
+                # AI Assistant Local Workspace
 
-                This is your sandboxed on-device agent workspace.
-                - Use **Files & RAG** to grant Android SAF folders or toggle All Files Access.
-                - Use **Terminal** for built-in utilities (`ls`, `tree`, `grep`, `find`, `calc`, `zip`) and shell commands.
-                - Use **Browser** to let the agent inspect live web pages and ingest them to RAG.
-                - Use **Models** to search Hugging Face and download any `.gguf` model (Gemma, Qwen, Llama, Phi, Mistral) for 100% offline inference.
-                - Use the **Permission Strip** inside the chatbox to switch between **Sandboxed**, **Balanced**, and **Unrestricted**.
-                """.trimIndent(),
-                Charsets.UTF_8
+                This directory is the on-device sandbox workspace for your local agent.
+                - Use `@file`, `@folder`, `@browser`, `@terminal`, `@url`, or `@model` inside the chatbox.
+                - Stack skills like `/grill-me` + `/plan` directly in Chat, or customize `.harness/skills/`, `.harness/agents/` (`.claude/agents/`), and `.harness/hooks.json`.
+                - Try Multi-API Role Routing (`Plan` vs `Act` vs `Subagent`) inside `[✦ Model ▾]`.
+                """.trimIndent()
             )
-            runCatching {
-                ragEngine.ingestText(
-                    title = "Welcome Guide",
-                    content = readme.readText(),
-                    sourceUri = "workspace://welcome.md",
-                    docId = "seed-welcome"
-                )
-            }
         }
     }
 }

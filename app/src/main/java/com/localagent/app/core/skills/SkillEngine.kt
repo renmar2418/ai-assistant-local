@@ -17,13 +17,27 @@ data class ResolvedSkillPrompt(
     val displayPrompt: String
 )
 
+data class MultiSkillResolution(
+    val skills: List<HarnessSkill>,
+    val effectivePrompt: String,
+    val cleanedUserTask: String,
+    val displayPrompt: String,
+    val isPlanMode: Boolean,
+    val isGrillMe: Boolean,
+    val isCompactAction: Boolean
+)
+
 /**
- * Antigravity / Claude Code-style file-backed Skill Engine.
- * Seeds built-in skills into `<workspace>/.harness/skills/` and auto-discovers
- * any custom `.md` skill files created or edited by the user.
+ * Antigravity / Claude Code-style file-backed Skill Engine with Progressive Disclosure.
+ * Discovers skills from:
+ * - `<workspace>/.harness/skills/` (highest priority)
+ * - `<workspace>/.agents/skills/<name>/SKILL.md` (Antigravity drop-in compat)
+ * - `<workspace>/.claude/skills/<name>/SKILL.md` (Claude Code drop-in compat)
  */
 class SkillEngine(private val workspaceDir: File) {
     val skillsDir: File = File(workspaceDir, ".harness/skills")
+    val agentsSkillsDir: File = File(workspaceDir, ".agents/skills")
+    val claudeSkillsDir: File = File(workspaceDir, ".claude/skills")
 
     init {
         seedBuiltInSkillsIfMissing()
@@ -46,33 +60,61 @@ class SkillEngine(private val workspaceDir: File) {
     }
 
     fun listSkills(): List<HarnessSkill> {
-        val loaded = mutableListOf<HarnessSkill>()
+        val byCommand = LinkedHashMap<String, HarnessSkill>()
+
+        // 1) Lower priority drop-in compat directories (`.claude/skills/` & `.agents/skills/`)
+        loadNestedSkillDirs(claudeSkillsDir, ".claude/skills", byCommand)
+        loadNestedSkillDirs(agentsSkillsDir, ".agents/skills", byCommand)
+
+        // 2) Highest priority workspace `.harness/skills/`
         skillsDir.takeIf { it.exists() && it.isDirectory }
             ?.listFiles { f -> f.isFile && f.extension.equals("md", ignoreCase = true) }
             ?.sortedBy { it.name.lowercase() }
             ?.forEach { file ->
-                parseSkillFile(file)?.let { loaded.add(it) }
+                parseSkillFile(file, ".harness/skills/${file.name}")?.let {
+                    byCommand[it.command.lowercase()] = it
+                }
             }
 
         // Built-in runtime action: /compact
-        loaded.add(
-            HarnessSkill(
-                command = "compact",
-                title = "Compact Context",
-                description = "Summarize older chat history to keep context fast and focused",
-                filePath = "(built-in runtime)",
-                instructions = "",
-                isRuntimeAction = true
-            )
+        byCommand["compact"] = HarnessSkill(
+            command = "compact",
+            title = "Compact Context",
+            description = "Summarize older chat history to keep context fast and focused",
+            filePath = "(built-in runtime)",
+            instructions = "",
+            isRuntimeAction = true
         )
 
         val order = listOf("grill-me", "plan", "research", "customize", "review", "compact")
-        return loaded.sortedWith(
+        return byCommand.values.sortedWith(
             compareBy<HarnessSkill>(
                 { val idx = order.indexOf(it.command); if (idx >= 0) idx else 100 },
                 { it.command }
             )
         )
+    }
+
+    private fun loadNestedSkillDirs(baseDir: File, relPrefix: String, target: MutableMap<String, HarnessSkill>) {
+        baseDir.takeIf { it.exists() && it.isDirectory }?.listFiles()?.sortedBy { it.name.lowercase() }?.forEach { entry ->
+            if (entry.isDirectory) {
+                val skillMd = File(entry, "SKILL.md")
+                if (skillMd.exists() && skillMd.isFile) {
+                    parseSkillFile(skillMd, "$relPrefix/${entry.name}/SKILL.md", overrideCommand = entry.name)?.let {
+                        target[it.command.lowercase()] = it
+                    }
+                }
+            } else if (entry.isFile && entry.extension.equals("md", ignoreCase = true)) {
+                parseSkillFile(entry, "$relPrefix/${entry.name}")?.let {
+                    target[it.command.lowercase()] = it
+                }
+            }
+        }
+    }
+
+    fun findByCommand(command: String): HarnessSkill? {
+        val norm = command.trim().removePrefix("/").lowercase()
+        return listSkills().firstOrNull { it.command.equals(norm, ignoreCase = true) }
     }
 
     fun filterSkills(prefixAfterSlash: String): List<HarnessSkill> {
@@ -84,41 +126,143 @@ class SkillEngine(private val workspaceDir: File) {
     }
 
     /**
-     * Detects `/skill-name` either at the start or anywhere inside the prompt (like Antigravity `/grill-me`).
+     * Progressive Skill Disclosure: compact ~80-token catalog injected into the system prompt
+     * so the agent knows which playbooks exist and can load full instructions on demand via `use_skill`.
      */
-    fun resolvePrompt(rawInput: String): ResolvedSkillPrompt? {
-        val trimmed = rawInput.trim()
-        if (!trimmed.contains('/')) return null
-        val skills = listSkills()
-        val match = SLASH_TOKEN_REGEX.findAll(trimmed).firstNotNullOfOrNull { m ->
-            val cmd = m.groupValues[1].lowercase()
-            skills.firstOrNull { it.command.equals(cmd, ignoreCase = true) }?.let { it to m }
-        } ?: return null
+    fun buildCompactSkillIndex(): String {
+        val skills = listSkills().filterNot { it.isRuntimeAction }
+        if (skills.isEmpty()) return ""
+        return buildString {
+            appendLine("Available Skills (load full instructions on demand via `use_skill(command)` when relevant):")
+            skills.take(12).forEach { sk ->
+                appendLine("- `/${sk.command}`: ${sk.description}")
+            }
+        }.trimEnd()
+    }
 
-        val (skill, regexMatch) = match
-        if (skill.isRuntimeAction) {
-            return ResolvedSkillPrompt(skill = skill, effectivePrompt = trimmed, displayPrompt = trimmed)
+    /**
+     * Multi-Skill Composer Resolver: detects ALL `/skill` tokens anywhere in [rawInput] PLUS
+     * any explicit composer chips in [attachedCommands] (e.g. `/grill-me` + `/plan` stacked together!).
+     */
+    fun resolveMultiPrompt(
+        rawInput: String,
+        attachedCommands: List<String> = emptyList()
+    ): MultiSkillResolution? {
+        val trimmed = rawInput.trim()
+        val allSkills = listSkills()
+        val matched = LinkedHashMap<String, HarnessSkill>()
+
+        // 1) Explicit composer chips first (preserves user chip order)
+        for (cmd in attachedCommands) {
+            val norm = cmd.trim().removePrefix("/").lowercase()
+            allSkills.firstOrNull { it.command.equals(norm, ignoreCase = true) }?.let {
+                matched[it.command] = it
+            }
         }
 
-        val cleanedUserTask = trimmed.removeRange(regexMatch.range).replace(Regex("\\s{2,}"), " ").trim()
+        // 2) Inline `/skill` tokens inside raw text
+        val rangesToStrip = mutableListOf<IntRange>()
+        if (trimmed.contains('/')) {
+            SLASH_TOKEN_REGEX.findAll(trimmed).forEach { m ->
+                val cmd = m.groupValues[1].lowercase()
+                val found = allSkills.firstOrNull { it.command.equals(cmd, ignoreCase = true) }
+                if (found != null) {
+                    matched[found.command] = found
+                    rangesToStrip.add(m.range)
+                }
+            }
+        }
+
+        if (matched.isEmpty()) return null
+
+        val skillsList = matched.values.toList()
+        val isCompact = skillsList.size == 1 && skillsList.first().command == "compact"
+        val nonRuntime = skillsList.filterNot { it.isRuntimeAction }
+
+        var cleaned = trimmed
+        for (range in rangesToStrip.sortedByDescending { it.first }) {
+            cleaned = cleaned.removeRange(range)
+        }
+        cleaned = cleaned.replace(Regex("\\s{2,}"), " ").trim()
+
+        val displayPrefix = attachedCommands
+            .map { "/${it.trim().removePrefix("/")}" }
+            .filterNot { trimmed.contains(it, ignoreCase = true) }
+            .joinToString(" ")
+        val displayPrompt = listOf(displayPrefix, trimmed).filter { it.isNotBlank() }.joinToString(" ").trim()
+
+        if (isCompact) {
+            return MultiSkillResolution(
+                skills = skillsList,
+                effectivePrompt = displayPrompt,
+                cleanedUserTask = cleaned,
+                displayPrompt = displayPrompt,
+                isPlanMode = false,
+                isGrillMe = false,
+                isCompactAction = true
+            )
+        }
+
+        val isPlan = nonRuntime.any { it.command.equals("plan", ignoreCase = true) }
+        val isGrill = nonRuntime.any { it.command.equals("grill-me", ignoreCase = true) }
+
         val effective = buildString {
-            appendLine("[ACTIVE SKILL: /${skill.command} — ${skill.title}]")
-            appendLine(skill.instructions.trim())
-            appendLine("[END SKILL]")
+            if (nonRuntime.size == 1) {
+                val sk = nonRuntime.first()
+                appendLine("[ACTIVE SKILL: /${sk.command} — ${sk.title}]")
+                appendLine(sk.instructions.trim())
+                appendLine("[END SKILL]")
+            } else {
+                appendLine("[ACTIVE SKILLS: ${nonRuntime.joinToString(" + ") { "/${it.command}" }}]")
+                nonRuntime.forEachIndexed { idx, sk ->
+                    appendLine("--- SKILL ${idx + 1}: /${sk.command} (${sk.title}) ---")
+                    appendLine(sk.instructions.trim())
+                }
+                appendLine("[END SKILLS]")
+            }
+            if (isPlan) {
+                appendLine()
+                appendLine("[PLAN MODE GATE ACTIVE: Read-only inspection & `update_plan` are allowed. Do NOT apply mutating writes or shell edits until the user approves the plan.]")
+            }
             appendLine()
-            append(if (cleanedUserTask.isNotBlank()) "User request: $cleanedUserTask" else "User invoked /${skill.command}. Begin by greeting briefly and starting the skill workflow.")
+            append(
+                if (cleaned.isNotBlank()) "User request: $cleaned"
+                else "User invoked ${nonRuntime.joinToString(" + ") { "/${it.command}" }}. Begin by greeting briefly and starting the workflow."
+            )
         }.trim()
 
-        return ResolvedSkillPrompt(
-            skill = skill,
+        return MultiSkillResolution(
+            skills = nonRuntime,
             effectivePrompt = effective,
-            displayPrompt = trimmed
+            cleanedUserTask = cleaned,
+            displayPrompt = displayPrompt,
+            isPlanMode = isPlan,
+            isGrillMe = isGrill,
+            isCompactAction = false
         )
     }
 
-    private fun parseSkillFile(file: File): HarnessSkill? {
+    /**
+     * Backward-compatible single-skill resolver delegating to [resolveMultiPrompt].
+     */
+    fun resolvePrompt(rawInput: String): ResolvedSkillPrompt? {
+        val multi = resolveMultiPrompt(rawInput) ?: return null
+        val primary = multi.skills.firstOrNull() ?: return null
+        return ResolvedSkillPrompt(
+            skill = primary,
+            effectivePrompt = multi.effectivePrompt,
+            displayPrompt = multi.displayPrompt
+        )
+    }
+
+    private fun parseSkillFile(
+        file: File,
+        relPath: String,
+        overrideCommand: String? = null
+    ): HarnessSkill? {
         val text = runCatching { file.readText(Charsets.UTF_8) }.getOrNull() ?: return null
-        val cmd = file.nameWithoutExtension.lowercase().replace(Regex("[^a-z0-9_-]"), "-")
+        val rawName = overrideCommand ?: file.nameWithoutExtension
+        val cmd = rawName.lowercase().replace(Regex("[^a-z0-9_-]"), "-")
         var title = cmd.split('-', '_').joinToString(" ") { w -> w.replaceFirstChar { it.uppercase() } }
         var description = "Custom workspace skill (${file.name})"
         var body = text.trim()
@@ -142,7 +286,7 @@ class SkillEngine(private val workspaceDir: File) {
             command = cmd,
             title = title,
             description = description,
-            filePath = ".harness/skills/${file.name}",
+            filePath = relPath,
             instructions = body
         )
     }
@@ -155,9 +299,9 @@ class SkillEngine(private val workspaceDir: File) {
 
             Customize how AI Assistant Local behaves in this workspace:
             - Be concise, accurate, and grounded in tool output (never hallucinate facts or paths).
-            - Use `web_search` / `web_fetch` for general knowledge, products, and web docs; use `github_*` only for software repos.
+            - Use `web_search` / `deep_research` / `web_fetch` for general knowledge, products, and web docs; use `github_*` only for software repos.
             - For vague or multi-meaning prompts, clarify quickly with `ask_user` before acting.
-            - Edit `.harness/skills/*.md` to add or tune your own `/slash` skills.
+            - Customize skills in `.harness/skills/` (or `.claude/skills/`, `.agents/skills/`), custom subagents in `.harness/agents/` (or `.claude/agents/`), and lifecycle hooks in `.harness/hooks.json`.
         """
 
         private val builtInSeeds: Map<String, String> = mapOf(
@@ -177,12 +321,12 @@ class SkillEngine(private val workspaceDir: File) {
             "plan.md" to """
                 ---
                 title: Structured Plan
-                description: Inspect context first, build a step-by-step plan checklist, and confirm before acting
+                description: Inspect context first, build an approval-gated step checklist, and wait for Proceed
                 ---
-                You are running the `/plan` skill.
-                1. Inspect relevant workspace files (`file_list`, `file_read`) or run `web_search` first so your plan is grounded in real facts.
+                You are running the `/plan` skill (Antigravity / Claude Plan Mode).
+                1. Inspect relevant workspace files (`file_list`, `file_read`) or run `web_search` / `deep_research` first so your plan is grounded in real facts.
                 2. Call `update_plan` with 3–7 concrete, imperative steps.
-                3. Present a concise summary of the plan (risks, files affected, verification steps) and call `ask_user` to ask whether to proceed or adjust before modifying files.
+                3. Present a concise summary of the plan (approach, files affected, risks, verification steps) and stop for user review — the user will tap "Proceed with Plan" when ready to execute.
             """,
             "research.md" to """
                 ---
@@ -197,14 +341,16 @@ class SkillEngine(private val workspaceDir: File) {
             "customize.md" to """
                 ---
                 title: Customize Harness & Files
-                description: Inspect or customize AGENTS.md, persistent memory, and custom /skills files
+                description: Inspect or customize AGENTS.md, memory, /skills, custom subagents & hooks.json
                 ---
-                You are running the `/customize` skill to help the user tailor how this harness handles vague instructions, style, and workflows.
-                1. Read `AGENTS.md`, `.harness/memory.md`, and list `.harness/skills/` using `file_list` / `file_read`.
+                You are running the `/customize` skill to help the user tailor how this harness works.
+                1. Read `AGENTS.md`, `.harness/memory.md`, `.harness/hooks.json`, and list `.harness/skills/` and `.harness/agents/` using `file_list` / `file_read`.
                 2. Show the user clearly which files control what:
                    - `AGENTS.md`: Global agent behavior, tone, and default rules for vague prompts
                    - `.harness/memory.md`: Durable personal facts & preferences
-                   - `.harness/skills/<name>.md`: Custom `/slash` commands
+                   - `.harness/skills/<name>.md` (or `.claude/skills/`, `.agents/skills/`): Custom `/slash` commands
+                   - `.harness/agents/<name>.md` (or `.claude/agents/`): Custom subagents with YAML `model:` routing
+                   - `.harness/hooks.json`: Deterministic `PreToolUse` / `PostToolUse` guardrails & audit rules
                 3. Ask via `ask_user` which file or behavior they want to customize, then apply surgical edits with `file_edit` / `file_write`.
             """,
             "review.md" to """

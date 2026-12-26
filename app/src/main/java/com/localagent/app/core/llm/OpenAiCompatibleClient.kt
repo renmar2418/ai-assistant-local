@@ -89,7 +89,7 @@ class OpenAiCompatibleClient(
         httpClient.newCall(reqBuilder.build()).execute().use { resp ->
             val rawBody = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
-                throw IllegalStateException(formatHttpError(endpoint, resp.code, rawBody))
+                throw IllegalStateException(formatHttpError(endpoint, resp.code, rawBody, resp.header("Retry-After")))
             }
             parseNonStreamingResponse(rawBody, endpoint, request, compacted, start)
         }
@@ -112,7 +112,7 @@ class OpenAiCompatibleClient(
             httpClient.newCall(reqBuilder.build()).execute().use { resp ->
                 if (!resp.isSuccessful) {
                     val errBody = resp.body?.string().orEmpty()
-                    throw IllegalStateException(formatHttpError(endpoint, resp.code, errBody))
+                    throw IllegalStateException(formatHttpError(endpoint, resp.code, errBody, resp.header("Retry-After")))
                 }
                 val contentType = resp.header("Content-Type").orEmpty().lowercase()
                 if (!contentType.contains("text/event-stream")) {
@@ -384,12 +384,13 @@ class OpenAiCompatibleClient(
         }
     }
 
-    private fun formatHttpError(endpoint: String, code: Int, rawBody: String): String {
+    private fun formatHttpError(endpoint: String, code: Int, rawBody: String, retryAfter: String? = null): String {
         val trimmed = rawBody.trimStart()
+        val retryNote = retryAfter?.trim()?.takeIf { it.isNotBlank() }?.let { " [retry-after:${it}s]" }.orEmpty()
         if (trimmed.startsWith("<")) {
-            return "OpenAI-compatible endpoint HTTP $code (HTML page returned by '$endpoint'). Check Base URL (e.g. https://openrouter.ai/api/v1)."
+            return "OpenAI-compatible endpoint HTTP $code$retryNote (HTML page returned by '$endpoint'). Check Base URL (e.g. https://openrouter.ai/api/v1)."
         }
-        return "OpenAI-compatible endpoint HTTP $code: ${trimmed.take(300)}"
+        return "OpenAI-compatible endpoint HTTP $code$retryNote: ${trimmed.take(300)}"
     }
 
     private class ToolCallAccumulator {
@@ -421,6 +422,18 @@ class OpenAiCompatibleClient(
                     "https://generativelanguage.googleapis.com/v1beta/openai"
                 lower == "https://api.cerebras.ai" ->
                     "https://api.cerebras.ai/v1"
+                lower == "https://api.anthropic.com" ->
+                    "https://api.anthropic.com/v1"
+                lower == "https://api.mistral.ai" ->
+                    "https://api.mistral.ai/v1"
+                lower == "https://api.sambanova.ai" ->
+                    "https://api.sambanova.ai/v1"
+                lower == "https://api.deepseek.com" ->
+                    "https://api.deepseek.com/v1"
+                lower == "https://api.x.ai" ->
+                    "https://api.x.ai/v1"
+                lower == "https://api.fireworks.ai" || lower == "https://api.fireworks.ai/inference" ->
+                    "https://api.fireworks.ai/inference/v1"
                 else -> url
             }
         }

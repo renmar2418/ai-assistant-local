@@ -32,11 +32,13 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.localagent.app.core.llm.CloudProviderCatalog
+import com.localagent.app.core.llm.ComposerContextPin
+import com.localagent.app.core.llm.ContextPinType
+import com.localagent.app.core.llm.SelectableModelTarget
 import com.localagent.app.core.model.*
 import com.localagent.app.core.skills.HarnessSkill
 import com.localagent.app.ui.AppTab
@@ -61,12 +63,16 @@ fun ChatScreen(
     }
 
     var inputText by remember { mutableStateOf("") }
+    var composerSkills by remember { mutableStateOf<List<HarnessSkill>>(emptyList()) }
+    var composerModels by remember { mutableStateOf<List<SelectableModelTarget>>(emptyList()) }
+    var composerPins by remember { mutableStateOf<List<ComposerContextPin>>(emptyList()) }
     var planExpanded by remember { mutableStateOf(false) }
 
     var showPlusSheet by remember { mutableStateOf(false) }
     var showModeSheet by remember { mutableStateOf(false) }
     var showModelSheet by remember { mutableStateOf(false) }
     var showSlashPaletteManual by remember { mutableStateOf(false) }
+    var showMentionPaletteManual by remember { mutableStateOf(false) }
     var activeOverlayTool by remember { mutableStateOf<InChatOverlayTool?>(null) }
 
     var expandedUserMsgId by remember { mutableStateOf<String?>(null) }
@@ -105,13 +111,26 @@ fun ChatScreen(
     val timeline = remember(state.messages) { TurnTimelineGrouper.group(state.messages) }
     val listState = rememberLazyListState()
 
-    // Live `/` Slash Command Autocomplete detection (Jakob's Law!)
-    val slashFilterQuery = remember(inputText, showSlashPaletteManual) {
-        val t = inputText.trimStart()
+    // Live `/` Slash Command & `@` Model/Context Autocomplete detection (Jakob's Law!)
+    val trailingSlashMatch = remember(inputText) {
+        Regex("(?:^|\\s)/([a-zA-Z0-9_-]*)$").find(inputText)
+    }
+    val trailingMentionMatch = remember(inputText) {
+        Regex("(?:^|\\s)@([^\\s]*)$").find(inputText)
+    }
+    val slashFilterQuery = remember(trailingSlashMatch, showSlashPaletteManual, showMentionPaletteManual) {
         when {
-            t.startsWith("/") && !t.contains(' ') -> t.removePrefix("/")
-            inputText.endsWith(" /") -> ""
+            showMentionPaletteManual -> null
+            trailingSlashMatch != null -> trailingSlashMatch.groupValues[1]
             showSlashPaletteManual -> ""
+            else -> null
+        }
+    }
+    val mentionFilterQuery = remember(trailingMentionMatch, showMentionPaletteManual, slashFilterQuery) {
+        when {
+            slashFilterQuery != null -> null
+            trailingMentionMatch != null -> trailingMentionMatch.groupValues[1]
+            showMentionPaletteManual -> ""
             else -> null
         }
     }
@@ -123,6 +142,21 @@ fun ChatScreen(
             else state.availableSkills.filter {
                 it.command.contains(q) || it.title.lowercase().contains(q) || it.description.lowercase().contains(q)
             }
+        }
+    }
+
+    val stripTrailingSlashToken: () -> Unit = {
+        val m = trailingSlashMatch
+        if (m != null) {
+            inputText = inputText.removeRange(m.range).trimEnd()
+            if (inputText.isNotEmpty()) inputText += " "
+        }
+    }
+    val stripTrailingMentionToken: () -> Unit = {
+        val m = trailingMentionMatch
+        if (m != null) {
+            inputText = inputText.removeRange(m.range).trimEnd()
+            if (inputText.isNotEmpty()) inputText += " "
         }
     }
 
@@ -203,7 +237,25 @@ fun ChatScreen(
             if (timeline.isEmpty() && !state.isRunning) {
                 item {
                     AntigravityEmptyState(
+                        availableSkills = state.availableSkills,
+                        selectableModels = state.selectableModels,
                         onPromptPick = { inputText = it },
+                        onInsertSkill = { sk ->
+                            if (sk.command == "compact") vm.compactCurrentThread()
+                            else if (composerSkills.none { it.command == sk.command }) {
+                                composerSkills = composerSkills + sk
+                            }
+                        },
+                        onInsertModel = { m ->
+                            if (composerModels.none { it.targetId == m.targetId }) {
+                                composerModels = composerModels + m
+                            }
+                        },
+                        onInsertPin = { pin ->
+                            if (composerPins.none { it.type == pin.type && it.value == pin.value }) {
+                                composerPins = composerPins + pin
+                            }
+                        },
                         onOpenToolOverlay = { openOverlay(it, null) }
                     )
                 }
@@ -246,13 +298,16 @@ fun ChatScreen(
                 }
             }
 
-            // Pinned active Plan Checklist card
+            // Pinned active Plan Checklist card (with Antigravity `/plan` Proceed button!)
             state.currentPlan?.let { plan ->
                 item {
                     PlanChecklistCard(
                         plan = plan,
-                        expanded = planExpanded,
-                        onToggle = { planExpanded = !planExpanded }
+                        expanded = planExpanded || plan.awaitingApproval,
+                        isRunning = state.isRunning,
+                        onToggle = { planExpanded = !planExpanded },
+                        onProceed = { vm.proceedWithCurrentPlan() },
+                        onAdjust = { inputText = "Adjust the plan: " }
                     )
                 }
             }
@@ -264,6 +319,29 @@ fun ChatScreen(
                         val msg = entry.message
                         val actionsOpen = expandedUserMsgId == msg.id
                         Column(modifier = Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
+                            if (msg.attachedChips.isNotEmpty()) {
+                                Row(
+                                    modifier = Modifier
+                                        .padding(bottom = 4.dp)
+                                        .horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    msg.attachedChips.forEach { chip ->
+                                        Surface(
+                                            color = cs.primaryContainer.copy(alpha = 0.45f),
+                                            shape = RoundedCornerShape(10.dp)
+                                        ) {
+                                            Text(
+                                                chip,
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = cs.primary,
+                                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(4.dp)
@@ -347,30 +425,39 @@ fun ChatScreen(
 
                     is TimelineEntry.AssistantReply -> {
                         val msg = entry.message
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            if (msg.thinking.isNotBlank() || msg.perfSummary.isNotBlank() || msg.durationMs > 0L) {
-                                ThoughtAccordionCard(
-                                    thinking = msg.thinking,
-                                    durationMs = msg.durationMs,
-                                    perfSummary = msg.perfSummary,
-                                    live = false
-                                )
-                            }
-                            if (msg.content.isNotBlank()) {
-                                EditorialAssistantMessage(
-                                    content = msg.content,
-                                    label = msg.specialistRole?.label ?: activeModelShort,
-                                    isStreaming = false,
-                                    sources = entry.sources,
-                                    onCopy = copyToClipboard,
-                                    onOpenUrl = { url -> openOverlay(InChatOverlayTool.BROWSER, url) },
-                                    onRetry = if (!state.isRunning) {
-                                        { vm.retryFromMessage(msg.id) }
-                                    } else null,
-                                    onRewind = if (!state.isRunning) {
-                                        { requestRewind(msg.id, false) }
-                                    } else null
-                                )
+                        if (msg.modelVariants.size >= 2) {
+                            MultiModelComparisonCard(
+                                message = msg,
+                                onSelectVariant = { idx -> vm.selectComparisonVariant(msg.id, idx) },
+                                onCopy = copyToClipboard,
+                                onOpenUrl = { url -> openOverlay(InChatOverlayTool.BROWSER, url) }
+                            )
+                        } else {
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                if (msg.thinking.isNotBlank() || msg.perfSummary.isNotBlank() || msg.durationMs > 0L) {
+                                    ThoughtAccordionCard(
+                                        thinking = msg.thinking,
+                                        durationMs = msg.durationMs,
+                                        perfSummary = msg.perfSummary,
+                                        live = false
+                                    )
+                                }
+                                if (msg.content.isNotBlank()) {
+                                    EditorialAssistantMessage(
+                                        content = msg.content,
+                                        label = msg.specialistRole?.label ?: msg.modelLabel.ifBlank { activeModelShort },
+                                        isStreaming = false,
+                                        sources = entry.sources,
+                                        onCopy = copyToClipboard,
+                                        onOpenUrl = { url -> openOverlay(InChatOverlayTool.BROWSER, url) },
+                                        onRetry = if (!state.isRunning) {
+                                            { vm.retryFromMessage(msg.id) }
+                                        } else null,
+                                        onRewind = if (!state.isRunning) {
+                                            { requestRewind(msg.id, false) }
+                                        } else null
+                                    )
+                                }
                             }
                         }
                     }
@@ -429,7 +516,7 @@ fun ChatScreen(
                         if (state.streamingText.isNotEmpty() || (state.streamingThinking.isBlank() && state.draftingToolName == null)) {
                             EditorialAssistantMessage(
                                 content = if (state.streamingText.isEmpty()) "Thinking..." else state.streamingText + "▍",
-                                label = activeModelShort,
+                                label = state.activeTurnModelLabel ?: activeModelShort,
                                 isStreaming = true,
                                 onCopy = {},
                                 onOpenUrl = { url -> openOverlay(InChatOverlayTool.BROWSER, url) }
@@ -481,30 +568,49 @@ fun ChatScreen(
             }
         }
 
-        // `/` Slash Command Autocomplete Palette above Composer (Jakob's Law + Fitts's Law)
+        // `/` Stackable Slash Command Autocomplete Palette above Composer
         AnimatedVisibility(visible = matchingSkills.isNotEmpty()) {
             SlashCommandPalette(
                 skills = matchingSkills,
                 onPickSkill = { skill ->
                     showSlashPaletteManual = false
+                    stripTrailingSlashToken()
                     if (skill.command == "compact") {
-                        inputText = ""
                         vm.compactCurrentThread()
-                    } else {
-                        val trimmed = inputText.trim()
-                        inputText = when {
-                            trimmed.startsWith("/") && !trimmed.contains(' ') -> "/${skill.command} "
-                            inputText.endsWith(" /") -> inputText.dropLast(1) + "${skill.command} "
-                            trimmed.isEmpty() -> "/${skill.command} "
-                            else -> "$trimmed /${skill.command} "
-                        }
+                    } else if (composerSkills.none { it.command == skill.command }) {
+                        composerSkills = composerSkills + skill
                     }
                 },
                 onDismiss = { showSlashPaletteManual = false }
             )
         }
 
-        // Antigravity Floating Composer Card (Fitts's Law thumb-zone targets >= 40-44dp)
+        // `@` Unified Model & Context Pinning Palette above Composer (Cursor / Cline / Antigravity style!)
+        AnimatedVisibility(visible = mentionFilterQuery != null) {
+            MentionAutocompletePalette(
+                query = mentionFilterQuery.orEmpty(),
+                models = state.selectableModels,
+                files = state.workspaceEntries,
+                ragDocs = state.ragDocs,
+                onPickModel = { target ->
+                    showMentionPaletteManual = false
+                    stripTrailingMentionToken()
+                    if (composerModels.none { it.targetId == target.targetId }) {
+                        composerModels = composerModels + target
+                    }
+                },
+                onPickContextPin = { pin ->
+                    showMentionPaletteManual = false
+                    stripTrailingMentionToken()
+                    if (composerPins.none { it.type == pin.type && it.value == pin.value }) {
+                        composerPins = composerPins + pin
+                    }
+                },
+                onDismiss = { showMentionPaletteManual = false }
+            )
+        }
+
+        // Antigravity Floating Composer Card (Fitts's Law thumb-zone targets >= 38-42dp)
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -529,16 +635,26 @@ fun ChatScreen(
                         .fillMaxWidth()
                         .padding(start = 8.dp, end = 8.dp, top = 4.dp, bottom = 8.dp)
                 ) {
+                    ComposerChipsBar(
+                        skills = composerSkills,
+                        models = composerModels,
+                        contextPins = composerPins,
+                        onRemoveSkill = { sk -> composerSkills = composerSkills.filterNot { it.command == sk.command } },
+                        onRemoveModel = { m -> composerModels = composerModels.filterNot { it.targetId == m.targetId } },
+                        onRemovePin = { p -> composerPins = composerPins.filterNot { it.id == p.id } }
+                    )
+
                     TextField(
                         value = inputText,
                         onValueChange = {
                             inputText = it
                             if (!it.contains('/')) showSlashPaletteManual = false
+                            if (!it.contains('@')) showMentionPaletteManual = false
                         },
                         modifier = Modifier.fillMaxWidth(),
                         placeholder = {
                             Text(
-                                "Ask anything or type /grill-me...",
+                                "Ask anything, type /skills or @model...",
                                 fontSize = 15.sp,
                                 color = cs.onSurfaceVariant.copy(alpha = 0.7f)
                             )
@@ -563,14 +679,14 @@ fun ChatScreen(
                             .fillMaxWidth()
                             .padding(horizontal = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
                     ) {
-                        // [+] Tools, Live Overlays & Attach trigger (40dp target)
+                        // [+] Tools, Live Overlays & Attach trigger
                         Surface(
                             color = cs.surfaceVariant.copy(alpha = 0.85f),
                             shape = CircleShape,
                             modifier = Modifier
-                                .size(40.dp)
+                                .size(38.dp)
                                 .clickable { showPlusSheet = true }
                         ) {
                             Box(contentAlignment = Alignment.Center) {
@@ -578,26 +694,51 @@ fun ChatScreen(
                                     Icons.Default.Add,
                                     contentDescription = "Tools and attachments",
                                     tint = cs.onSurface,
-                                    modifier = Modifier.size(20.dp)
+                                    modifier = Modifier.size(19.dp)
                                 )
                             }
                         }
 
-                        // [/] Built-in Skills Palette trigger (40dp target)
+                        // [/] Stackable Skills Palette trigger
                         Surface(
                             color = if (showSlashPaletteManual) cs.primaryContainer else cs.surfaceVariant.copy(alpha = 0.85f),
                             shape = CircleShape,
                             modifier = Modifier
-                                .size(40.dp)
-                                .clickable { showSlashPaletteManual = !showSlashPaletteManual }
+                                .size(38.dp)
+                                .clickable {
+                                    showMentionPaletteManual = false
+                                    showSlashPaletteManual = !showSlashPaletteManual
+                                }
                         ) {
                             Box(contentAlignment = Alignment.Center) {
                                 Text(
                                     "/",
                                     fontFamily = FontFamily.Monospace,
                                     fontWeight = FontWeight.Bold,
-                                    fontSize = 16.sp,
+                                    fontSize = 15.sp,
                                     color = if (showSlashPaletteManual) cs.primary else cs.onSurface
+                                )
+                            }
+                        }
+
+                        // [@] Models & Context Pinning trigger
+                        Surface(
+                            color = if (showMentionPaletteManual) cs.primaryContainer else cs.surfaceVariant.copy(alpha = 0.85f),
+                            shape = CircleShape,
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clickable {
+                                    showSlashPaletteManual = false
+                                    showMentionPaletteManual = !showMentionPaletteManual
+                                }
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Text(
+                                    "@",
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 14.sp,
+                                    color = if (showMentionPaletteManual) cs.primary else cs.onSurface
                                 )
                             }
                         }
@@ -612,7 +753,7 @@ fun ChatScreen(
                                 .clickable { showModeSheet = true }
                         ) {
                             Row(
-                                modifier = Modifier.padding(horizontal = 10.dp),
+                                modifier = Modifier.padding(horizontal = 8.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(3.dp)
                             ) {
@@ -628,16 +769,16 @@ fun ChatScreen(
                                 )
                                 Text(
                                     state.policy.mode.label,
-                                    fontSize = 11.5.sp,
+                                    fontSize = 11.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     color = modeAccent,
                                     maxLines = 1
                                 )
-                                Icon(Icons.Default.KeyboardArrowDown, contentDescription = null, tint = modeAccent, modifier = Modifier.size(14.dp))
+                                Icon(Icons.Default.KeyboardArrowDown, contentDescription = null, tint = modeAccent, modifier = Modifier.size(13.dp))
                             }
                         }
 
-                        // [✦ Model ▾] Instant model switcher pill
+                        // [✦ Model ▾] Instant multi-model roster & role-routing pill
                         Surface(
                             color = cs.surfaceVariant.copy(alpha = 0.85f),
                             shape = RoundedCornerShape(18.dp),
@@ -648,20 +789,20 @@ fun ChatScreen(
                                 .clickable { showModelSheet = true }
                         ) {
                             Row(
-                                modifier = Modifier.padding(horizontal = 10.dp),
+                                modifier = Modifier.padding(horizontal = 9.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(3.dp)
                             ) {
                                 Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = cs.primary, modifier = Modifier.size(13.dp))
                                 Text(
                                     activeModelShort,
-                                    fontSize = 11.5.sp,
+                                    fontSize = 11.sp,
                                     fontWeight = FontWeight.Medium,
                                     color = cs.onSurface,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
-                                Icon(Icons.Default.KeyboardArrowDown, contentDescription = null, tint = cs.onSurfaceVariant, modifier = Modifier.size(14.dp))
+                                Icon(Icons.Default.KeyboardArrowDown, contentDescription = null, tint = cs.onSurfaceVariant, modifier = Modifier.size(13.dp))
                             }
                         }
 
@@ -670,22 +811,31 @@ fun ChatScreen(
                         if (state.isRunning) {
                             FilledIconButton(
                                 onClick = { vm.stopRun() },
-                                modifier = Modifier.size(42.dp),
+                                modifier = Modifier.size(40.dp),
                                 colors = IconButtonDefaults.filledIconButtonColors(containerColor = ext.danger)
                             ) {
                                 Icon(Icons.Default.Stop, contentDescription = "Stop", tint = Color.White, modifier = Modifier.size(19.dp))
                             }
                         } else {
-                            val canSend = inputText.isNotBlank()
+                            val canSend = inputText.isNotBlank() || composerSkills.isNotEmpty()
                             FilledIconButton(
                                 onClick = {
                                     if (canSend) {
                                         showSlashPaletteManual = false
-                                        vm.sendMessage(inputText)
+                                        showMentionPaletteManual = false
+                                        vm.sendMessage(
+                                            prompt = inputText,
+                                            attachedSkillCommands = composerSkills.map { it.command },
+                                            attachedModelTargets = composerModels,
+                                            attachedContextPins = composerPins
+                                        )
                                         inputText = ""
+                                        composerSkills = emptyList()
+                                        composerModels = emptyList()
+                                        composerPins = emptyList()
                                     }
                                 },
-                                modifier = Modifier.size(42.dp),
+                                modifier = Modifier.size(40.dp),
                                 colors = IconButtonDefaults.filledIconButtonColors(
                                     containerColor = if (canSend) cs.onBackground else cs.surfaceVariant,
                                     contentColor = if (canSend) cs.background else cs.onSurfaceVariant
@@ -923,180 +1073,22 @@ fun ChatScreen(
         }
     }
 
-    // [✦ Model ▾] Instant Model Switcher Sheet
+    // [✦ Model ▾] Antigravity Multi-API Model Roster, Key Grabber & Role Routing Sheet
     if (showModelSheet) {
-        var sheetQuickKey by remember { mutableStateOf("") }
-        val sheetDetected = remember(sheetQuickKey) { CloudProviderCatalog.detectFromApiKey(sheetQuickKey) }
-        val readyCloudProfiles = remember(state.cloudProfiles) {
-            state.cloudProfiles.filter { p ->
-                val preset = CloudProviderCatalog.byId(p.presetId)
-                p.isReady(preset?.requiresApiKey ?: true)
-            }
-        }
-        ModalBottomSheet(
-            onDismissRequest = { showModelSheet = false },
-            containerColor = cs.surface
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 20.dp)
-                    .padding(bottom = 28.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("Switch Model", style = MaterialTheme.typography.titleMedium, color = cs.onSurface, modifier = Modifier.weight(1f))
-                    TextButton(
-                        onClick = {
-                            showModelSheet = false
-                            onNavigateTab(AppTab.MODELS)
-                        },
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
-                    ) {
-                        Text("Advanced", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
-                    }
+        AntigravityModelRosterSheet(
+            state = state,
+            vm = vm,
+            onDismiss = { showModelSheet = false },
+            onInsertModelChip = { target ->
+                if (composerModels.none { it.targetId == target.targetId }) {
+                    composerModels = composerModels + target
                 }
-
-                Surface(
-                    color = cs.primaryContainer.copy(alpha = 0.25f),
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .border(0.75.dp, cs.primary.copy(alpha = 0.35f), RoundedCornerShape(14.dp))
-                ) {
-                    Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text("Quick Connect (Paste API Key Only)", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = cs.onSurface)
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            OutlinedTextField(
-                                value = sheetQuickKey,
-                                onValueChange = { sheetQuickKey = it },
-                                placeholder = { Text("sk-or-v1-..., AIza..., gsk_...", fontSize = 11.5.sp) },
-                                visualTransformation = PasswordVisualTransformation(),
-                                singleLine = true,
-                                modifier = Modifier.weight(1f)
-                            )
-                            Button(
-                                onClick = {
-                                    vm.quickConnectApiKey(sheetQuickKey)
-                                    sheetQuickKey = ""
-                                    showModelSheet = false
-                                },
-                                enabled = sheetDetected != null,
-                                shape = RoundedCornerShape(10.dp)
-                            ) { Text("Use", fontSize = 12.sp) }
-                        }
-                        if (sheetDetected != null) {
-                            Text(
-                                "✓ Detected ${sheetDetected.displayName} · ${sheetDetected.defaultModel}",
-                                fontSize = 11.sp,
-                                color = ext.success,
-                                fontWeight = FontWeight.Medium
-                            )
-                        } else if (sheetQuickKey.length >= 6) {
-                            Text(
-                                "Unknown key prefix — tap Advanced to pick a custom provider.",
-                                fontSize = 11.sp,
-                                color = ext.warning
-                            )
-                        }
-                    }
-                }
-
-                Text("Connected Cloud APIs", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = cs.onSurfaceVariant)
-                if (readyCloudProfiles.isNotEmpty()) {
-                    readyCloudProfiles.forEach { prof ->
-                        val isActive = state.llmConfig.providerType == ModelProviderType.OPENAI_COMPATIBLE &&
-                            state.llmConfig.activeCloudPresetId == prof.presetId
-                        Surface(
-                            color = if (isActive) ext.success.copy(alpha = 0.13f) else cs.surfaceVariant.copy(alpha = 0.45f),
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .border(1.dp, if (isActive) ext.success else ext.hairline, RoundedCornerShape(12.dp))
-                                .clickable {
-                                    vm.activateCloudProfile(prof)
-                                    showModelSheet = false
-                                }
-                        ) {
-                            Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                                Icon(Icons.Default.Cloud, contentDescription = null, tint = if (isActive) ext.success else cs.primary, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(10.dp))
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(prof.displayName, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = cs.onSurface)
-                                    Text(prof.modelName, fontSize = 11.sp, color = cs.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                }
-                                Text(
-                                    if (isActive) "Active" else "Use",
-                                    fontSize = 11.sp,
-                                    color = if (isActive) ext.success else cs.primary,
-                                    fontWeight = FontWeight.Bold
-                                )
-                            }
-                        }
-                    }
-                }
-
-                HorizontalDivider(color = ext.hairline)
-                Text("Engine Mode", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = cs.onSurfaceVariant)
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    ModelProviderType.entries.forEach { p ->
-                        val selected = state.llmConfig.providerType == p
-                        FilterChip(
-                            selected = selected,
-                            onClick = {
-                                vm.updateLlmConfig(state.llmConfig.copy(providerType = p))
-                                showModelSheet = false
-                            },
-                            label = {
-                                Text(
-                                    when (p) {
-                                        ModelProviderType.LOCAL_GGUF -> "GGUF"
-                                        ModelProviderType.OPENAI_COMPATIBLE -> "Cloud/LAN"
-                                        ModelProviderType.MOCK -> "Mock"
-                                    },
-                                    fontSize = 11.5.sp
-                                )
-                            },
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-                }
-
-                if (state.installedModels.isNotEmpty()) {
-                    HorizontalDivider(color = ext.hairline)
-                    Text("Installed Local GGUF Models", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = cs.onSurfaceVariant)
-                    state.installedModels.forEach { m ->
-                        val isLoaded = state.loadedGgufPath == m.filePath
-                        val isLoading = state.loadingModelId == m.id
-                        Surface(
-                            color = if (isLoaded) ext.success.copy(alpha = 0.12f) else cs.surfaceVariant.copy(alpha = 0.45f),
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .border(1.dp, if (isLoaded) ext.success else ext.hairline, RoundedCornerShape(12.dp))
-                                .clickable {
-                                    vm.loadGgufModel(m)
-                                    showModelSheet = false
-                                }
-                        ) {
-                            Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(m.name, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = cs.onSurface)
-                                    Text("${m.quant} · ${m.sizeBytes / (1024 * 1024)} MB", fontSize = 11.sp, color = cs.onSurfaceVariant)
-                                }
-                                if (isLoading) {
-                                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                                } else if (isLoaded) {
-                                    Text("Loaded", fontSize = 11.sp, color = ext.success, fontWeight = FontWeight.Bold)
-                                } else {
-                                    Text("Load", fontSize = 11.sp, color = cs.primary, fontWeight = FontWeight.SemiBold)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+            },
+            onOpenKeyUrlInBrowser = { url ->
+                openOverlay(InChatOverlayTool.BROWSER, url)
+            },
+            onNavigateTab = onNavigateTab
+        )
     }
 
     // Full Harness Rewind + File Rollback Dialog
@@ -1480,18 +1472,25 @@ private fun ThoughtAccordionCard(
 private fun PlanChecklistCard(
     plan: ExecutionPlan,
     expanded: Boolean,
-    onToggle: () -> Unit
+    isRunning: Boolean = false,
+    onToggle: () -> Unit,
+    onProceed: () -> Unit = {},
+    onAdjust: () -> Unit = {}
 ) {
     val cs = MaterialTheme.colorScheme
     val ext = LocalAgentColors
     val done = plan.steps.count { it.status == PlanStepStatus.COMPLETED }
 
     Surface(
-        color = cs.surfaceVariant.copy(alpha = 0.6f),
+        color = if (plan.awaitingApproval) cs.primaryContainer.copy(alpha = 0.25f) else cs.surfaceVariant.copy(alpha = 0.6f),
         shape = RoundedCornerShape(14.dp),
         modifier = Modifier
             .fillMaxWidth()
-            .border(0.75.dp, ext.hairline, RoundedCornerShape(14.dp))
+            .border(
+                if (plan.awaitingApproval) 1.dp else 0.75.dp,
+                if (plan.awaitingApproval) cs.primary.copy(alpha = 0.55f) else ext.hairline,
+                RoundedCornerShape(14.dp)
+            )
     ) {
         Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)) {
             Row(
@@ -1503,9 +1502,10 @@ private fun PlanChecklistCard(
                 Icon(Icons.Default.Checklist, contentDescription = null, tint = cs.primary, modifier = Modifier.size(15.dp))
                 Spacer(Modifier.width(8.dp))
                 Text(
-                    "Steps · $done/${plan.steps.size} (rev ${plan.revision})",
+                    if (plan.awaitingApproval) "Plan Ready · ${plan.steps.size} steps (Review & Proceed)"
+                    else "Steps · $done/${plan.steps.size} (rev ${plan.revision})",
                     fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium,
+                    fontWeight = FontWeight.SemiBold,
                     color = cs.onSurface,
                     modifier = Modifier.weight(1f)
                 )
@@ -1531,6 +1531,31 @@ private fun PlanChecklistCard(
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(iconColor))
                             Text(step.title, fontSize = 12.sp, color = cs.onSurfaceVariant)
+                        }
+                    }
+                    if (plan.awaitingApproval && !isRunning) {
+                        Spacer(Modifier.height(4.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Button(
+                                onClick = onProceed,
+                                colors = ButtonDefaults.buttonColors(containerColor = ext.success, contentColor = ext.onSuccess),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.weight(1.2f)
+                            ) {
+                                Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(15.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Proceed with Plan", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                            OutlinedButton(
+                                onClick = onAdjust,
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.weight(0.8f)
+                            ) {
+                                Text("Adjust", fontSize = 12.sp)
+                            }
                         }
                     }
                 }
@@ -1893,7 +1918,12 @@ private fun SmartApprovalCard(
 
 @Composable
 private fun AntigravityEmptyState(
+    availableSkills: List<HarnessSkill> = emptyList(),
+    selectableModels: List<SelectableModelTarget> = emptyList(),
     onPromptPick: (String) -> Unit,
+    onInsertSkill: (HarnessSkill) -> Unit = {},
+    onInsertModel: (SelectableModelTarget) -> Unit = {},
+    onInsertPin: (ComposerContextPin) -> Unit = {},
     onOpenToolOverlay: (InChatOverlayTool) -> Unit
 ) {
     val cs = MaterialTheme.colorScheme
@@ -1901,9 +1931,9 @@ private fun AntigravityEmptyState(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(top = 42.dp, bottom = 12.dp),
+            .padding(top = 34.dp, bottom = 12.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+        verticalArrangement = Arrangement.spacedBy(11.dp)
     ) {
         Box(
             modifier = Modifier
@@ -1921,8 +1951,8 @@ private fun AntigravityEmptyState(
             color = cs.onBackground
         )
         Text(
-            "Unified Agent Harness · Live Web Search, CLI, Files & /grill-me Skills right inside Chat.",
-            fontSize = 12.5.sp,
+            "Unified Multi-API Harness · Stack /skills, pin @models & @context right inside Chat.",
+            fontSize = 12.sp,
             color = cs.onSurfaceVariant
         )
 
@@ -1945,11 +1975,59 @@ private fun AntigravityEmptyState(
             )
         }
 
-        Spacer(Modifier.height(4.dp))
+        // Antigravity / Gemini Start Screen Quick-Insert Chip Strip (inserts directly into chatbox!)
+        val quickSkills = remember(availableSkills) {
+            availableSkills.filter { it.command in listOf("grill-me", "plan", "research", "customize") }
+        }
+        if (quickSkills.isNotEmpty()) {
+            Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("Insert into Chatbox", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = cs.onSurfaceVariant)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    quickSkills.forEach { sk ->
+                        AssistChip(
+                            onClick = { onInsertSkill(sk) },
+                            label = { Text("/${sk.command}", fontFamily = FontFamily.Monospace, fontSize = 11.5.sp, color = cs.primary) },
+                            leadingIcon = { Icon(Icons.Default.Bolt, contentDescription = null, tint = cs.primary, modifier = Modifier.size(14.dp)) }
+                        )
+                    }
+                    AssistChip(
+                        onClick = { onInsertPin(ComposerContextPin("browser", ContextPinType.BROWSER, "@browser", "browser")) },
+                        label = { Text("@browser", fontFamily = FontFamily.Monospace, fontSize = 11.5.sp) }
+                    )
+                    AssistChip(
+                        onClick = { onInsertPin(ComposerContextPin("terminal", ContextPinType.TERMINAL, "@terminal", "terminal")) },
+                        label = { Text("@terminal", fontFamily = FontFamily.Monospace, fontSize = 11.5.sp) }
+                    )
+                }
+                if (selectableModels.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        selectableModels.take(6).forEach { target ->
+                            AssistChip(
+                                onClick = { onInsertModel(target) },
+                                label = { Text("@${target.shortLabel.take(18)}", fontSize = 11.sp) },
+                                leadingIcon = { Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = ext.success, modifier = Modifier.size(13.dp)) }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        Spacer(Modifier.height(2.dp))
         val starters = listOf(
-            "/grill-me help me plan my next project",
-            "/research compare Tsunami V2 fixie fork specs",
-            "/customize show which files customize my agent",
+            "/grill-me /plan help me architect my next app",
+            "/research compare Tsunami V2 fixie fork specs & prices",
+            "/customize show my skills, custom subagents & hooks.json",
             "List workspace files and summarize welcome.md"
         )
         starters.forEach { sample ->
