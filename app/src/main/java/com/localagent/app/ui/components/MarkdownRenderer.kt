@@ -30,12 +30,15 @@ import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.localagent.app.ui.designsystem.StudioBorders
+import com.localagent.app.ui.designsystem.StudioRadii
+import com.localagent.app.ui.designsystem.StudioSpacing
 import com.localagent.app.ui.theme.LocalAgentColors
 
-private sealed class MdBlock {
+sealed class MdBlock {
     data class Heading(val level: Int, val text: String) : MdBlock()
     data class Paragraph(val text: String) : MdBlock()
-    data class BulletItem(val bullet: String, val text: String) : MdBlock()
+    data class BulletItem(val bullet: String, val text: String, val checked: Boolean? = null) : MdBlock()
     data class BlockQuote(val text: String) : MdBlock()
     data class CodeBlock(val lang: String, val code: String) : MdBlock()
     data class Table(val headers: List<String>, val rows: List<List<String>>) : MdBlock()
@@ -43,10 +46,12 @@ private sealed class MdBlock {
 }
 
 /**
- * Zero-dependency Jetpack Compose Markdown Renderer with:
+ * Zero-dependency Jetpack Compose Markdown Renderer (Wave 2 v1.4.7 Studio Polish):
+ * - Memoized block & inline-span parsing (avoids O(N^2) re-parsing on streaming deltas)
  * - Native text highlight-to-copy (`SelectionContainer`)
- * - Clickable `[Title](https://...)` and bare `https://...` links routing into the in-chat Browser overlay
- * - Wide non-clipping GFM pipe tables, headings, lists, blockquotes, unified diffs, and copyable code fences
+ * - Clickable `[Title](https://...)` and bare URLs routing into the in-chat Browser overlay
+ * - Vertically aligned GFM pipe tables, task lists (`- [x]` / `- [ ]`), strikethrough (`~~text~~`),
+ *   headings, lists, blockquotes, unified diffs, and copyable/expandable code fences
  */
 @Composable
 fun MarkdownRenderer(
@@ -64,7 +69,7 @@ fun MarkdownRenderer(
     SelectionContainer {
         Column(
             modifier = modifier.fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(7.dp)
+            verticalArrangement = Arrangement.spacedBy(StudioSpacing.sm)
         ) {
             blocks.forEach { block ->
                 when (block) {
@@ -75,8 +80,11 @@ fun MarkdownRenderer(
                             3 -> 16.sp
                             else -> 15.sp
                         }
+                        val annotated = remember(block.text, ext.linkAccent, ext.codeBg, onOpenUrl != null) {
+                            parseInlineSpans(block.text, ext.linkAccent, ext.codeBg, onOpenUrl)
+                        }
                         Text(
-                            text = parseInlineSpans(block.text, ext.linkAccent, ext.codeBg, onOpenUrl),
+                            text = annotated,
                             fontSize = fontSize,
                             fontWeight = FontWeight.SemiBold,
                             letterSpacing = (-0.2).sp,
@@ -87,8 +95,11 @@ fun MarkdownRenderer(
                     }
 
                     is MdBlock.Paragraph -> {
+                        val annotated = remember(block.text, ext.linkAccent, ext.codeBg, onOpenUrl != null) {
+                            parseInlineSpans(block.text, ext.linkAccent, ext.codeBg, onOpenUrl)
+                        }
                         Text(
-                            text = parseInlineSpans(block.text, ext.linkAccent, ext.codeBg, onOpenUrl),
+                            text = annotated,
                             fontSize = 15.sp,
                             lineHeight = 23.sp,
                             color = textColor
@@ -96,33 +107,45 @@ fun MarkdownRenderer(
                     }
 
                     is MdBlock.BulletItem -> {
+                        val annotated = remember(block.text, ext.linkAccent, ext.codeBg, onOpenUrl != null) {
+                            parseInlineSpans(block.text, ext.linkAccent, ext.codeBg, onOpenUrl)
+                        }
                         Row(
                             modifier = Modifier.fillMaxWidth().padding(start = 6.dp),
                             verticalAlignment = Alignment.Top
                         ) {
+                            val marker = when (block.checked) {
+                                true -> "☑"
+                                false -> "☐"
+                                null -> block.bullet
+                            }
                             Text(
-                                text = block.bullet,
+                                text = marker,
                                 fontSize = 14.5.sp,
                                 fontWeight = FontWeight.SemiBold,
-                                color = cs.primary,
-                                modifier = Modifier.widthIn(min = 18.dp)
+                                color = if (block.checked == true) ext.success else cs.primary,
+                                modifier = Modifier.widthIn(min = 20.dp)
                             )
                             Text(
-                                text = parseInlineSpans(block.text, ext.linkAccent, ext.codeBg, onOpenUrl),
+                                text = annotated,
                                 fontSize = 15.sp,
                                 lineHeight = 22.5.sp,
-                                color = textColor,
+                                color = if (block.checked == true) cs.onSurfaceVariant else textColor,
+                                textDecoration = if (block.checked == true) TextDecoration.LineThrough else TextDecoration.None,
                                 modifier = Modifier.weight(1f)
                             )
                         }
                     }
 
                     is MdBlock.BlockQuote -> {
+                        val annotated = remember(block.text, ext.linkAccent, ext.codeBg, onOpenUrl != null) {
+                            parseInlineSpans(block.text, ext.linkAccent, ext.codeBg, onOpenUrl)
+                        }
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .background(cs.surfaceVariant.copy(alpha = 0.4f), RoundedCornerShape(10.dp))
-                                .padding(vertical = 8.dp, horizontal = 12.dp)
+                                .background(cs.surfaceVariant.copy(alpha = 0.4f), RoundedCornerShape(StudioRadii.sm))
+                                .padding(vertical = StudioSpacing.sm, horizontal = StudioSpacing.md)
                         ) {
                             Box(
                                 modifier = Modifier
@@ -132,7 +155,7 @@ fun MarkdownRenderer(
                             )
                             Spacer(Modifier.width(10.dp))
                             Text(
-                                text = parseInlineSpans(block.text, ext.linkAccent, ext.codeBg, onOpenUrl),
+                                text = annotated,
                                 fontSize = 14.sp,
                                 lineHeight = 21.sp,
                                 color = cs.onSurfaceVariant,
@@ -147,10 +170,10 @@ fun MarkdownRenderer(
                         } else {
                             Surface(
                                 color = ext.codeBg,
-                                shape = RoundedCornerShape(12.dp),
+                                shape = RoundedCornerShape(StudioRadii.md),
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .border(0.75.dp, ext.hairline, RoundedCornerShape(12.dp))
+                                    .border(StudioBorders.hairline, ext.hairline, RoundedCornerShape(StudioRadii.md))
                             ) {
                                 Column {
                                     Row(
@@ -211,43 +234,61 @@ fun MarkdownRenderer(
                     }
 
                     is MdBlock.Table -> {
+                        val colWidths = remember(block.headers, block.rows) {
+                            val colCount = maxOf(block.headers.size, block.rows.maxOfOrNull { it.size } ?: 0)
+                            List(colCount) { col ->
+                                val maxChars = maxOf(
+                                    block.headers.getOrNull(col)?.length ?: 0,
+                                    block.rows.maxOfOrNull { it.getOrNull(col)?.length ?: 0 } ?: 0
+                                )
+                                (maxChars * 7.5f + 24f).coerceIn(110f, 240f).dp
+                            }
+                        }
                         Surface(
                             color = cs.surfaceVariant.copy(alpha = 0.28f),
-                            shape = RoundedCornerShape(10.dp),
+                            shape = RoundedCornerShape(StudioRadii.sm),
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .border(0.75.dp, ext.hairline, RoundedCornerShape(10.dp))
+                                .border(StudioBorders.hairline, ext.hairline, RoundedCornerShape(StudioRadii.sm))
                         ) {
                             Column(modifier = Modifier.horizontalScroll(rememberScrollState())) {
                                 Row(
                                     modifier = Modifier
                                         .background(cs.surfaceVariant.copy(alpha = 0.65f))
-                                        .padding(horizontal = 12.dp, vertical = 7.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(16.dp)
+                                        .padding(horizontal = StudioSpacing.md, vertical = 7.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(StudioSpacing.md)
                                 ) {
-                                    block.headers.forEach { h ->
+                                    colWidths.forEachIndexed { colIdx, colWidth ->
+                                        val h = block.headers.getOrNull(colIdx).orEmpty()
+                                        val hSpan = remember(h, ext.linkAccent, ext.codeBg, onOpenUrl != null) {
+                                            parseInlineSpans(h, ext.linkAccent, ext.codeBg, onOpenUrl)
+                                        }
                                         Text(
-                                            text = parseInlineSpans(h, cs.primary, ext.codeBg, onOpenUrl),
+                                            text = hSpan,
                                             fontSize = 12.sp,
                                             fontWeight = FontWeight.Bold,
                                             color = cs.onSurface,
-                                            modifier = Modifier.widthIn(min = 120.dp, max = 280.dp)
+                                            modifier = Modifier.width(colWidth)
                                         )
                                     }
                                 }
-                                HorizontalDivider(color = ext.hairline, thickness = 0.75.dp)
+                                HorizontalDivider(color = ext.hairline, thickness = StudioBorders.hairline)
                                 block.rows.forEachIndexed { idx, row ->
                                     Row(
-                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                                        horizontalArrangement = Arrangement.spacedBy(16.dp)
+                                        modifier = Modifier.padding(horizontal = StudioSpacing.md, vertical = 6.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(StudioSpacing.md)
                                     ) {
-                                        row.forEach { cell ->
+                                        colWidths.forEachIndexed { colIdx, colWidth ->
+                                            val cell = row.getOrNull(colIdx).orEmpty()
+                                            val cellSpan = remember(cell, ext.linkAccent, ext.codeBg, onOpenUrl != null) {
+                                                parseInlineSpans(cell, ext.linkAccent, ext.codeBg, onOpenUrl)
+                                            }
                                             Text(
-                                                text = parseInlineSpans(cell, cs.primary, ext.codeBg, onOpenUrl),
+                                                text = cellSpan,
                                                 fontSize = 12.sp,
                                                 lineHeight = 17.5.sp,
                                                 color = cs.onSurface,
-                                                modifier = Modifier.widthIn(min = 120.dp, max = 280.dp)
+                                                modifier = Modifier.width(colWidth)
                                             )
                                         }
                                     }
@@ -260,7 +301,7 @@ fun MarkdownRenderer(
                     }
 
                     MdBlock.Rule -> {
-                        HorizontalDivider(color = ext.hairline, modifier = Modifier.padding(vertical = 4.dp))
+                        HorizontalDivider(color = ext.hairline, modifier = Modifier.padding(vertical = StudioSpacing.xs))
                     }
                 }
             }
@@ -268,8 +309,8 @@ fun MarkdownRenderer(
     }
 }
 
-private fun parseMarkdownBlocks(raw: String): List<MdBlock> {
-    val lines = raw.lines()
+fun parseMarkdownBlocks(raw: String): List<MdBlock> {
+    val lines = raw.replace("\r\n", "\n").lines()
     val blocks = mutableListOf<MdBlock>()
     val paraBuf = mutableListOf<String>()
     var i = 0
@@ -345,6 +386,15 @@ private fun parseMarkdownBlocks(raw: String): List<MdBlock> {
             continue
         }
 
+        val taskMatch = Regex("^[-*]\\s+\\[([ xX])]\\s+(.+)$").find(trimmed)
+        if (taskMatch != null) {
+            flushPara()
+            val isChecked = taskMatch.groupValues[1].equals("x", ignoreCase = true)
+            blocks.add(MdBlock.BulletItem("•", taskMatch.groupValues[2], checked = isChecked))
+            i++
+            continue
+        }
+
         val bulletMatch = Regex("^[-*•]\\s+(.+)$").find(trimmed)
         if (bulletMatch != null) {
             flushPara()
@@ -376,7 +426,7 @@ private fun isTableSeparator(line: String): Boolean {
 private fun splitTableRow(line: String): List<String> =
     line.trim().removePrefix("|").removeSuffix("|").split("|").map { it.trim() }
 
-private fun parseInlineSpans(
+fun parseInlineSpans(
     text: String,
     accentColor: Color,
     codeBg: Color,
@@ -406,6 +456,17 @@ private fun parseInlineSpans(
                     append(" ${text.substring(i + 1, end)} ")
                 }
                 i = end + 1
+                continue
+            }
+        }
+        // Strikethrough: ~~text~~
+        if (text.startsWith("~~", i)) {
+            val end = text.indexOf("~~", i + 2)
+            if (end > i + 2) {
+                withStyle(SpanStyle(textDecoration = TextDecoration.LineThrough)) {
+                    append(text.substring(i + 2, end))
+                }
+                i = end + 2
                 continue
             }
         }

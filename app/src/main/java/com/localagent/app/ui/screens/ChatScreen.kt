@@ -4,8 +4,12 @@ import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
+import android.os.Handler
+import android.os.Looper
 import android.speech.RecognizerIntent
 import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -14,10 +18,12 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -29,7 +35,10 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -66,17 +75,24 @@ fun ChatScreen(
     val cs = MaterialTheme.colorScheme
     val ext = LocalAgentColors
     val ctx = LocalContext.current
+    val haptics = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
+
+    // Isolated hot-path streaming state & hoisted composer draft (survives tab switches!)
+    val streaming by vm.streamingState.collectAsState()
+    val draft by vm.composerDraft.collectAsState()
+    val inputText = draft.text
+    val composerSkills = remember(draft.skills, state.availableSkills) {
+        draft.skills.mapNotNull { cmd -> state.availableSkills.firstOrNull { it.command == cmd } }
+    }
+    val composerModels = draft.models
+    val composerPins = draft.pins
 
     val copyToClipboard: (String) -> Unit = { text ->
         val cm = ctx.getSystemService(ClipboardManager::class.java)
         cm?.setPrimaryClip(ClipData.newPlainText("AI Assistant Local", text))
     }
 
-    var inputText by remember { mutableStateOf("") }
-    var composerSkills by remember { mutableStateOf<List<HarnessSkill>>(emptyList()) }
-    var composerModels by remember { mutableStateOf<List<SelectableModelTarget>>(emptyList()) }
-    var composerPins by remember { mutableStateOf<List<ComposerContextPin>>(emptyList()) }
     var planExpanded by remember { mutableStateOf(false) }
 
     var showPlusSheet by remember { mutableStateOf(false) }
@@ -100,20 +116,37 @@ fun ChatScreen(
         }
     }
 
-    // Read-Aloud TextToSpeech engine (cleaned up cleanly on dispose)
+    // Read-Aloud TextToSpeech engine with thread-safe init + UtteranceProgressListener reset!
     var speakingMessageId by remember { mutableStateOf<String?>(null) }
     var ttsReady by remember { mutableStateOf(false) }
+    val mainHandler = remember { Handler(Looper.getMainLooper()) }
+    val ttsHolder = remember { arrayOfNulls<TextToSpeech>(1) }
     val tts = remember(ctx) {
-        var instance: TextToSpeech? = null
         runCatching {
-            instance = TextToSpeech(ctx) { status ->
+            val engine = TextToSpeech(ctx) { status ->
                 if (status == TextToSpeech.SUCCESS) {
-                    runCatching { instance?.language = Locale.getDefault() }
-                    ttsReady = true
+                    mainHandler.post {
+                        runCatching { ttsHolder[0]?.language = Locale.getDefault() }
+                        ttsReady = true
+                    }
                 }
             }
-        }
-        instance
+            engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                override fun onStart(utteranceId: String?) = Unit
+                override fun onDone(utteranceId: String?) {
+                    mainHandler.post { if (speakingMessageId == utteranceId) speakingMessageId = null }
+                }
+                @Deprecated("Deprecated in Java")
+                override fun onError(utteranceId: String?) {
+                    mainHandler.post { if (speakingMessageId == utteranceId) speakingMessageId = null }
+                }
+                override fun onError(utteranceId: String?, errorCode: Int) {
+                    mainHandler.post { if (speakingMessageId == utteranceId) speakingMessageId = null }
+                }
+            })
+            ttsHolder[0] = engine
+            engine
+        }.getOrNull()
     }
     DisposableEffect(tts) {
         onDispose {
@@ -121,30 +154,37 @@ fun ChatScreen(
                 tts?.stop()
                 tts?.shutdown()
             }
+            ttsHolder[0] = null
         }
     }
     val toggleSpeakMessage: (String, String) -> Unit = { msgId, markdown ->
         if (speakingMessageId == msgId) {
             runCatching { tts?.stop() }
             speakingMessageId = null
-        } else if (tts != null && ttsReady) {
+        } else if (tts == null || !ttsReady) {
+            Toast.makeText(ctx, "Text-to-Speech is not ready on this device.", Toast.LENGTH_SHORT).show()
+        } else {
             val clean = stripMarkdownForSpeech(markdown)
             if (clean.isNotBlank()) {
                 runCatching {
                     tts.stop()
                     tts.speak(clean, TextToSpeech.QUEUE_FLUSH, null, msgId)
                     speakingMessageId = msgId
+                }.onFailure {
+                    speakingMessageId = null
+                    Toast.makeText(ctx, "Read-Aloud failed: ${it.message}", Toast.LENGTH_SHORT).show()
                 }
             }
         }
     }
 
-    // Native Android Voice Dictation launcher (zero extra permissions)
+    // Native Android Voice Dictation launcher with clean fallback feedback
     val voiceLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
         if (res.resultCode == Activity.RESULT_OK) {
             val spoken = res.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()?.trim()
             if (!spoken.isNullOrBlank()) {
-                inputText = if (inputText.isBlank()) spoken else "${inputText.trimEnd()} $spoken"
+                val next = if (inputText.isBlank()) spoken else "${inputText.trimEnd()} $spoken"
+                vm.updateDraftText(next)
             }
         }
     }
@@ -155,6 +195,8 @@ fun ChatScreen(
                 putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak to AI Assistant Local")
             }
             voiceLauncher.launch(intent)
+        }.onFailure {
+            Toast.makeText(ctx, "Voice dictation is unavailable on this device.", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -165,6 +207,20 @@ fun ChatScreen(
         activeOverlayTool = tool
     }
 
+    // Handle Android App Shortcuts (Voice Ask, Quick Terminal)
+    LaunchedEffect(state.pendingShortcutAction) {
+        when (state.pendingShortcutAction) {
+            MainViewModel.SHORTCUT_VOICE_ASK -> {
+                vm.consumeShortcutAction()
+                launchVoiceDictation()
+            }
+            MainViewModel.SHORTCUT_QUICK_TERMINAL -> {
+                vm.consumeShortcutAction()
+                openOverlay(InChatOverlayTool.TERMINAL, null)
+            }
+        }
+    }
+
     val requestRewind: (String, Boolean) -> Unit = { msgId, prefillEdit ->
         val files = vm.getRollbackFilesForMessage(msgId)
         if (files.isNotEmpty()) {
@@ -173,7 +229,7 @@ fun ChatScreen(
             rewindDialogEditPrefill = prefillEdit
         } else {
             vm.rewindToMessage(msgId, restoreFiles = false) { removed ->
-                if (prefillEdit) inputText = removed
+                if (prefillEdit) vm.updateDraftText(removed)
             }
         }
     }
@@ -181,12 +237,16 @@ fun ChatScreen(
     val attachFileLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
             vm.attachDocumentUri(uri) { relPath ->
-                inputText = if (inputText.isBlank()) "Inspect $relPath " else "$inputText @$relPath "
+                val cur = vm.composerDraft.value.text
+                vm.updateDraftText(if (cur.isBlank()) "Inspect $relPath " else "$cur @$relPath ")
             }
         }
     }
 
     val timeline = remember(state.messages) { TurnTimelineGrouper.group(state.messages) }
+    val bookmarkedSet = remember(state.bookmarks, state.threadId) {
+        state.bookmarks.filter { it.threadId == state.threadId }.map { it.messageId }.toSet()
+    }
     val listState = rememberLazyListState()
 
     val isScrolledUp by remember {
@@ -228,28 +288,29 @@ fun ChatScreen(
 
     val stripTrailingSlashToken: () -> Unit = {
         trailingSlashMatch?.let { m ->
-            inputText = inputText.removeRange(m.range).trimEnd()
-            if (inputText.isNotEmpty()) inputText += " "
+            val stripped = inputText.removeRange(m.range).trimEnd()
+            vm.updateDraftText(if (stripped.isNotEmpty()) "$stripped " else "")
         }
     }
     val stripTrailingMentionToken: () -> Unit = {
         trailingMentionMatch?.let { m ->
-            inputText = inputText.removeRange(m.range).trimEnd()
-            if (inputText.isNotEmpty()) inputText += " "
+            val stripped = inputText.removeRange(m.range).trimEnd()
+            vm.updateDraftText(if (stripped.isNotEmpty()) "$stripped " else "")
         }
     }
 
+    // Track bottom of tall streaming replies (fixes jumping back to top of long bubbles!)
     LaunchedEffect(
         timeline.size,
-        state.streamingText.length,
-        state.streamingThinking.length,
-        state.draftingToolName,
+        streaming.streamingText.length,
+        streaming.streamingThinking.length,
+        streaming.draftingToolName,
         state.pendingApproval,
         state.pendingQuestion
     ) {
-        val total = timeline.size + (if (state.isRunning) 1 else 0) + (if (state.pendingApproval != null) 1 else 0)
+        val total = timeline.size + (if (streaming.isRunning) 1 else 0) + (if (state.pendingApproval != null) 1 else 0)
         if (total > 0 && !isScrolledUp) {
-            listState.scrollToItem((total - 1).coerceAtLeast(0))
+            listState.scrollToItem(index = (total - 1).coerceAtLeast(0), scrollOffset = 100_000)
         }
     }
 
@@ -310,30 +371,33 @@ fun ChatScreen(
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
                 verticalArrangement = Arrangement.spacedBy(18.dp)
             ) {
-                if (timeline.isEmpty() && !state.isRunning) {
+                if (timeline.isEmpty() && !streaming.isRunning) {
                     item {
                         ChatEmptyState(
                             activeModelLabel = activeModelShort,
                             modeLabel = state.policy.mode.label,
                             availableSkills = state.availableSkills,
                             selectableModels = state.selectableModels,
-                            onPromptPick = { inputText = it },
+                            availablePersonas = state.availablePersonas,
+                            activePersonaId = state.activePersonaId,
+                            onSelectPersona = { vm.selectPersona(it) },
+                            onPromptPick = { vm.updateDraftText(it) },
                             onInsertSkill = { sk ->
                                 if (sk.command == "compact") vm.compactCurrentThread()
-                                else if (composerSkills.none { it.command == sk.command }) composerSkills = composerSkills + sk
+                                else vm.setDraftSkills((draft.skills + sk.command).distinct())
                             },
                             onInsertModel = { m ->
-                                if (composerModels.none { it.targetId == m.targetId }) composerModels = composerModels + m
+                                vm.setDraftModels((draft.models + m).distinctBy { it.targetId })
                             },
                             onInsertPin = { pin ->
-                                if (composerPins.none { it.type == pin.type && it.value == pin.value }) composerPins = composerPins + pin
+                                vm.setDraftPins((draft.pins + pin).distinctBy { it.id })
                             },
                             onOpenToolOverlay = { openOverlay(it, null) }
                         )
                     }
                 }
 
-                items(state.guardrailWarnings) { warning ->
+                itemsIndexed(state.guardrailWarnings, key = { idx, w -> "warn-$idx-${w.hashCode()}" }) { _, warning ->
                     Surface(
                         color = ext.danger.copy(alpha = 0.09f),
                         shape = RoundedCornerShape(StudioRadii.md),
@@ -376,10 +440,10 @@ fun ChatScreen(
                         PlanChecklistCard(
                             plan = plan,
                             expanded = planExpanded || plan.awaitingApproval,
-                            isRunning = state.isRunning,
+                            isRunning = streaming.isRunning,
                             onToggle = { planExpanded = !planExpanded },
                             onProceed = { vm.proceedWithCurrentPlan() },
-                            onAdjust = { inputText = "Adjust the plan: " }
+                            onAdjust = { vm.updateDraftText("Adjust the plan: ") }
                         )
                     }
                 }
@@ -389,7 +453,26 @@ fun ChatScreen(
                         is TimelineEntry.UserBubble -> {
                             val msg = entry.message
                             val actionsOpen = expandedUserMsgId == msg.id
-                            Column(modifier = Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
+                            val isSaved = msg.id in bookmarkedSet
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .pointerInput(msg.id) {
+                                        var totalDrag = 0f
+                                        detectHorizontalDragGestures(
+                                            onDragEnd = {
+                                                if (totalDrag < -90f) {
+                                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                    vm.quoteMessage(msg)
+                                                }
+                                                totalDrag = 0f
+                                            },
+                                            onDragCancel = { totalDrag = 0f },
+                                            onHorizontalDrag = { _, dragAmount -> totalDrag += dragAmount }
+                                        )
+                                    },
+                                horizontalAlignment = Alignment.End
+                            ) {
                                 if (msg.attachedChips.isNotEmpty()) {
                                     Row(
                                         modifier = Modifier
@@ -417,16 +500,16 @@ fun ChatScreen(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                                 ) {
-                                    if (!state.isRunning) {
+                                    if (!streaming.isRunning) {
                                         IconButton(
                                             onClick = { expandedUserMsgId = if (actionsOpen) null else msg.id },
-                                            modifier = Modifier.size(28.dp)
+                                            modifier = Modifier.size(36.dp)
                                         ) {
                                             Icon(
                                                 Icons.Default.MoreHoriz,
                                                 contentDescription = "Message options",
-                                                tint = cs.onSurfaceVariant.copy(alpha = 0.65f),
-                                                modifier = Modifier.size(16.dp)
+                                                tint = cs.onSurfaceVariant.copy(alpha = 0.7f),
+                                                modifier = Modifier.size(18.dp)
                                             )
                                         }
                                     }
@@ -448,7 +531,7 @@ fun ChatScreen(
                                         }
                                     }
                                 }
-                                AnimatedVisibility(visible = actionsOpen && !state.isRunning) {
+                                AnimatedVisibility(visible = actionsOpen && !streaming.isRunning) {
                                     Row(
                                         modifier = Modifier.padding(top = 5.dp),
                                         horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -460,6 +543,24 @@ fun ChatScreen(
                                             color = cs.onSurfaceVariant,
                                             modifier = Modifier.clickable {
                                                 copyToClipboard(msg.content)
+                                                expandedUserMsgId = null
+                                            }
+                                        )
+                                        Text(
+                                            "Quote",
+                                            fontSize = 11.5.sp,
+                                            color = cs.onSurfaceVariant,
+                                            modifier = Modifier.clickable {
+                                                vm.quoteMessage(msg)
+                                                expandedUserMsgId = null
+                                            }
+                                        )
+                                        Text(
+                                            if (isSaved) "Saved" else "Star",
+                                            fontSize = 11.5.sp,
+                                            color = if (isSaved) ext.warning else cs.onSurfaceVariant,
+                                            modifier = Modifier.clickable {
+                                                vm.toggleMessageBookmark(msg)
                                                 expandedUserMsgId = null
                                             }
                                         )
@@ -504,7 +605,12 @@ fun ChatScreen(
                                     message = msg,
                                     onSelectVariant = { idx -> vm.selectComparisonVariant(msg.id, idx) },
                                     onCopy = copyToClipboard,
-                                    onOpenUrl = { url -> openOverlay(InChatOverlayTool.BROWSER, url) }
+                                    onOpenUrl = { url -> openOverlay(InChatOverlayTool.BROWSER, url) },
+                                    onExpandCode = { activeCodeArtifact = it },
+                                    isSpeaking = speakingMessageId == msg.id,
+                                    onToggleSpeak = if (tts != null) {
+                                        { body -> toggleSpeakMessage(msg.id, body) }
+                                    } else null
                                 )
                             } else {
                                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -522,6 +628,7 @@ fun ChatScreen(
                                             label = msg.specialistRole?.label ?: msg.modelLabel.ifBlank { activeModelShort },
                                             isStreaming = false,
                                             isSpeaking = speakingMessageId == msg.id,
+                                            isBookmarked = msg.id in bookmarkedSet,
                                             sources = entry.sources,
                                             onCopy = copyToClipboard,
                                             onOpenUrl = { url -> openOverlay(InChatOverlayTool.BROWSER, url) },
@@ -529,10 +636,12 @@ fun ChatScreen(
                                             onToggleSpeak = if (tts != null) {
                                                 { toggleSpeakMessage(msg.id, msg.content) }
                                             } else null,
-                                            onRetry = if (!state.isRunning) {
+                                            onToggleBookmark = { vm.toggleMessageBookmark(msg) },
+                                            onQuote = { vm.quoteMessage(msg) },
+                                            onRetry = if (!streaming.isRunning) {
                                                 { vm.retryFromMessage(msg.id) }
                                             } else null,
-                                            onRewind = if (!state.isRunning) {
+                                            onRewind = if (!streaming.isRunning) {
                                                 { requestRewind(msg.id, false) }
                                             } else null
                                         )
@@ -543,19 +652,19 @@ fun ChatScreen(
                     }
                 }
 
-                // Live Streaming Turn with Pulsing Activity Pill
-                if (state.isRunning) {
+                // Live Streaming Turn powered by isolated StreamingUiState (zero root recomposition!)
+                if (streaming.isRunning) {
                     item {
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            if (state.streamingThinking.isNotBlank()) {
+                            if (streaming.streamingThinking.isNotBlank()) {
                                 ThoughtAccordionCard(
-                                    thinking = state.streamingThinking,
+                                    thinking = streaming.streamingThinking,
                                     durationMs = 0L,
                                     perfSummary = state.activeSkillBadge.orEmpty(),
                                     live = true
                                 )
                             }
-                            state.draftingToolName?.let { toolName ->
+                            streaming.draftingToolName?.let { toolName ->
                                 val liveOverlay = overlayForToolName(toolName)
                                 Surface(
                                     color = cs.surface,
@@ -590,10 +699,10 @@ fun ChatScreen(
                                     }
                                 }
                             }
-                            if (state.streamingText.isNotEmpty() || (state.streamingThinking.isBlank() && state.draftingToolName == null)) {
+                            if (streaming.streamingText.isNotEmpty() || (streaming.streamingThinking.isBlank() && streaming.draftingToolName == null)) {
                                 EditorialAssistantMessage(
-                                    content = if (state.streamingText.isEmpty()) "Thinking..." else state.streamingText + "▍",
-                                    label = state.activeTurnModelLabel ?: activeModelShort,
+                                    content = if (streaming.streamingText.isEmpty()) "Thinking..." else streaming.streamingText + "▍",
+                                    label = streaming.activeTurnModelLabel ?: state.activeTurnModelLabel ?: activeModelShort,
                                     isStreaming = true,
                                     onCopy = {},
                                     onOpenUrl = { url -> openOverlay(InChatOverlayTool.BROWSER, url) }
@@ -678,7 +787,7 @@ fun ChatScreen(
                     showSlashPaletteManual = false
                     stripTrailingSlashToken()
                     if (skill.command == "compact") vm.compactCurrentThread()
-                    else if (composerSkills.none { it.command == skill.command }) composerSkills = composerSkills + skill
+                    else vm.setDraftSkills((draft.skills + skill.command).distinct())
                 },
                 onDismiss = { showSlashPaletteManual = false }
             )
@@ -693,12 +802,12 @@ fun ChatScreen(
                 onPickModel = { target ->
                     showMentionPaletteManual = false
                     stripTrailingMentionToken()
-                    if (composerModels.none { it.targetId == target.targetId }) composerModels = composerModels + target
+                    vm.setDraftModels((draft.models + target).distinctBy { it.targetId })
                 },
                 onPickContextPin = { pin ->
                     showMentionPaletteManual = false
                     stripTrailingMentionToken()
-                    if (composerPins.none { it.type == pin.type && it.value == pin.value }) composerPins = composerPins + pin
+                    vm.setDraftPins((draft.pins + pin).distinctBy { it.id })
                 },
                 onDismiss = { showMentionPaletteManual = false }
             )
@@ -707,16 +816,18 @@ fun ChatScreen(
         StudioComposerDock(
             inputText = inputText,
             onInputChange = {
-                inputText = it
+                vm.updateDraftText(it)
                 if (!it.contains('/')) showSlashPaletteManual = false
                 if (!it.contains('@')) showMentionPaletteManual = false
             },
             composerSkills = composerSkills,
             composerModels = composerModels,
             composerPins = composerPins,
-            onRemoveSkill = { sk -> composerSkills = composerSkills.filterNot { it.command == sk.command } },
-            onRemoveModel = { m -> composerModels = composerModels.filterNot { it.targetId == m.targetId } },
-            onRemovePin = { p -> composerPins = composerPins.filterNot { it.id == p.id } },
+            quotedMessage = draft.quoted,
+            onClearQuote = { vm.clearQuote() },
+            onRemoveSkill = { sk -> vm.setDraftSkills(draft.skills.filterNot { it == sk.command }) },
+            onRemoveModel = { m -> vm.setDraftModels(draft.models.filterNot { it.targetId == m.targetId }) },
+            onRemovePin = { p -> vm.setDraftPins(draft.pins.filterNot { it.id == p.id }) },
             showSlashPalette = showSlashPaletteManual,
             showMentionPalette = showMentionPaletteManual,
             onToggleSlashPalette = {
@@ -728,9 +839,11 @@ fun ChatScreen(
                 showMentionPaletteManual = !showMentionPaletteManual
             },
             permissionMode = state.policy.mode,
+            executionStyle = state.policy.executionStyle,
+            onSelectExecutionStyle = { vm.setExecutionStyle(it) },
             modeAccent = modeAccent,
             activeModelShort = activeModelShort,
-            isRunning = state.isRunning,
+            isRunning = streaming.isRunning,
             onOpenPlusSheet = { showPlusSheet = true },
             onOpenModeSheet = { showModeSheet = true },
             onOpenModelSheet = { showModelSheet = true },
@@ -739,16 +852,17 @@ fun ChatScreen(
             onSend = {
                 showSlashPaletteManual = false
                 showMentionPaletteManual = false
+                val textToSend = draft.text
+                val skillsToSend = draft.skills
+                val modelsToSend = draft.models
+                val pinsToSend = draft.pins
                 vm.sendMessage(
-                    prompt = inputText,
-                    attachedSkillCommands = composerSkills.map { it.command },
-                    attachedModelTargets = composerModels,
-                    attachedContextPins = composerPins
+                    prompt = textToSend,
+                    attachedSkillCommands = skillsToSend,
+                    attachedModelTargets = modelsToSend,
+                    attachedContextPins = pinsToSend
                 )
-                inputText = ""
-                composerSkills = emptyList()
-                composerModels = emptyList()
-                composerPins = emptyList()
+                vm.clearDraft()
             }
         )
     }
@@ -797,7 +911,7 @@ fun ChatScreen(
             vm = vm,
             onDismiss = { showModelSheet = false },
             onInsertModelChip = { target ->
-                if (composerModels.none { it.targetId == target.targetId }) composerModels = composerModels + target
+                vm.setDraftModels((draft.models + target).distinctBy { it.targetId })
             },
             onOpenKeyUrlInBrowser = { url -> openOverlay(InChatOverlayTool.BROWSER, url) },
             onNavigateTab = onNavigateTab
@@ -810,12 +924,12 @@ fun ChatScreen(
             onRewindWithFiles = {
                 val prefill = rewindDialogEditPrefill
                 rewindDialogMsgId = null
-                vm.rewindToMessage(targetId, restoreFiles = true) { removed -> if (prefill) inputText = removed }
+                vm.rewindToMessage(targetId, restoreFiles = true) { removed -> if (prefill) vm.updateDraftText(removed) }
             },
             onRewindChatOnly = {
                 val prefill = rewindDialogEditPrefill
                 rewindDialogMsgId = null
-                vm.rewindToMessage(targetId, restoreFiles = false) { removed -> if (prefill) inputText = removed }
+                vm.rewindToMessage(targetId, restoreFiles = false) { removed -> if (prefill) vm.updateDraftText(removed) }
             },
             onInspectSnapshots = {
                 rewindDialogMsgId = null

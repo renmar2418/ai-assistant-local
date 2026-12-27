@@ -45,8 +45,18 @@ class SkillEngine(private val workspaceDir: File) {
     val agentsSkillsDir: File = File(workspaceDir, ".agents/skills")
     val claudeSkillsDir: File = File(workspaceDir, ".claude/skills")
 
+    @Volatile
+    private var cachedSignature: String? = null
+
+    @Volatile
+    private var cachedSkills: List<HarnessSkill> = emptyList()
+
     init {
         seedBuiltInSkillsIfMissing()
+    }
+
+    fun invalidateCache() {
+        cachedSignature = null
     }
 
     fun seedBuiltInSkillsIfMissing() {
@@ -66,6 +76,10 @@ class SkillEngine(private val workspaceDir: File) {
     }
 
     fun listSkills(): List<HarnessSkill> {
+        val sig = PersonaEngine.computeDirSignature(claudeSkillsDir, agentsSkillsDir, skillsDir)
+        if (cachedSignature == sig && cachedSkills.isNotEmpty()) {
+            return cachedSkills
+        }
         val byCommand = LinkedHashMap<String, HarnessSkill>()
 
         // 1) Lower priority drop-in compat directories (`.claude/skills/` & `.agents/skills/`)
@@ -93,12 +107,15 @@ class SkillEngine(private val workspaceDir: File) {
         )
 
         val order = listOf("grill-me", "plan", "research", "customize", "review", "compact")
-        return byCommand.values.sortedWith(
+        val sorted = byCommand.values.sortedWith(
             compareBy<HarnessSkill>(
                 { val idx = order.indexOf(it.command); if (idx >= 0) idx else 100 },
                 { it.command }
             )
         )
+        cachedSignature = sig
+        cachedSkills = sorted
+        return sorted
     }
 
     private fun loadNestedSkillDirs(baseDir: File, relPrefix: String, target: MutableMap<String, HarnessSkill>) {

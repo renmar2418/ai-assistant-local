@@ -6,6 +6,8 @@ import android.webkit.WebViewClient
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
@@ -15,11 +17,14 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.localagent.app.core.tools.BrowserBridgeDelegate
 import com.localagent.app.ui.MainViewModel
+import com.localagent.app.ui.designsystem.StudioRadii
+import com.localagent.app.ui.designsystem.StudioSpacing
 import com.localagent.app.ui.theme.LocalAgentColors
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlin.coroutines.resume
@@ -45,17 +50,25 @@ fun BrowserScreen(
         }
     }
 
-    Column(modifier = Modifier.fillMaxSize().background(cs.background)) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(cs.background)
+            .imePadding()
+    ) {
         // Address bar
         Row(
-            modifier = Modifier.fillMaxWidth().background(cs.surface).padding(horizontal = 8.dp, vertical = 6.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(cs.surface)
+                .padding(horizontal = StudioSpacing.sm, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp)
+            horizontalArrangement = Arrangement.spacedBy(StudioSpacing.xs)
         ) {
-            IconButton(onClick = { webViewRef?.goBack() }, modifier = Modifier.size(34.dp)) {
+            IconButton(onClick = { webViewRef?.goBack() }, modifier = Modifier.size(40.dp)) {
                 Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = cs.onSurfaceVariant, modifier = Modifier.size(18.dp))
             }
-            IconButton(onClick = { webViewRef?.reload() }, modifier = Modifier.size(34.dp)) {
+            IconButton(onClick = { webViewRef?.reload() }, modifier = Modifier.size(40.dp)) {
                 Icon(Icons.Default.Refresh, contentDescription = "Reload", tint = cs.onSurfaceVariant, modifier = Modifier.size(18.dp))
             }
             OutlinedTextField(
@@ -64,11 +77,13 @@ fun BrowserScreen(
                 modifier = Modifier.weight(1f),
                 singleLine = true,
                 textStyle = LocalTextStyle.current.copy(fontSize = 12.sp, color = cs.onSurface),
-                shape = RoundedCornerShape(14.dp)
+                shape = RoundedCornerShape(StudioRadii.md),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
+                keyboardActions = KeyboardActions(onGo = { vm.openBrowserUrl(urlBar) })
             )
             FilledIconButton(
                 onClick = { vm.openBrowserUrl(urlBar) },
-                modifier = Modifier.size(36.dp),
+                modifier = Modifier.size(40.dp),
                 colors = IconButtonDefaults.filledIconButtonColors(containerColor = cs.primary, contentColor = cs.onPrimary)
             ) {
                 Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = "Go", modifier = Modifier.size(18.dp))
@@ -78,7 +93,10 @@ fun BrowserScreen(
         // Agent banner
         browserState.agentStatusBanner?.let { banner ->
             Row(
-                modifier = Modifier.fillMaxWidth().background(cs.primaryContainer.copy(alpha = 0.6f)).padding(horizontal = 12.dp, vertical = 6.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(cs.primaryContainer.copy(alpha = 0.6f))
+                    .padding(horizontal = StudioSpacing.md, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = cs.primary, modifier = Modifier.size(15.dp))
@@ -93,17 +111,20 @@ fun BrowserScreen(
 
         // Action bar
         Row(
-            modifier = Modifier.fillMaxWidth().background(cs.surfaceVariant.copy(alpha = 0.5f)).padding(horizontal = 10.dp, vertical = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(cs.surfaceVariant.copy(alpha = 0.5f))
+                .padding(horizontal = 10.dp, vertical = StudioSpacing.xs),
+            horizontalArrangement = Arrangement.spacedBy(StudioSpacing.sm)
         ) {
             TextButton(onClick = { vm.ingestCurrentBrowserPageToRag() }) {
                 Icon(Icons.Default.LibraryAdd, contentDescription = null, tint = ext.success, modifier = Modifier.size(15.dp))
-                Spacer(Modifier.width(4.dp))
+                Spacer(Modifier.width(StudioSpacing.xs))
                 Text("Ingest Page to RAG", fontSize = 11.sp, color = ext.success)
             }
             TextButton(onClick = { onAskAgentAboutPage("Read the current browser page at ${browserState.currentUrl} and summarize it") }) {
                 Icon(Icons.AutoMirrored.Filled.Chat, contentDescription = null, tint = cs.primary, modifier = Modifier.size(15.dp))
-                Spacer(Modifier.width(4.dp))
+                Spacer(Modifier.width(StudioSpacing.xs))
                 Text("Ask Agent", fontSize = 11.sp, color = cs.primary)
             }
         }

@@ -1,16 +1,20 @@
 package com.localagent.app.ui.screens.chat
 
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
-import androidx.compose.runtime.Composable
+import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -22,18 +26,24 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.localagent.app.core.llm.ComposerContextPin
 import com.localagent.app.core.llm.SelectableModelTarget
+import com.localagent.app.core.model.ExecutionStyle
 import com.localagent.app.core.model.PermissionMode
 import com.localagent.app.core.skills.HarnessSkill
+import com.localagent.app.ui.QuotedMessageRef
 import com.localagent.app.ui.components.ComposerChipsBar
 import com.localagent.app.ui.designsystem.StudioBorders
 import com.localagent.app.ui.designsystem.StudioRadii
+import com.localagent.app.ui.designsystem.StudioSpacing
 import com.localagent.app.ui.theme.LocalAgentColors
 
 /**
- * Editorial Minimalist Studio Composer Dock (v1.4.5):
- * Floating studio card with inline removable chips, `/` & `@` triggers, thumb-zone Command Dock (`+`),
- * 1-tap Voice Dictation mic, Mode/Model pills, and tactile Send/Stop circular button.
+ * Editorial Minimalist Studio Composer Dock (Wave 2 v1.4.7):
+ * - Single-inset clean bottom dock (fixes double IME/nav-bar padding)
+ * - Balanced 360dp phone layout so Model pill never gets crushed
+ * - Inline Quoted-Reply banner (swipe-left on any message to quote)
+ * - Long-press Send button for quick Auto / Fast / Plan execution-style picker
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun StudioComposerDock(
     inputText: String,
@@ -41,6 +51,8 @@ fun StudioComposerDock(
     composerSkills: List<HarnessSkill>,
     composerModels: List<SelectableModelTarget>,
     composerPins: List<ComposerContextPin>,
+    quotedMessage: QuotedMessageRef? = null,
+    onClearQuote: () -> Unit = {},
     onRemoveSkill: (HarnessSkill) -> Unit,
     onRemoveModel: (SelectableModelTarget) -> Unit,
     onRemovePin: (ComposerContextPin) -> Unit,
@@ -49,6 +61,8 @@ fun StudioComposerDock(
     onToggleSlashPalette: () -> Unit,
     onToggleMentionPalette: () -> Unit,
     permissionMode: PermissionMode,
+    executionStyle: ExecutionStyle = ExecutionStyle.AUTO,
+    onSelectExecutionStyle: (ExecutionStyle) -> Unit = {},
     modeAccent: Color,
     activeModelShort: String,
     isRunning: Boolean,
@@ -63,12 +77,12 @@ fun StudioComposerDock(
     val ext = LocalAgentColors
     val haptics = LocalHapticFeedback.current
     val canSend = inputText.isNotBlank() || composerSkills.isNotEmpty()
+    var showStylePicker by remember { mutableStateOf(false) }
 
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .navigationBarsPadding()
-            .padding(horizontal = 12.dp, vertical = 8.dp)
+            .padding(horizontal = StudioSpacing.md, vertical = StudioSpacing.sm)
     ) {
         Surface(
             color = ext.composerBg,
@@ -90,8 +104,35 @@ fun StudioComposerDock(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(start = 8.dp, end = 8.dp, top = 4.dp, bottom = 8.dp)
+                    .padding(start = StudioSpacing.sm, end = StudioSpacing.sm, top = StudioSpacing.xs, bottom = StudioSpacing.sm)
             ) {
+                // Quoted-reply banner (Wave 2 Power-Mobile Gestures)
+                if (quotedMessage != null) {
+                    Surface(
+                        color = cs.surfaceVariant.copy(alpha = 0.65f),
+                        shape = RoundedCornerShape(StudioRadii.sm),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 4.dp, vertical = 4.dp)
+                            .border(StudioBorders.hairline, ext.hairline, RoundedCornerShape(StudioRadii.sm))
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(Icons.Default.FormatQuote, contentDescription = null, tint = cs.primary, modifier = Modifier.size(14.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Replying to ${quotedMessage.roleLabel}", fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = cs.primary)
+                                Text(quotedMessage.preview, fontSize = 11.sp, color = cs.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                            IconButton(onClick = onClearQuote, modifier = Modifier.size(28.dp)) {
+                                Icon(Icons.Default.Close, contentDescription = "Clear quote", tint = cs.onSurfaceVariant, modifier = Modifier.size(15.dp))
+                            }
+                        }
+                    }
+                }
+
                 ComposerChipsBar(
                     skills = composerSkills,
                     models = composerModels,
@@ -127,10 +168,11 @@ fun StudioComposerDock(
                     )
                 )
 
+                // Rebalanced bottom action row (gives Model pill spacious flexible width on 360dp phones)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 4.dp),
+                        .padding(horizontal = 2.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
@@ -139,19 +181,14 @@ fun StudioComposerDock(
                         color = cs.surfaceVariant.copy(alpha = 0.85f),
                         shape = CircleShape,
                         modifier = Modifier
-                            .size(36.dp)
+                            .size(38.dp)
                             .clickable {
                                 haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 onOpenPlusSheet()
                             }
                     ) {
                         Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                Icons.Default.Add,
-                                contentDescription = "Tools and attachments",
-                                tint = cs.onSurface,
-                                modifier = Modifier.size(18.dp)
-                            )
+                            Icon(Icons.Default.Add, contentDescription = "Tools and attachments", tint = cs.onSurface, modifier = Modifier.size(19.dp))
                         }
                     }
 
@@ -193,12 +230,17 @@ fun StudioComposerDock(
                         }
                     }
 
-                    // [Mode] Permission pill
+                    // Compact [Mode] Permission pill
+                    val shortModeLabel = when (permissionMode) {
+                        PermissionMode.SANDBOXED -> "Safe"
+                        PermissionMode.BALANCED -> "Bal"
+                        PermissionMode.UNRESTRICTED -> "Full"
+                    }
                     Surface(
                         color = modeAccent.copy(alpha = 0.12f),
                         shape = RoundedCornerShape(StudioRadii.pill),
                         modifier = Modifier
-                            .height(34.dp)
+                            .height(36.dp)
                             .border(StudioBorders.hairline, modeAccent.copy(alpha = 0.4f), RoundedCornerShape(StudioRadii.pill))
                             .clickable { onOpenModeSheet() }
                     ) {
@@ -213,12 +255,12 @@ fun StudioComposerDock(
                                     PermissionMode.BALANCED -> Icons.Default.Tune
                                     PermissionMode.UNRESTRICTED -> Icons.Default.Bolt
                                 },
-                                contentDescription = null,
+                                contentDescription = permissionMode.label,
                                 tint = modeAccent,
-                                modifier = Modifier.size(12.dp)
+                                modifier = Modifier.size(13.dp)
                             )
                             Text(
-                                permissionMode.label,
+                                shortModeLabel,
                                 fontSize = 10.5.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 color = modeAccent,
@@ -227,25 +269,25 @@ fun StudioComposerDock(
                         }
                     }
 
-                    // [Model] Roster pill
+                    // Spacious [Model] Roster pill (takes remaining width without getting crushed)
                     Surface(
                         color = cs.surfaceVariant.copy(alpha = 0.85f),
                         shape = RoundedCornerShape(StudioRadii.pill),
                         modifier = Modifier
-                            .weight(1f, fill = false)
-                            .height(34.dp)
+                            .weight(1f)
+                            .height(36.dp)
                             .border(StudioBorders.hairline, ext.hairline, RoundedCornerShape(StudioRadii.pill))
                             .clickable { onOpenModelSheet() }
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 8.dp),
+                            modifier = Modifier.padding(horizontal = 9.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(3.dp)
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
                             Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = cs.primary, modifier = Modifier.size(12.dp))
                             Text(
                                 activeModelShort,
-                                fontSize = 10.5.sp,
+                                fontSize = 11.sp,
                                 fontWeight = FontWeight.Medium,
                                 color = cs.onSurface,
                                 maxLines = 1,
@@ -254,58 +296,85 @@ fun StudioComposerDock(
                         }
                     }
 
-                    Spacer(Modifier.weight(1f))
-
-                    // Voice dictation mic (always 1 tap away when idle)
+                    // Voice dictation mic
                     if (!isRunning) {
                         Surface(
                             color = cs.surfaceVariant.copy(alpha = 0.85f),
                             shape = CircleShape,
                             modifier = Modifier
-                                .size(36.dp)
+                                .size(38.dp)
                                 .clickable {
                                     haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                     onVoiceDictate()
                                 }
                         ) {
                             Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    Icons.Default.Mic,
-                                    contentDescription = "Voice dictation",
-                                    tint = cs.onSurfaceVariant,
-                                    modifier = Modifier.size(17.dp)
-                                )
+                                Icon(Icons.Default.Mic, contentDescription = "Voice dictation", tint = cs.onSurfaceVariant, modifier = Modifier.size(18.dp))
                             }
                         }
                     }
 
-                    // Tactile Send / Stop button
-                    if (isRunning) {
-                        FilledIconButton(
-                            onClick = {
-                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                onStop()
-                            },
-                            modifier = Modifier.size(38.dp),
-                            colors = IconButtonDefaults.filledIconButtonColors(containerColor = ext.danger)
-                        ) {
-                            Icon(Icons.Default.Stop, contentDescription = "Stop", tint = Color.White, modifier = Modifier.size(18.dp))
+                    // Tactile Send (long-press for Auto/Fast/Plan picker!) or Stop button
+                    Box {
+                        if (isRunning) {
+                            FilledIconButton(
+                                onClick = {
+                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    onStop()
+                                },
+                                modifier = Modifier.size(40.dp),
+                                colors = IconButtonDefaults.filledIconButtonColors(containerColor = ext.danger)
+                            ) {
+                                Icon(Icons.Default.Stop, contentDescription = "Stop", tint = Color.White, modifier = Modifier.size(18.dp))
+                            }
+                        } else {
+                            Box(
+                                modifier = Modifier
+                                    .size(40.dp)
+                                    .clip(CircleShape)
+                                    .background(if (canSend) cs.primary else cs.surfaceVariant)
+                                    .combinedClickable(
+                                        onClick = {
+                                            if (canSend) {
+                                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                onSend()
+                                            }
+                                        },
+                                        onLongClick = {
+                                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            showStylePicker = true
+                                        }
+                                    ),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    Icons.Default.ArrowUpward,
+                                    contentDescription = "Send (long-press for style)",
+                                    tint = if (canSend) cs.onPrimary else cs.onSurfaceVariant,
+                                    modifier = Modifier.size(19.dp)
+                                )
+                            }
                         }
-                    } else {
-                        FilledIconButton(
-                            onClick = {
-                                if (canSend) {
-                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    onSend()
-                                }
-                            },
-                            modifier = Modifier.size(38.dp),
-                            colors = IconButtonDefaults.filledIconButtonColors(
-                                containerColor = if (canSend) cs.primary else cs.surfaceVariant,
-                                contentColor = if (canSend) cs.onPrimary else cs.onSurfaceVariant
-                            )
+
+                        DropdownMenu(
+                            expanded = showStylePicker,
+                            onDismissRequest = { showStylePicker = false }
                         ) {
-                            Icon(Icons.Default.ArrowUpward, contentDescription = "Send", modifier = Modifier.size(19.dp))
+                            ExecutionStyle.entries.forEach { style ->
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            "${style.label}${if (style == executionStyle) " ✓" else ""}",
+                                            fontSize = 13.sp,
+                                            fontWeight = if (style == executionStyle) FontWeight.SemiBold else FontWeight.Normal
+                                        )
+                                    },
+                                    onClick = {
+                                        showStylePicker = false
+                                        onSelectExecutionStyle(style)
+                                    }
+                                )
+                            }
                         }
                     }
                 }

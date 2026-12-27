@@ -8,10 +8,19 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+data class ContextTokenBreakdown(
+    val systemTokens: Int = 0,
+    val ragTokens: Int = 0,
+    val toolsTokens: Int = 0,
+    val historyTokens: Int = 0
+) {
+    val totalTokens: Int get() = systemTokens + ragTokens + toolsTokens + historyTokens
+}
+
 /**
  * Dual-Tier KV-Cache-Stable Harness Prompt Builder (Component 2: System Prompt + Component 7: Memory):
  * 1. Pinned static behavioral contract FIRST (zero volatile fields -> 100% KV prefix reuse across turns!).
- * 2. Stable workspace block: `AGENTS.md` + date-only environment metadata + Progressive Skill/Agent Index.
+ * 2. Stable workspace block: Active Persona + `AGENTS.md` + date-only environment metadata + Progressive Skill/Agent Index.
  * 3. Dynamic tail LAST: relevance-ranked `.harness/memory.md` bullets + active plan + RAG context.
  */
 object HarnessPromptBuilder {
@@ -19,15 +28,41 @@ object HarnessPromptBuilder {
     fun isCompactLocalTier(config: LlmConfig): Boolean =
         config.providerType == ModelProviderType.LOCAL_GGUF && config.contextLength <= 4096
 
+    fun estimateTokenBreakdown(
+        messages: List<ChatMessage>,
+        enabledToolCount: Int,
+        ragChunkCount: Int,
+        config: LlmConfig,
+        personaPrompt: String = ""
+    ): ContextTokenBreakdown {
+        val compact = isCompactLocalTier(config)
+        val systemBase = if (compact) 260 else 640
+        val personaTokens = TokenBudgetManager.estimateTokens(personaPrompt)
+        val historyMessages = messages.filter { it.role != ChatRole.TOOL }
+        val toolOutputs = messages.filter { it.role == ChatRole.TOOL }
+        val historyTokens = TokenBudgetManager.estimateTokens(historyMessages)
+        val toolSchemaEst = if (compact) (enabledToolCount.coerceAtMost(8) * 55) else (enabledToolCount.coerceAtMost(24) * 65)
+        val toolHistoryTokens = TokenBudgetManager.estimateTokens(toolOutputs)
+        val ragEst = if (ragChunkCount > 0) (ragChunkCount.coerceAtMost(4) * 140) else 0
+        return ContextTokenBreakdown(
+            systemTokens = systemBase + personaTokens,
+            ragTokens = ragEst,
+            toolsTokens = toolSchemaEst + toolHistoryTokens,
+            historyTokens = historyTokens
+        )
+    }
+
     fun buildSystemPrompt(
         state: AgentGraphState,
         config: LlmConfig,
         specialistRole: SpecialistRole? = null,
         workspaceDir: File? = null,
-        ragBlock: String = ""
+        ragBlock: String = "",
+        personaPrompt: String = ""
     ): String {
         val compact = isCompactLocalTier(config)
         val staticCore = buildStaticBehavioralCore(specialistRole, compact)
+        val personaBlock = personaPrompt.trim().take(if (compact) 320 else 900)
         val agentsInstructions = loadAgentsInstructions(workspaceDir, maxChars = if (compact) 450 else 1600)
         val envBlock = buildEnvironmentSnapshot(state.policy, workspaceDir, compact)
         val progressiveIndex = if (!compact && workspaceDir != null) {
@@ -57,7 +92,7 @@ object HarnessPromptBuilder {
             "Active Plan (rev ${p.revision} — ${p.goal}):\n$steps"
         }.orEmpty()
 
-        return listOf(staticCore, agentsInstructions, envBlock, progressiveIndex, memoryBlock, planBlock, ragBlock)
+        return listOf(staticCore, personaBlock, agentsInstructions, envBlock, progressiveIndex, memoryBlock, planBlock, ragBlock)
             .filter { it.isNotBlank() }
             .joinToString("\n\n")
     }

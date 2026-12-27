@@ -1,6 +1,10 @@
 package com.localagent.app.ui
 
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -32,9 +36,13 @@ import com.localagent.app.BuildConfig
 import com.localagent.app.core.model.ChatRole
 import com.localagent.app.core.model.GraphRunStatus
 import com.localagent.app.core.model.ModelProviderType
+import com.localagent.app.ui.designsystem.StudioBorders
 import com.localagent.app.ui.designsystem.StudioMotion
 import com.localagent.app.ui.designsystem.StudioPulsingDot
+import com.localagent.app.ui.designsystem.StudioRadii
+import com.localagent.app.ui.designsystem.StudioSectionHeader
 import com.localagent.app.ui.screens.*
+import com.localagent.app.ui.screens.chat.StudioTelemetrySheet
 import com.localagent.app.ui.theme.LocalAgentColors
 import com.localagent.app.ui.theme.LocalAgentTheme
 import com.localagent.app.ui.theme.ThemePreference
@@ -54,10 +62,28 @@ fun LocalAgentApp(vm: MainViewModel = viewModel()) {
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
     var chatSearchQuery by remember { mutableStateOf("") }
+    var showBookmarksOnly by remember { mutableStateOf(false) }
     var renameTargetThreadId by remember { mutableStateOf<String?>(null) }
     var renameInputText by remember { mutableStateOf("") }
+    var pendingDeleteThread by remember { mutableStateOf<Pair<String, String>?>(null) }
     var showChatTopMenu by remember { mutableStateOf(false) }
+    var showTelemetrySheet by remember { mutableStateOf(false) }
     var openFileSnapshotsToken by remember { mutableIntStateOf(0) }
+
+    // System Back button: close drawer first, or navigate back to Chat tab before exiting app
+    BackHandler(enabled = drawerState.isOpen || activeTab != AppTab.CHAT) {
+        if (drawerState.isOpen) {
+            scope.launch { drawerState.close() }
+        } else if (activeTab != AppTab.CHAT) {
+            activeTab = AppTab.CHAT
+        }
+    }
+
+    LaunchedEffect(state.pendingShortcutAction) {
+        if (state.pendingShortcutAction != null) {
+            activeTab = AppTab.CHAT
+        }
+    }
 
     LaunchedEffect(state.statusBanner) {
         state.statusBanner?.let { msg ->
@@ -135,11 +161,8 @@ fun LocalAgentApp(vm: MainViewModel = viewModel()) {
                         }
 
                         Spacer(Modifier.height(14.dp))
-                        Text(
-                            "WORKSPACE",
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = cs.onSurfaceVariant,
+                        StudioSectionHeader(
+                            title = "Workspace",
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                         )
 
@@ -166,31 +189,43 @@ fun LocalAgentApp(vm: MainViewModel = viewModel()) {
                         }
 
                         Spacer(Modifier.height(12.dp))
-                        HorizontalDivider(color = ext.hairline)
+                        HorizontalDivider(color = ext.hairline, thickness = StudioBorders.hairline)
                         Spacer(Modifier.height(10.dp))
 
-                        Text(
-                            "RECENT CHATS",
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = cs.onSurfaceVariant,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            FilterChip(
+                                selected = !showBookmarksOnly,
+                                onClick = { showBookmarksOnly = false },
+                                label = { Text("Chats", fontSize = 11.sp) }
+                            )
+                            FilterChip(
+                                selected = showBookmarksOnly,
+                                onClick = { showBookmarksOnly = true },
+                                label = { Text("Saved (${state.bookmarks.size})", fontSize = 11.sp) },
+                                leadingIcon = {
+                                    Icon(Icons.Default.Bookmark, contentDescription = null, modifier = Modifier.size(13.dp))
+                                }
+                            )
+                        }
 
                         OutlinedTextField(
                             value = chatSearchQuery,
                             onValueChange = { chatSearchQuery = it },
-                            placeholder = { Text("Search chats...", fontSize = 11.5.sp) },
+                            placeholder = { Text(if (showBookmarksOnly) "Search bookmarks..." else "Search chats...", fontSize = 11.5.sp) },
                             leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(16.dp)) },
                             trailingIcon = {
                                 if (chatSearchQuery.isNotEmpty()) {
-                                    IconButton(onClick = { chatSearchQuery = "" }, modifier = Modifier.size(24.dp)) {
+                                    IconButton(onClick = { chatSearchQuery = "" }, modifier = Modifier.size(28.dp)) {
                                         Icon(Icons.Default.Close, contentDescription = "Clear", modifier = Modifier.size(14.dp))
                                     }
                                 }
                             },
                             singleLine = true,
-                            shape = RoundedCornerShape(12.dp),
+                            shape = RoundedCornerShape(StudioRadii.md),
                             textStyle = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -205,12 +240,54 @@ fun LocalAgentApp(vm: MainViewModel = viewModel()) {
                                 title.lowercase().contains(q) || cp.state.userPrompt.lowercase().contains(q)
                             }
                         }
+                        val filteredBookmarks = remember(state.bookmarks, chatSearchQuery) {
+                            val q = chatSearchQuery.trim().lowercase()
+                            if (q.isEmpty()) state.bookmarks
+                            else state.bookmarks.filter { it.preview.lowercase().contains(q) }
+                        }
 
                         LazyColumn(
                             modifier = Modifier.weight(1f),
                             verticalArrangement = Arrangement.spacedBy(2.dp)
                         ) {
-                            if (filteredThreads.isEmpty()) {
+                            if (showBookmarksOnly) {
+                                if (filteredBookmarks.isEmpty()) {
+                                    item {
+                                        Text(
+                                            "No bookmarked messages yet. Tap Star on any reply.",
+                                            fontSize = 12.sp,
+                                            color = cs.onSurfaceVariant,
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                                        )
+                                    }
+                                } else {
+                                    items(filteredBookmarks, key = { "${it.threadId}:${it.messageId}" }) { bm ->
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(StudioRadii.sm))
+                                                .clickable {
+                                                    vm.openBookmarkedThread(bm)
+                                                    activeTab = AppTab.CHAT
+                                                    scope.launch { drawerState.close() }
+                                                }
+                                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Icon(Icons.Default.Bookmark, contentDescription = null, tint = ext.warning, modifier = Modifier.size(14.dp))
+                                            Text(
+                                                bm.preview.ifBlank { "(empty message)" },
+                                                fontSize = 12.sp,
+                                                color = cs.onSurface,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                        }
+                                    }
+                                }
+                            } else if (filteredThreads.isEmpty()) {
                                 item {
                                     Text(
                                         if (chatSearchQuery.isBlank()) "No saved chats yet" else "No matching chats",
@@ -263,9 +340,9 @@ fun LocalAgentApp(vm: MainViewModel = viewModel()) {
                                         Box {
                                             IconButton(
                                                 onClick = { rowMenuExpanded = true },
-                                                modifier = Modifier.size(28.dp)
+                                                modifier = Modifier.size(36.dp)
                                             ) {
-                                                Icon(Icons.Default.MoreVert, contentDescription = "Chat actions", tint = cs.onSurfaceVariant, modifier = Modifier.size(16.dp))
+                                                Icon(Icons.Default.MoreVert, contentDescription = "Chat actions", tint = cs.onSurfaceVariant, modifier = Modifier.size(18.dp))
                                             }
                                             DropdownMenu(
                                                 expanded = rowMenuExpanded,
@@ -301,7 +378,7 @@ fun LocalAgentApp(vm: MainViewModel = viewModel()) {
                                                     leadingIcon = { Icon(Icons.Default.Delete, contentDescription = null, tint = ext.danger, modifier = Modifier.size(16.dp)) },
                                                     onClick = {
                                                         rowMenuExpanded = false
-                                                        vm.deleteThread(cp.threadId)
+                                                        pendingDeleteThread = cp.threadId to displayTitle
                                                     }
                                                 )
                                             }
@@ -435,7 +512,7 @@ fun LocalAgentApp(vm: MainViewModel = viewModel()) {
                                 }
                             }
                             if (activeTab == AppTab.CHAT) {
-                                // Live Context Window Meter Pill in Header (keeps mobile composer bar spacious!)
+                                // Live Context Window Meter Pill -> opens Studio Telemetry Sheet!
                                 if (state.messages.isNotEmpty() && state.contextMaxTokens > 0) {
                                     val pct = ((state.contextUsedTokens * 100) / state.contextMaxTokens).coerceIn(1, 100)
                                     val meterColor = when {
@@ -445,18 +522,18 @@ fun LocalAgentApp(vm: MainViewModel = viewModel()) {
                                     }
                                     Surface(
                                         color = meterColor.copy(alpha = 0.13f),
-                                        shape = RoundedCornerShape(12.dp),
+                                        shape = RoundedCornerShape(StudioRadii.md),
                                         modifier = Modifier
                                             .padding(end = 2.dp)
-                                            .border(0.75.dp, meterColor.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
-                                            .clickable(enabled = !state.isRunning) { vm.compactCurrentThread() }
+                                            .border(StudioBorders.hairline, meterColor.copy(alpha = 0.45f), RoundedCornerShape(StudioRadii.md))
+                                            .clickable { showTelemetrySheet = true }
                                     ) {
                                         Row(
-                                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.spacedBy(3.dp)
                                         ) {
-                                            Icon(Icons.Default.Compress, contentDescription = "Compact context", tint = meterColor, modifier = Modifier.size(12.dp))
+                                            Icon(Icons.Default.Insights, contentDescription = "Telemetry & context", tint = meterColor, modifier = Modifier.size(12.dp))
                                             Text("$pct%", fontSize = 10.5.sp, fontWeight = FontWeight.Bold, color = meterColor)
                                         }
                                     }
@@ -523,7 +600,10 @@ fun LocalAgentApp(vm: MainViewModel = viewModel()) {
                                                 leadingIcon = { Icon(Icons.Default.Delete, contentDescription = null, tint = ext.danger, modifier = Modifier.size(16.dp)) },
                                                 onClick = {
                                                     showChatTopMenu = false
-                                                    vm.deleteThread(state.threadId)
+                                                    val curTitle = state.threadMetadata[state.threadId]?.customTitle
+                                                        ?: state.messages.firstOrNull { it.role == ChatRole.USER }?.content?.take(48)
+                                                        ?: state.threadId
+                                                    pendingDeleteThread = state.threadId to curTitle
                                                 }
                                             )
                                         } else {
@@ -562,23 +642,66 @@ fun LocalAgentApp(vm: MainViewModel = viewModel()) {
                     }
                 }
             ) { padding ->
-                Crossfade(
-                    targetState = activeTab,
-                    animationSpec = StudioMotion.standardTween(),
-                    label = "studio_tab_crossfade",
-                    modifier = Modifier.fillMaxSize().padding(padding)
-                ) { tab ->
-                    when (tab) {
-                        AppTab.CHAT -> ChatScreen(
-                            state = state,
+                Box(modifier = Modifier.fillMaxSize().padding(padding)) {
+                    Crossfade(
+                        targetState = activeTab,
+                        animationSpec = StudioMotion.standardTween(),
+                        label = "studio_tab_crossfade",
+                        modifier = Modifier.fillMaxSize()
+                    ) { tab ->
+                        when (tab) {
+                            AppTab.CHAT -> ChatScreen(
+                                state = state,
+                                vm = vm,
+                                onNavigateTab = { activeTab = it },
+                                openFileSnapshotsToken = openFileSnapshotsToken
+                            )
+                            AppTab.MODELS -> ModelsScreen(state, vm)
+                            AppTab.LAB -> ControlLabScreen(state, vm)
+                        }
+                    }
+
+                    // Wave 2 Add-On Pack 3: Floating Active-Run Pill when browsing Models/Lab while streaming
+                    if (activeTab != AppTab.CHAT) {
+                        FloatingActiveRunPill(
                             vm = vm,
-                            onNavigateTab = { activeTab = it },
-                            openFileSnapshotsToken = openFileSnapshotsToken
+                            onReturnToChat = { activeTab = AppTab.CHAT },
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .padding(bottom = 16.dp)
                         )
-                        AppTab.MODELS -> ModelsScreen(state, vm)
-                        AppTab.LAB -> ControlLabScreen(state, vm)
                     }
                 }
+            }
+
+            if (showTelemetrySheet) {
+                StudioTelemetrySheet(
+                    state = state,
+                    lastPerfSummary = state.lastPerfSummary,
+                    onCompactHistory = { vm.compactCurrentThread() },
+                    onPruneStaleTools = { vm.pruneStaleToolOutputs() },
+                    onDismiss = { showTelemetrySheet = false }
+                )
+            }
+
+            pendingDeleteThread?.let { (delId, delTitle) ->
+                AlertDialog(
+                    onDismissRequest = { pendingDeleteThread = null },
+                    title = { Text("Delete Conversation?") },
+                    text = { Text("Permanently delete \"$delTitle\" along with its checkpoints and file snapshots?", fontSize = 13.sp) },
+                    confirmButton = {
+                        Button(
+                            onClick = {
+                                vm.deleteThread(delId)
+                                pendingDeleteThread = null
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = ext.danger, contentColor = cs.onError)
+                        ) { Text("Delete") }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { pendingDeleteThread = null }) { Text("Cancel") }
+                    }
+                )
             }
 
             renameTargetThreadId?.let { tid ->
@@ -606,6 +729,50 @@ fun LocalAgentApp(vm: MainViewModel = viewModel()) {
                         TextButton(onClick = { renameTargetThreadId = null }) { Text("Cancel") }
                     }
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun FloatingActiveRunPill(
+    vm: MainViewModel,
+    onReturnToChat: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val streaming by vm.streamingState.collectAsState()
+    val cs = MaterialTheme.colorScheme
+    val ext = LocalAgentColors
+
+    AnimatedVisibility(
+        visible = streaming.isRunning,
+        enter = fadeIn(),
+        exit = fadeOut(),
+        modifier = modifier
+    ) {
+        Surface(
+            color = cs.surface,
+            shape = RoundedCornerShape(StudioRadii.pill),
+            shadowElevation = 6.dp,
+            modifier = Modifier
+                .border(StudioBorders.subtle, cs.primary.copy(alpha = 0.55f), RoundedCornerShape(StudioRadii.pill))
+                .clickable { onReturnToChat() }
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                StudioPulsingDot(color = cs.primary, size = 7.dp)
+                val statusLabel = streaming.draftingToolName?.let { "Running $it..." }
+                    ?: if (streaming.streamingText.isNotBlank()) "Streaming reply..." else "Agent ${streaming.activeNodeLabel.lowercase()}..."
+                Text(
+                    statusLabel,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = cs.onSurface
+                )
+                Text("Return to Chat", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, color = cs.primary)
             }
         }
     }

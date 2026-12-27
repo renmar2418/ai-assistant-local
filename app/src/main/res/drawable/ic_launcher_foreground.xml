@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Minimalist Editorial Studio Spark & Local Node Motif -->
+    <path
+        android:fillColor="#D97757"
+        android:pathData="M54,24 C56,42 66,52 84,54 C66,56 56,66 54,84 C52,66 42,56 24,54 C42,52 52,42 54,24 Z" />
+    <path
+        android:fillColor="#FAF9F6"
+        android:pathData="M54,43 C55.2,49.5 58.5,52.8 65,54 C58.5,55.2 55.2,58.5 54,65 C52.8,58.5 49.5,55.2 43,54 C49.5,52.8 52.8,49.5 54,43 Z" />
+    <path
+        android:fillColor="#E89F7B"
+        android:pathData="M74,30 C74.8,33.5 76.5,35.2 80,36 C76.5,36.8 74.8,38.5 74,42 C73.2,38.5 71.5,36.8 68,36 C71.5,35.2 73.2,33.5 74,30 Z" />
+</vector>

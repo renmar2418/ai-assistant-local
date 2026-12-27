@@ -4,6 +4,33 @@ All notable changes to **AI Assistant Local** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and uses [Semantic Versioning](https://semver.org/).
 
+## [1.4.7] - 2026-12-27
+
+### Added
+- **Wave 2 Add-On Pack — Android Share-to-AI & App Shortcuts (`MainActivity.kt`, `AndroidManifest.xml`, `res/xml/shortcuts.xml`):**
+  - Receive Android `ACTION_SEND` shared text, URLs (auto-pinned as `@url`), and files from Chrome or any app straight into the Chat composer.
+  - Added Home-screen App Shortcuts (`New Chat`, `Voice Ask`, `Quick Terminal`) plus custom Editorial Minimalist Studio vector Adaptive Launcher Icon (`ic_launcher_foreground.xml`, `ic_launcher_background.xml`).
+- **Wave 2 Add-On Pack — Live Context, Speed & Cost Telemetry Sheet (`ui/screens/chat/StudioTelemetrySheet.kt`, `HarnessPromptBuilder.kt`):**
+  - Tap the top-bar context `%` pill to inspect a stacked breakdown of `System + Persona`, `RAG`, `Tools`, and `History` tokens, recent `tok/s` / prefill latency spans, per-key Cloud API health/cooldowns, and 1-tap **Compact Chat** or **Prune Tools**.
+- **Wave 2 Add-On Pack — Studio Personas & Floating Active-Run Pill (`core/skills/PersonaEngine.kt`, `ChatEmptyState.kt`, `LocalAgentApp.kt`):**
+  - Added file-backed switchable system personas in `.harness/personas/` (*Studio Default*, *Coding Partner*, *Concise*, *Deep Researcher*, plus custom `.md` personas) injected into `HarnessPromptBuilder`.
+  - Added a floating **Active-Run Pill** when browsing `Models` or `Lab` while an agent run streams in the background.
+- **Wave 2 Add-On Pack — Power-Mobile Gestures & Message Bookmarks (`ChatTimeline.kt`, `ChatComposerDock.kt`, `ChatScreen.kt`, `LocalAgentApp.kt`):**
+  - Swipe-left on any message (or tap **Quote**) to reply with an inline quote banner, long-press the Send button for a quick `Auto / Fast / Plan` style picker, and **Star/Bookmark** messages with a dedicated `Saved` filter in the sidebar drawer.
+
+### Changed
+- **100% Editorial Minimalist Studio Design System Parity & Clean Monolith Decomposition:**
+  - Decomposed `ModelsScreen.kt` (1,190 lines) into `ui/screens/models/` (`InstalledModelsTab.kt`, `DiscoverModelsTab.kt`, `ProvidersHubTab.kt`), `AgentGraphEngine.kt` via `SnapshotRewindManager.kt` + `ToolExecutionBatcher.kt`, `AppContainer.kt` via `ProfileSettingsRepository.kt`, and `MainViewModel.kt` via `ChatSessionCoordinator`, `WorkspaceLabCoordinator`, `ModelsCoordinator`, and isolated `StreamingUiState`.
+  - Migrated all remaining screens & components (`ModelsScreen`, `ControlLabScreen`, `FilesRagScreen`, `ModelRosterSheet`, `ComposerChipsBar`, `MarkdownRenderer`, `MultiModelComparisonCard`, `DiffCard`, `BrowserScreen`, `TerminalScreen`, and drawer) onto `StudioCard`, `StudioSectionHeader`, `StudioBadge`, `StudioSheetHeader`, `StudioRadii`, `StudioBorders`, `StudioSpacing`, and semantic terminal tokens.
+  - Upgraded `MarkdownRenderer` with memoized inline span parsing, aligned GFM pipe table columns, strikethrough (`~~text~~`), and task-list (`- [x]` / `- [ ]`) rendering; virtualized `CodeArtifactReaderSheet` & `DiffCard` with keyed `LazyColumn`.
+
+### Fixed
+- **Main-Thread I/O & Streaming Recomposition Isolation (`MainViewModel.kt`, `StreamingUiState.kt`, `WorkspaceLabCoordinator.kt`):**
+  - Moved `refreshAllState()` (deduplicating `listThreads()`/`listThreadMetadata()`/`listSavedCloudProfiles()`) and all SQLite/file mutations onto `Dispatchers.IO`, and isolated hot-path token/thinking deltas into `StreamingUiState` so root `LocalAgentApp` never recomposes per token.
+  - Committed inference & LoRA sliders on `onValueChangeFinished` instead of writing `SharedPreferences` every frame, and added mtime-signature caching to `SkillEngine`, `CustomAgentRegistry`, and `PersonaEngine`.
+- **UX, Accessibility & Lifecycle Fixes:**
+  - Added `BackHandler` (close drawer / return to Chat), hoisted composer drafts into ViewModel so tab switches never wipe unsent text/chips, fixed TTS `UtteranceProgressListener` reset & Voice Dictation fallback toasts, fixed tall streaming auto-scroll jumping to top, fixed double IME/nav-bar padding, rebalanced 360dp composer bottom bar, made `MentionAutocompletePalette` scrollable, added delete confirmations (chats, `.gguf` models, API keys), replaced automatic clipboard snooping with an explicit `Paste` button, preserved `profileId`/`accountLabel`/`pinnedModels` on `ModelsScreen` Advanced Save, fixed Notes/Tasks uncheck & delete in Lab, added `ON_RESUME` permission refresh in `FilesRagScreen`, fixed `CodeArtifactReaderSheet` line-number copy exclusion, darkened `PaperAccent` to WCAG AA (`>= 5.8:1`), and separated `OledCodeBg` from `OledSurface`.
+
 ## [1.4.6] - 2026-12-27
 
 ### Added

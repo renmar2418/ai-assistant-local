@@ -13,6 +13,7 @@ import com.localagent.app.core.guardrails.GuardrailsEngine
 import com.localagent.app.core.llm.CloudProviderCatalog
 import com.localagent.app.core.llm.ComposerContextPin
 import com.localagent.app.core.llm.ContextPinResolver
+import com.localagent.app.core.llm.ContextTokenBreakdown
 import com.localagent.app.core.llm.CpuTopology
 import com.localagent.app.core.llm.GgufRamEstimate
 import com.localagent.app.core.llm.LlamaCppBridge
@@ -29,9 +30,14 @@ import com.localagent.app.core.rag.RagSearchHit
 import com.localagent.app.core.runtime.AgentRuntimeService
 import com.localagent.app.core.skills.CustomAgentSpec
 import com.localagent.app.core.skills.HarnessSkill
+import com.localagent.app.core.skills.PersonaEngine
+import com.localagent.app.core.skills.StudioPersona
 import com.localagent.app.core.storage.StorageHealthStats
 import com.localagent.app.core.tools.SafFolderGrant
 import com.localagent.app.core.tools.UnifiedFileEntry
+import com.localagent.app.ui.coordinators.ChatSessionCoordinator
+import com.localagent.app.ui.coordinators.ModelsCoordinator
+import com.localagent.app.ui.coordinators.WorkspaceLabCoordinator
 import com.localagent.app.ui.theme.ThemePreference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -136,20 +142,35 @@ data class MainUiState(
     val lowMemoryNotice: String? = null,
     // Wave 1 Add-On Pack 3: Granular File Rollback Inspector
     val threadSnapshots: List<FileRollbackSnapshot> = emptyList(),
+    // Wave 2 Add-On Packs: Telemetry, Studio Personas, Message Bookmarks & App Shortcuts
+    val tokenBreakdown: ContextTokenBreakdown = ContextTokenBreakdown(),
+    val availablePersonas: List<StudioPersona> = emptyList(),
+    val activePersonaId: String = PersonaEngine.DEFAULT_PERSONA_ID,
+    val bookmarks: List<BookmarkedMessage> = emptyList(),
+    val pendingShortcutAction: String? = null,
     val statusBanner: String? = null
 )
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     val container = AppContainer(application.applicationContext)
+    val chatCoordinator = ChatSessionCoordinator(container)
+    val workspaceLabCoordinator = WorkspaceLabCoordinator(container)
+    val modelsCoordinator = ModelsCoordinator(container)
 
     private val _uiState = MutableStateFlow(MainUiState())
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
+
+    private val _streamingState = MutableStateFlow(StreamingUiState())
+    val streamingState: StateFlow<StreamingUiState> = _streamingState.asStateFlow()
+
+    val composerDraft: StateFlow<ComposerDraftState> = chatCoordinator.draft
 
     val terminalLines = container.terminalManager.lines
     val browserUiState = container.browserController.uiState
 
     private var runJob: Job? = null
     private var downloadJob: Job? = null
+    private var refreshJob: Job? = null
     private var lastDownloadSpec: List<String>? = null
     private var runStartMs: Long = 0L
 
@@ -165,7 +186,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update { it.copy(statusBanner = msg) }
         }
         refreshAllState()
-        refreshSecurityStorageHealth()
         viewModelScope.launch {
             val tools = container.mcpClientManager.refreshAndRegisterAll()
             _uiState.update {
@@ -184,62 +204,183 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun refreshAllState() {
-        val (totalRam, availRam) = container.modelHub.getDeviceMemoryInfo()
-        val entries = container.fileAccessManager.listEntries(".", _uiState.value.policy.allFilesAccessEnabled)
-            .getOrDefault(emptyList())
-        val installed = container.modelRegistryStore.listModels()
-        val loadedPath = LlamaCppBridge.loadedPath()
-        val cfg = container.currentLlmConfig
-        _uiState.update {
-            val usedTok = TokenBudgetManager.estimateTokens(it.messages)
-            val maxTok = cfg.contextLength.coerceAtLeast(1024)
-            it.copy(
-                llmConfig = cfg,
-                cpuTopology = container.cpuTopology,
-                nativeBackendCompiled = LlamaCppBridge.isBackendCompiled(),
-                loadedGgufPath = loadedPath,
-                loadedLoraPath = LlamaCppBridge.loadedLoraPath(),
-                installedModels = installed,
-                curatedModels = container.modelHub.curatedCatalog(),
-                cloudProfiles = container.listSavedCloudProfiles(),
-                selectableModels = container.listSelectableModelTargets(installed, loadedPath, cfg),
-                roleRouting = container.loadRoleRoutingConfig(),
-                providerHealth = container.providerHealthTracker.snapshot(),
-                contextUsedTokens = usedTok,
-                contextMaxTokens = maxTok,
-                totalRamBytes = totalRam,
-                availRamBytes = availRam,
-                workspaceEntries = entries,
-                safGrants = container.fileAccessManager.listSafGrants(),
-                allFilesPermissionGranted = container.fileAccessManager.isAllFilesAccessGranted(),
-                ragDocs = container.ragEngine.listDocuments(),
-                notes = container.notesTasksStore.listNotes(),
-                tasks = container.notesTasksStore.listTasks(),
-                mcpServers = container.mcpServerConfigStore.listServers(),
-                traces = container.traceStore.listSpans(limit = 120),
-                githubDefaultRepo = container.getGitHubDefaultRepo(),
-                githubPatSet = !container.getGitHubPat().isNullOrBlank(),
-                hfTokenSet = !container.getHfToken().isNullOrBlank(),
-                themePreference = container.getThemePreference(),
-                resumableThreads = container.graphEngine.listThreads()
-                    .filter { cp -> cp.status == GraphRunStatus.WAITING_APPROVAL || cp.status == GraphRunStatus.RUNNING },
-                threadMetadata = container.listThreadMetadata(),
-                availableSkills = container.skillEngine.listSkills(),
-                customAgents = container.customAgentRegistry.listAgents(),
-                allThreads = run {
-                    val meta = container.listThreadMetadata()
-                    container.graphEngine.listThreads()
-                        .sortedWith(
-                            compareByDescending<CheckpointRecord> { meta[it.threadId]?.pinned == true }
-                                .thenByDescending { it.updatedAtMs }
-                        )
-                        .take(50)
-                },
-                securityAuditEvents = GuardrailsEngine.recentSecurityEvents(limit = 50),
-                threadSnapshots = container.graphEngine.listThreadSnapshots(it.threadId)
-            )
+        refreshJob?.cancel()
+        refreshJob = viewModelScope.launch {
+            val currentThreadId = _uiState.value.threadId
+            val allFilesEnabled = _uiState.value.policy.allFilesAccessEnabled
+            val snap = withContext(Dispatchers.IO) {
+                workspaceLabCoordinator.loadFullSnapshot(currentThreadId, allFilesEnabled)
+            }
+            _uiState.update { cur ->
+                val breakdown = chatCoordinator.computeTokenBreakdown(
+                    messages = cur.messages,
+                    policy = cur.policy,
+                    config = snap.llmConfig,
+                    ragDocCount = snap.ragDocs.size
+                )
+                val usedTok = TokenBudgetManager.estimateTokens(cur.messages)
+                val maxTok = snap.llmConfig.contextLength.coerceAtLeast(1024)
+                cur.copy(
+                    llmConfig = snap.llmConfig,
+                    cpuTopology = container.cpuTopology,
+                    nativeBackendCompiled = snap.nativeBackendCompiled,
+                    loadedGgufPath = snap.loadedGgufPath,
+                    loadedLoraPath = snap.loadedLoraPath,
+                    installedModels = snap.installedModels,
+                    curatedModels = snap.curatedModels,
+                    cloudProfiles = snap.cloudProfiles,
+                    selectableModels = snap.selectableModels,
+                    roleRouting = snap.roleRouting,
+                    providerHealth = snap.providerHealth,
+                    contextUsedTokens = usedTok,
+                    contextMaxTokens = maxTok,
+                    tokenBreakdown = breakdown,
+                    totalRamBytes = snap.totalRamBytes,
+                    availRamBytes = snap.availRamBytes,
+                    workspaceEntries = snap.workspaceEntries,
+                    safGrants = snap.safGrants,
+                    allFilesPermissionGranted = snap.allFilesPermissionGranted,
+                    ragDocs = snap.ragDocs,
+                    notes = snap.notes,
+                    tasks = snap.tasks,
+                    mcpServers = snap.mcpServers,
+                    traces = snap.traces,
+                    githubDefaultRepo = snap.githubDefaultRepo,
+                    githubPatSet = snap.githubPatSet,
+                    hfTokenSet = snap.hfTokenSet,
+                    themePreference = snap.themePreference,
+                    resumableThreads = snap.resumableThreads,
+                    threadMetadata = snap.threadMetadata,
+                    availableSkills = snap.availableSkills,
+                    availablePersonas = snap.availablePersonas,
+                    activePersonaId = snap.activePersonaId,
+                    customAgents = snap.customAgents,
+                    allThreads = snap.allThreads,
+                    bookmarks = snap.bookmarks,
+                    securityAuditEvents = snap.securityAuditEvents,
+                    threadSnapshots = snap.threadSnapshots,
+                    storageHealth = snap.storageHealth,
+                    snapshotDiskBytes = snap.snapshotDiskBytes,
+                    keystoreHardwareBacked = snap.keystoreHardwareBacked
+                )
+            }
         }
-        refreshSecurityStorageHealth()
+    }
+
+    // --- Wave 2: Hoisted Composer Draft, Quote-Reply, Personas, Bookmarks, Share-to-AI & Shortcuts ---
+    fun updateDraftText(text: String) = chatCoordinator.updateDraftText(text)
+    fun setDraftSkills(skills: List<String>) = chatCoordinator.setDraftSkills(skills)
+    fun setDraftModels(models: List<SelectableModelTarget>) = chatCoordinator.setDraftModels(models)
+    fun setDraftPins(pins: List<ComposerContextPin>) = chatCoordinator.setDraftPins(pins)
+    fun quoteMessage(msg: ChatMessage) = chatCoordinator.setQuotedMessage(msg)
+    fun clearQuote() = chatCoordinator.setQuotedMessage(null)
+    fun clearDraft() = chatCoordinator.clearDraft()
+
+    fun selectPersona(personaId: String) {
+        viewModelScope.launch {
+            val persona = withContext(Dispatchers.IO) {
+                chatCoordinator.selectPersona(personaId)
+                container.personaEngine.findById(personaId)
+            }
+            _uiState.update {
+                it.copy(
+                    activePersonaId = persona.id,
+                    statusBanner = "Persona switched to ${persona.name}"
+                )
+            }
+            refreshAllState()
+        }
+    }
+
+    fun toggleMessageBookmark(message: ChatMessage) {
+        val tid = _uiState.value.threadId
+        viewModelScope.launch {
+            val updated = withContext(Dispatchers.IO) { chatCoordinator.toggleBookmark(tid, message) }
+            val isNowBookmarked = updated.any { it.threadId == tid && it.messageId == message.id }
+            _uiState.update {
+                it.copy(
+                    bookmarks = updated,
+                    statusBanner = if (isNowBookmarked) "Bookmarked message" else "Removed bookmark"
+                )
+            }
+        }
+    }
+
+    fun openBookmarkedThread(bookmark: BookmarkedMessage) {
+        viewModelScope.launch {
+            val rec = withContext(Dispatchers.IO) { container.checkpointStore.getLatestCheckpoint(bookmark.threadId) }
+            if (rec != null) {
+                openThread(rec)
+            } else {
+                _uiState.update { it.copy(statusBanner = "Bookmarked conversation no longer exists") }
+            }
+        }
+    }
+
+    fun pruneStaleToolOutputs() {
+        val tid = _uiState.value.threadId
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) { chatCoordinator.pruneStaleToolOutputsInThread(tid) }
+            if (result == null) {
+                _uiState.update { it.copy(statusBanner = "No saved tool outputs to prune in this chat.") }
+                return@launch
+            }
+            val (msgs, savedChars) = result
+            if (savedChars <= 0) {
+                _uiState.update { it.copy(statusBanner = "Tool outputs are already compact.") }
+            } else {
+                _uiState.update {
+                    it.copy(
+                        messages = msgs,
+                        statusBanner = "Pruned ~${savedChars / 4} tokens from older tool outputs"
+                    )
+                }
+                refreshAllState()
+            }
+        }
+    }
+
+    fun handleIncomingShare(sharedText: String?, sharedUri: Uri?) {
+        if (!sharedText.isNullOrBlank()) {
+            val trimmed = sharedText.trim()
+            if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
+                chatCoordinator.addDraftPin(
+                    ComposerContextPin(
+                        id = "url:${trimmed.lowercase()}",
+                        type = com.localagent.app.core.llm.ContextPinType.URL,
+                        label = "@url:${trimmed.removePrefix("https://").removePrefix("http://").take(28)}",
+                        value = trimmed
+                    )
+                )
+                _uiState.update { it.copy(statusBanner = "Attached shared URL to chat composer") }
+            } else {
+                chatCoordinator.appendDraftText(trimmed)
+                _uiState.update { it.copy(statusBanner = "Inserted shared text into chat composer") }
+            }
+        }
+        if (sharedUri != null) {
+            attachDocumentUri(sharedUri) { relPath ->
+                chatCoordinator.addDraftPin(
+                    ComposerContextPin(
+                        id = "file:$relPath",
+                        type = com.localagent.app.core.llm.ContextPinType.FILE,
+                        label = "@file:${relPath.substringAfterLast('/')}",
+                        value = relPath
+                    )
+                )
+            }
+        }
+    }
+
+    fun triggerShortcutAction(action: String) {
+        when (action) {
+            SHORTCUT_NEW_CHAT -> newThread()
+            SHORTCUT_VOICE_ASK, SHORTCUT_QUICK_TERMINAL -> _uiState.update { it.copy(pendingShortcutAction = action) }
+        }
+    }
+
+    fun consumeShortcutAction() {
+        _uiState.update { it.copy(pendingShortcutAction = null) }
     }
 
     // --- Chatbox Permission Controls ---
@@ -316,6 +457,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // --- Chat & Graph Execution ---
     fun newThread() {
         runJob?.cancel()
+        _streamingState.value = StreamingUiState()
+        chatCoordinator.setQuotedMessage(null)
         _uiState.update {
             it.copy(
                 threadId = "thread-${UUID.randomUUID().toString().take(8)}",
@@ -323,6 +466,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 currentPlan = null,
                 pendingApproval = null,
                 pendingQuestion = null,
+                activeSkillBadge = null,
+                activeTurnModelLabel = null,
+                contextUsedTokens = 0,
+                tokenBreakdown = ContextTokenBreakdown(),
                 streamingText = "",
                 streamingThinking = "",
                 draftingToolName = null,
@@ -340,25 +487,45 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun openThread(record: CheckpointRecord) {
         runJob?.cancel()
-        val hydrated = container.checkpointStore.getLatestCheckpoint(record.threadId) ?: record
-        val st = hydrated.state
-        _uiState.update {
-            it.copy(
-                threadId = hydrated.threadId,
-                messages = st.messages.filter { m -> m.role != ChatRole.SYSTEM },
-                currentPlan = st.plan,
-                pendingApproval = st.pendingApproval,
-                pendingQuestion = st.pendingQuestion,
-                guardrailWarnings = st.guardrailWarnings,
-                threadSnapshots = st.fileSnapshots.sortedByDescending { snap -> snap.timestampMs },
-                streamingText = "",
-                streamingThinking = "",
-                draftingToolName = null,
-                toolActivity = emptyList(),
-                multiAgentStatus = emptyMap(),
-                isRunning = false,
-                activeNodeLabel = st.status.name
-            )
+        _streamingState.value = StreamingUiState()
+        viewModelScope.launch {
+            val hydrated = withContext(Dispatchers.IO) {
+                container.checkpointStore.getLatestCheckpoint(record.threadId) ?: record
+            }
+            val st = hydrated.state
+            val visibleMsgs = st.messages.filter { m -> m.role != ChatRole.SYSTEM }
+            val usedTok = TokenBudgetManager.estimateTokens(visibleMsgs)
+            val breakdown = withContext(Dispatchers.IO) {
+                chatCoordinator.computeTokenBreakdown(
+                    messages = visibleMsgs,
+                    policy = _uiState.value.policy,
+                    config = _uiState.value.llmConfig,
+                    ragDocCount = _uiState.value.ragDocs.size
+                )
+            }
+            _uiState.update {
+                it.copy(
+                    threadId = hydrated.threadId,
+                    messages = visibleMsgs,
+                    currentPlan = st.plan,
+                    pendingApproval = st.pendingApproval,
+                    pendingQuestion = st.pendingQuestion,
+                    guardrailWarnings = st.guardrailWarnings,
+                    threadSnapshots = st.fileSnapshots.sortedByDescending { snap -> snap.timestampMs },
+                    activeSkillBadge = null,
+                    activeTurnModelLabel = null,
+                    lastPerfSummary = "",
+                    contextUsedTokens = usedTok,
+                    tokenBreakdown = breakdown,
+                    streamingText = "",
+                    streamingThinking = "",
+                    draftingToolName = null,
+                    toolActivity = emptyList(),
+                    multiAgentStatus = emptyMap(),
+                    isRunning = false,
+                    activeNodeLabel = st.status.name
+                )
+            }
         }
     }
 
@@ -395,8 +562,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         attachedModelTargets: List<SelectableModelTarget> = emptyList(),
         attachedContextPins: List<ComposerContextPin> = emptyList()
     ) {
-        val rawText = prompt.trim()
+        val rawText = chatCoordinator.composePromptWithQuote(prompt)
         if ((rawText.isEmpty() && attachedSkillCommands.isEmpty()) || _uiState.value.isRunning) return
+        chatCoordinator.setQuotedMessage(null)
 
         // 1) Resolve multi-skill commands (`/grill-me` + `/plan` stacked together, or `/compact`)
         val resolvedSkills = container.skillEngine.resolveMultiPrompt(rawText, attachedSkillCommands)
@@ -406,13 +574,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         val s = _uiState.value
-        // Auto-compact safeguard above 88% context utilization
         val maxCtx = s.llmConfig.contextLength.coerceAtLeast(1024)
         val curUsed = TokenBudgetManager.estimateTokens(s.messages)
-        if (s.messages.size >= 6 && curUsed > (maxCtx * 0.88).toInt()) {
-            container.graphEngine.compactThread(s.threadId, targetTokenBudget = (maxCtx * 0.55).toInt())
-            _uiState.update { it.copy(statusBanner = "Auto-compacted older context to keep responses fast") }
-        }
+        val needsAutoCompact = s.messages.size >= 6 && curUsed > (maxCtx * 0.88).toInt()
 
         // 2) Extract inline `@model` handles & inline `@file/@browser/@terminal/@url/@memory` pins
         var workingText = resolvedSkills?.cleanedUserTask ?: rawText
@@ -498,6 +662,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
 
+        val startNodeLabel = when {
+            finalModels.size >= 2 -> "COMPARE"
+            s.agentMode == AgentMode.MULTI_AGENT -> "TEAM"
+            isPlanMode -> "PLAN"
+            else -> "AGENT"
+        }
+        _streamingState.value = StreamingUiState(
+            isRunning = true,
+            activeNodeLabel = startNodeLabel,
+            activeTurnModelLabel = _uiState.value.activeTurnModelLabel
+        )
+
         AgentRuntimeService.startOrUpdate(
             getApplication(),
             if (finalModels.size >= 2) "Comparing ${finalModels.size} API models..."
@@ -505,6 +681,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
 
         runJob = viewModelScope.launch {
+            if (needsAutoCompact) {
+                withContext(Dispatchers.IO) {
+                    container.graphEngine.compactThread(s.threadId, targetTokenBudget = (maxCtx * 0.55).toInt())
+                }
+                _uiState.update { it.copy(statusBanner = "Auto-compacted older context to keep responses fast") }
+            }
             val resolvedPins = if (finalPins.isNotEmpty()) {
                 withContext(Dispatchers.IO) {
                     container.contextPinResolver.resolvePins(finalPins, turnPolicy, displayUserText)
@@ -770,19 +952,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun compactCurrentThread() {
         val tid = _uiState.value.threadId
         val beforeCount = _uiState.value.messages.size
-        val compacted = container.graphEngine.compactThread(tid)
-        if (compacted == null) {
-            _uiState.update { it.copy(statusBanner = "Nothing to compact in this conversation yet.") }
-            return
+        viewModelScope.launch {
+            val compacted = withContext(Dispatchers.IO) { container.graphEngine.compactThread(tid) }
+            if (compacted == null) {
+                _uiState.update { it.copy(statusBanner = "Nothing to compact in this conversation yet.") }
+                return@launch
+            }
+            val visible = compacted.messages.filter { it.role != ChatRole.SYSTEM }
+            _uiState.update {
+                it.copy(
+                    messages = visible,
+                    statusBanner = "Compacted conversation ($beforeCount -> ${visible.size} messages)"
+                )
+            }
+            refreshAllState()
         }
-        val visible = compacted.messages.filter { it.role != ChatRole.SYSTEM }
-        _uiState.update {
-            it.copy(
-                messages = visible,
-                statusBanner = "Compacted conversation ($beforeCount -> ${visible.size} messages)"
-            )
-        }
-        refreshAllState()
     }
 
     // --- Conversation Management, Rewind & File Rollback ---
@@ -796,41 +980,45 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     ) {
         if (_uiState.value.isRunning) stopRun()
         val tid = _uiState.value.threadId
-        val result = container.graphEngine.rewindToMessage(tid, messageId, restoreFiles = restoreFiles)
-        if (result == null) {
-            // Fallback for unsaved in-memory messages before checkpoint
-            val cur = _uiState.value.messages
-            val idx = cur.indexOfFirst { it.id == messageId }
-            if (idx >= 0) {
-                val cut = if (cur[idx].role == ChatRole.USER) idx else cur.take(idx).indexOfLast { it.role == ChatRole.USER }.coerceAtLeast(0)
-                val removedPrompt = cur.drop(cut).firstOrNull { it.role == ChatRole.USER }?.content
-                _uiState.update { it.copy(messages = cur.take(cut), statusBanner = "Rewound conversation") }
-                if (!removedPrompt.isNullOrBlank()) onRemovedPrompt?.invoke(removedPrompt)
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                container.graphEngine.rewindToMessage(tid, messageId, restoreFiles = restoreFiles)
             }
-            return
-        }
-        val restoredNote = if (result.restoredFiles.isNotEmpty()) {
-            " · Restored ${result.restoredFiles.size} file(s): ${result.restoredFiles.joinToString(", ")}"
-        } else ""
-        val warningNote = if (result.warnings.isNotEmpty()) {
-            " · Warning: ${result.warnings.joinToString("; ")}"
-        } else ""
-        _uiState.update {
-            it.copy(
-                messages = result.newState.messages.filter { m -> m.role != ChatRole.SYSTEM },
-                currentPlan = result.newState.plan,
-                pendingApproval = null,
-                pendingQuestion = null,
-                streamingText = "",
-                streamingThinking = "",
-                draftingToolName = null,
-                activeNodeLabel = "READY",
-                statusBanner = "Rewound conversation$restoredNote$warningNote"
-            )
-        }
-        refreshAllState()
-        if (!result.removedPrompt.isNullOrBlank()) {
-            onRemovedPrompt?.invoke(result.removedPrompt)
+            if (result == null) {
+                val cur = _uiState.value.messages
+                val idx = cur.indexOfFirst { it.id == messageId }
+                if (idx >= 0) {
+                    val cut = if (cur[idx].role == ChatRole.USER) idx else cur.take(idx).indexOfLast { it.role == ChatRole.USER }.coerceAtLeast(0)
+                    val removedPrompt = cur.drop(cut).firstOrNull { it.role == ChatRole.USER }?.content
+                    _uiState.update { it.copy(messages = cur.take(cut), statusBanner = "Rewound conversation") }
+                    if (!removedPrompt.isNullOrBlank()) onRemovedPrompt?.invoke(removedPrompt)
+                }
+                return@launch
+            }
+            val restoredNote = if (result.restoredFiles.isNotEmpty()) {
+                " · Restored ${result.restoredFiles.size} file(s): ${result.restoredFiles.joinToString(", ")}"
+            } else ""
+            val warningNote = if (result.warnings.isNotEmpty()) {
+                " · Warning: ${result.warnings.joinToString("; ")}"
+            } else ""
+            _streamingState.value = StreamingUiState(activeNodeLabel = "READY")
+            _uiState.update {
+                it.copy(
+                    messages = result.newState.messages.filter { m -> m.role != ChatRole.SYSTEM },
+                    currentPlan = result.newState.plan,
+                    pendingApproval = null,
+                    pendingQuestion = null,
+                    streamingText = "",
+                    streamingThinking = "",
+                    draftingToolName = null,
+                    activeNodeLabel = "READY",
+                    statusBanner = "Rewound conversation$restoredNote$warningNote"
+                )
+            }
+            refreshAllState()
+            if (!result.removedPrompt.isNullOrBlank()) {
+                onRemovedPrompt?.invoke(result.removedPrompt)
+            }
         }
     }
 
@@ -841,33 +1029,39 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun retryFromMessage(messageId: String) {
         if (_uiState.value.isRunning) stopRun()
-        var promptToResend: String? = null
         rewindToMessage(messageId, restoreFiles = false) { removed ->
-            promptToResend = removed
+            if (removed.isNotBlank()) sendMessage(removed)
         }
-        promptToResend?.takeIf { it.isNotBlank() }?.let { sendMessage(it) }
     }
 
     fun renameThread(threadId: String, newTitle: String) {
-        container.renameThread(threadId, newTitle)
-        refreshAllState()
-        _uiState.update { it.copy(statusBanner = "Renamed chat") }
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { container.renameThread(threadId, newTitle) }
+            refreshAllState()
+            _uiState.update { it.copy(statusBanner = "Renamed chat") }
+        }
     }
 
     fun togglePinThread(threadId: String) {
-        container.togglePinThread(threadId)
-        refreshAllState()
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { container.togglePinThread(threadId) }
+            refreshAllState()
+        }
     }
 
     fun deleteThread(threadId: String) {
         val isCurrent = _uiState.value.threadId == threadId
-        container.graphEngine.deleteThread(threadId)
-        container.deleteThreadMetadata(threadId)
-        if (isCurrent) {
-            newThread()
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                container.graphEngine.deleteThread(threadId)
+                container.deleteThreadMetadata(threadId)
+            }
+            if (isCurrent) {
+                newThread()
+            }
+            refreshAllState()
+            _uiState.update { it.copy(statusBanner = "Deleted conversation") }
         }
-        refreshAllState()
-        _uiState.update { it.copy(statusBanner = "Deleted conversation") }
     }
 
     fun exportThreadMarkdown(threadId: String = _uiState.value.threadId): String {
@@ -984,48 +1178,56 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun stopRun() {
         val snap = _uiState.value
+        val streamSnap = _streamingState.value
+        val partialText = streamSnap.streamingText.ifEmpty { snap.streamingText }
+        val partialThink = streamSnap.streamingThinking.ifEmpty { snap.streamingThinking }
         runJob?.cancel()
         LlamaCppBridge.cancel()
         AgentRuntimeService.finish(getApplication())
 
-        // Bug #2 Fix: Persist STOPPED status & any partial streamed output so reopening never auto-restarts!
-        val stoppedState = container.graphEngine.markThreadStopped(
-            threadId = snap.threadId,
-            partialAssistantText = snap.streamingText,
-            partialThinking = snap.streamingThinking,
-            modelLabel = snap.activeTurnModelLabel.orEmpty()
-        )
-        val nextMessages = stoppedState?.messages?.filter { it.role != ChatRole.SYSTEM } ?: run {
-            val trimmed = snap.streamingText.trimEnd()
-            val trimmedThink = snap.streamingThinking.trim()
-            if (trimmed.isNotEmpty() || trimmedThink.isNotEmpty()) {
-                snap.messages + ChatMessage(
-                    id = "msg-stop-${UUID.randomUUID().toString().take(8)}",
-                    role = ChatRole.ASSISTANT,
-                    content = if (trimmed.isNotEmpty()) "$trimmed\n\n*(stopped)*" else "*(stopped)*",
-                    thinking = trimmedThink,
+        _streamingState.value = StreamingUiState(activeNodeLabel = "STOPPED")
+        viewModelScope.launch {
+            val stoppedState = withContext(Dispatchers.IO) {
+                container.graphEngine.markThreadStopped(
+                    threadId = snap.threadId,
+                    partialAssistantText = partialText,
+                    partialThinking = partialThink,
                     modelLabel = snap.activeTurnModelLabel.orEmpty()
                 )
-            } else snap.messages
+            }
+            val nextMessages = stoppedState?.messages?.filter { it.role != ChatRole.SYSTEM } ?: run {
+                val trimmed = partialText.trimEnd()
+                val trimmedThink = partialThink.trim()
+                if (trimmed.isNotEmpty() || trimmedThink.isNotEmpty()) {
+                    snap.messages + ChatMessage(
+                        id = "msg-stop-${UUID.randomUUID().toString().take(8)}",
+                        role = ChatRole.ASSISTANT,
+                        content = if (trimmed.isNotEmpty()) "$trimmed\n\n*(stopped)*" else "*(stopped)*",
+                        thinking = trimmedThink,
+                        modelLabel = snap.activeTurnModelLabel.orEmpty()
+                    )
+                } else snap.messages
+            }
+            _uiState.update {
+                it.copy(
+                    messages = nextMessages,
+                    isRunning = false,
+                    pendingApproval = null,
+                    streamingText = "",
+                    streamingThinking = "",
+                    draftingToolName = null,
+                    activeNodeLabel = "STOPPED",
+                    statusBanner = if (partialText.isNotBlank()) "Stopped — partial response preserved" else "Stopped"
+                )
+            }
+            refreshAllState()
         }
-        _uiState.update {
-            it.copy(
-                messages = nextMessages,
-                isRunning = false,
-                pendingApproval = null,
-                streamingText = "",
-                streamingThinking = "",
-                draftingToolName = null,
-                activeNodeLabel = "STOPPED",
-                statusBanner = if (snap.streamingText.isNotBlank()) "Stopped — partial response preserved" else "Stopped"
-            )
-        }
-        refreshAllState()
     }
 
     fun submitApproval(decision: ApprovalDecision) {
         val s = _uiState.value
         val pending = s.pendingApproval ?: return
+        _streamingState.value = StreamingUiState(isRunning = true, activeNodeLabel = "RESUME", activeTurnModelLabel = s.activeTurnModelLabel)
         _uiState.update {
             it.copy(
                 pendingApproval = null,
@@ -1038,7 +1240,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         AgentRuntimeService.startOrUpdate(getApplication(), "Resuming approved action...")
         runJob = viewModelScope.launch {
-            val latestParent = container.graphEngine.getLatestState(pending.threadId)
+            val latestParent = withContext(Dispatchers.IO) { container.graphEngine.getLatestState(pending.threadId) }
             val flow = if (latestParent?.pendingTeamSession != null) {
                 container.multiAgentCoordinator.resumeTeamApproval(
                     parentThreadId = pending.threadId,
@@ -1053,23 +1255,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun resumeThread(record: CheckpointRecord) {
-        val hydrated = container.checkpointStore.getLatestCheckpoint(record.threadId) ?: record
-        val st = hydrated.state
-        _uiState.update {
-            it.copy(
-                threadId = hydrated.threadId,
-                messages = st.messages.filter { m -> m.role != ChatRole.SYSTEM },
-                currentPlan = st.plan,
-                pendingApproval = st.pendingApproval,
-                pendingQuestion = st.pendingQuestion,
-                guardrailWarnings = st.guardrailWarnings,
-                threadSnapshots = st.fileSnapshots.sortedByDescending { snap -> snap.timestampMs },
-                statusBanner = "Restored checkpoint (${st.status.name})"
-            )
-        }
-        if (st.status == GraphRunStatus.RUNNING) {
-            runJob = viewModelScope.launch {
-                collectGraphEvents(container.graphEngine.resumeRun(hydrated.threadId, null, st.policy.ownerActorId))
+        viewModelScope.launch {
+            val hydrated = withContext(Dispatchers.IO) {
+                container.checkpointStore.getLatestCheckpoint(record.threadId) ?: record
+            }
+            val st = hydrated.state
+            _uiState.update {
+                it.copy(
+                    threadId = hydrated.threadId,
+                    messages = st.messages.filter { m -> m.role != ChatRole.SYSTEM },
+                    currentPlan = st.plan,
+                    pendingApproval = st.pendingApproval,
+                    pendingQuestion = st.pendingQuestion,
+                    guardrailWarnings = st.guardrailWarnings,
+                    threadSnapshots = st.fileSnapshots.sortedByDescending { snap -> snap.timestampMs },
+                    statusBanner = "Restored checkpoint (${st.status.name})"
+                )
+            }
+            if (st.status == GraphRunStatus.RUNNING) {
+                _streamingState.value = StreamingUiState(isRunning = true, activeNodeLabel = "RESUME")
+                runJob = viewModelScope.launch {
+                    collectGraphEvents(container.graphEngine.resumeRun(hydrated.threadId, null, st.policy.ownerActorId))
+                }
             }
         }
     }
@@ -1078,32 +1285,40 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         try {
             flow.collect { ev ->
                 when (ev) {
-                    is GraphStreamEvent.NodeEntered -> _uiState.update { it.copy(activeNodeLabel = ev.node.name) }
+                    is GraphStreamEvent.NodeEntered -> {
+                        _streamingState.update { it.copy(activeNodeLabel = ev.node.name) }
+                        _uiState.update { it.copy(activeNodeLabel = ev.node.name) }
+                    }
                     is GraphStreamEvent.PlanUpdated -> _uiState.update { it.copy(currentPlan = ev.plan) }
                     is GraphStreamEvent.AssistantMessage -> {
                         val hasVisibleOrTools = ev.message.content.isNotBlank() ||
                             ev.message.thinking.isNotBlank() ||
                             ev.message.toolCalls.isNotEmpty()
+                        val elapsed = if (runStartMs > 0L) System.currentTimeMillis() - runStartMs else _streamingState.value.thoughtDurationMs
+                        _streamingState.update {
+                            it.copy(streamingText = "", streamingThinking = "", draftingToolName = null, thoughtDurationMs = elapsed)
+                        }
                         _uiState.update {
                             it.copy(
                                 messages = if (hasVisibleOrTools) it.messages + ev.message else it.messages,
                                 streamingText = "",
                                 streamingThinking = "",
                                 draftingToolName = null,
-                                thoughtDurationMs = if (runStartMs > 0L) System.currentTimeMillis() - runStartMs else it.thoughtDurationMs
+                                thoughtDurationMs = elapsed
                             )
                         }
                     }
                     is GraphStreamEvent.ToolMessageRecorded -> {
                         _uiState.update { it.copy(messages = it.messages + ev.message) }
                     }
-                    is GraphStreamEvent.TokenDelta -> _uiState.update {
+                    // Wave 2 Perf: Hot-path token & thinking deltas mutate ONLY _streamingState (zero root MainUiState recomposition!)
+                    is GraphStreamEvent.TokenDelta -> _streamingState.update {
                         it.copy(streamingText = it.streamingText + ev.delta)
                     }
-                    is GraphStreamEvent.ThinkingDelta -> _uiState.update {
+                    is GraphStreamEvent.ThinkingDelta -> _streamingState.update {
                         it.copy(streamingThinking = it.streamingThinking + ev.delta)
                     }
-                    is GraphStreamEvent.ToolCallDrafting -> _uiState.update {
+                    is GraphStreamEvent.ToolCallDrafting -> _streamingState.update {
                         it.copy(draftingToolName = ev.toolName ?: "tool")
                     }
                     is GraphStreamEvent.QuestionAsked -> _uiState.update {
@@ -1111,6 +1326,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     is GraphStreamEvent.ToolStarted -> {
                         AgentRuntimeService.startOrUpdate(getApplication(), "Running ${ev.request.name}...")
+                        _streamingState.update { it.copy(draftingToolName = ev.request.name) }
                         _uiState.update {
                             it.copy(
                                 draftingToolName = ev.request.name,
@@ -1118,19 +1334,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             )
                         }
                     }
-                    is GraphStreamEvent.ToolFinished -> _uiState.update { state ->
-                        val updated = state.toolActivity.map { item ->
-                            if (item.id == ev.result.toolCallId) {
-                                item.copy(
-                                    status = if (ev.result.success) "OK ${ev.result.latencyMs}ms" else "ERR",
-                                    preview = (if (ev.result.success) ev.result.output else ev.result.errorMessage.orEmpty()).take(140)
-                                )
-                            } else item
+                    is GraphStreamEvent.ToolFinished -> {
+                        _streamingState.update { it.copy(draftingToolName = null) }
+                        _uiState.update { state ->
+                            val updated = state.toolActivity.map { item ->
+                                if (item.id == ev.result.toolCallId) {
+                                    item.copy(
+                                        status = if (ev.result.success) "OK ${ev.result.latencyMs}ms" else "ERR",
+                                        preview = (if (ev.result.success) ev.result.output else ev.result.errorMessage.orEmpty()).take(140)
+                                    )
+                                } else item
+                            }
+                            state.copy(toolActivity = updated, draftingToolName = null)
                         }
-                        state.copy(toolActivity = updated, draftingToolName = null)
                     }
                     is GraphStreamEvent.ApprovalRequired -> {
                         AgentRuntimeService.startOrUpdate(getApplication(), "Approval needed: ${ev.approval.toolCall.name}")
+                        _streamingState.update { it.copy(isRunning = false, draftingToolName = null, activeNodeLabel = "HITL_PAUSE") }
                         _uiState.update {
                             it.copy(
                                 pendingApproval = ev.approval,
@@ -1143,7 +1363,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     is GraphStreamEvent.GuardrailWarning -> _uiState.update {
                         it.copy(guardrailWarnings = it.guardrailWarnings + ev.message)
                     }
-                    is GraphStreamEvent.SpanRecorded -> _uiState.update { state ->
+                    is GraphStreamEvent.SpanRecorded -> {
                         val perfText = if (ev.span.name == "agent_llm") {
                             val tps = ev.span.attributes["tokens_per_sec"]?.toDoubleOrNull() ?: 0.0
                             val prefillMs = ev.span.attributes["prefill_ms"]?.toLongOrNull() ?: 0L
@@ -1153,24 +1373,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 if (prefillMs > 0L) add("prefill ${prefillMs}ms")
                                 if (cached > 0) add("cache ${cached}t")
                             }.joinToString(" · ")
-                        } else state.lastPerfSummary
-                        state.copy(
-                            traces = (listOf(ev.span) + state.traces).take(120),
-                            lastPerfSummary = perfText
-                        )
+                        } else _uiState.value.lastPerfSummary
+                        _streamingState.update { it.copy(lastPerfSummary = perfText) }
+                        _uiState.update { state ->
+                            state.copy(
+                                traces = (listOf(ev.span) + state.traces).take(120),
+                                lastPerfSummary = perfText
+                            )
+                        }
                     }
                     is GraphStreamEvent.MultiAgentUpdate -> _uiState.update {
                         it.copy(multiAgentStatus = it.multiAgentStatus + (ev.role to "${ev.status}: ${ev.summary.take(60)}"))
                     }
                     is GraphStreamEvent.RunCompleted -> {
                         AgentRuntimeService.finish(getApplication())
+                        val elapsed = if (runStartMs > 0L) System.currentTimeMillis() - runStartMs else _streamingState.value.thoughtDurationMs
+                        _streamingState.value = StreamingUiState(isRunning = false, activeNodeLabel = "READY", thoughtDurationMs = elapsed, lastPerfSummary = _streamingState.value.lastPerfSummary)
                         _uiState.update {
                             it.copy(
                                 isRunning = false,
                                 streamingText = "",
                                 streamingThinking = "",
                                 draftingToolName = null,
-                                thoughtDurationMs = if (runStartMs > 0L) System.currentTimeMillis() - runStartMs else it.thoughtDurationMs,
+                                thoughtDurationMs = elapsed,
                                 activeNodeLabel = "READY"
                             )
                         }
@@ -1178,6 +1403,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     is GraphStreamEvent.RunFailed -> {
                         AgentRuntimeService.finish(getApplication())
+                        _streamingState.value = StreamingUiState(isRunning = false, activeNodeLabel = "FAILED")
                         _uiState.update {
                             it.copy(
                                 isRunning = false,
@@ -1196,6 +1422,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             throw ce
         } catch (t: Throwable) {
             AgentRuntimeService.finish(getApplication())
+            _streamingState.value = StreamingUiState(isRunning = false, activeNodeLabel = "ERROR")
             _uiState.update {
                 it.copy(
                     isRunning = false,
@@ -1281,36 +1508,47 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun createWorkspaceFile(name: String, content: String) {
-        container.fileAccessManager.resolveLocalFile(name, _uiState.value.policy.allFilesAccessEnabled)
-            .onSuccess { f ->
-                f.parentFile?.mkdirs()
-                f.writeText(content, Charsets.UTF_8)
-                refreshAllState()
-                _uiState.update { it.copy(statusBanner = "Saved ${f.name}") }
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                container.fileAccessManager.resolveLocalFile(name, _uiState.value.policy.allFilesAccessEnabled)
+                    .mapCatching { f ->
+                        f.parentFile?.mkdirs()
+                        f.writeText(content, Charsets.UTF_8)
+                        f.name
+                    }
             }
-            .onFailure { e -> _uiState.update { it.copy(statusBanner = e.message) } }
+            res.onSuccess { savedName ->
+                refreshAllState()
+                _uiState.update { it.copy(statusBanner = "Saved $savedName") }
+            }.onFailure { e -> _uiState.update { it.copy(statusBanner = e.message) } }
+        }
     }
 
     fun ingestWorkspaceFile(entry: UnifiedFileEntry) {
         viewModelScope.launch {
-            container.fileAccessManager.readTextFromSafOrLocal(entry.path, _uiState.value.policy.allFilesAccessEnabled)
-                .onSuccess { text ->
-                    val doc = container.ragEngine.ingestText(entry.name, text, entry.path)
-                    refreshAllState()
-                    _uiState.update { it.copy(statusBanner = "Indexed '${doc.title}' (${doc.chunkCount} chunks)") }
-                }
-                .onFailure { e -> _uiState.update { it.copy(statusBanner = "Ingest error: ${e.message}") } }
+            val res = withContext(Dispatchers.IO) {
+                container.fileAccessManager.readTextFromSafOrLocal(entry.path, _uiState.value.policy.allFilesAccessEnabled)
+                    .mapCatching { text -> container.ragEngine.ingestText(entry.name, text, entry.path) }
+            }
+            res.onSuccess { doc ->
+                refreshAllState()
+                _uiState.update { it.copy(statusBanner = "Indexed '${doc.title}' (${doc.chunkCount} chunks)") }
+            }.onFailure { e -> _uiState.update { it.copy(statusBanner = "Ingest error: ${e.message}") } }
         }
     }
 
     fun searchRag(query: String) {
-        val hits = container.ragEngine.search(query, topK = 6)
-        _uiState.update { it.copy(ragSearchResults = hits) }
+        viewModelScope.launch {
+            val hits = withContext(Dispatchers.IO) { container.ragEngine.search(query, topK = 6) }
+            _uiState.update { it.copy(ragSearchResults = hits) }
+        }
     }
 
     fun deleteRagDoc(docId: String) {
-        container.ragEngine.deleteDocument(docId)
-        refreshAllState()
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { container.ragEngine.deleteDocument(docId) }
+            refreshAllState()
+        }
     }
 
     // --- Models, Free Cloud Hub & Hugging Face ---
@@ -1608,24 +1846,58 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun deleteLocalModel(model: LocalModelInfo) {
-        container.modelHub.deleteInstalledModel(model)
-        refreshAllState()
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { modelsCoordinator.deleteInstalledModel(model) }
+            refreshAllState()
+            _uiState.update { it.copy(statusBanner = "Deleted model '${model.name}'") }
+        }
     }
 
     // --- MCP, Notes, Tasks, Traces & Evals ---
     fun addNote(title: String, content: String) {
-        container.notesTasksStore.upsertNote(NoteRecord("note-${UUID.randomUUID().toString().take(8)}", title, content))
-        refreshAllState()
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                container.notesTasksStore.upsertNote(NoteRecord("note-${UUID.randomUUID().toString().take(8)}", title, content))
+            }
+            refreshAllState()
+        }
+    }
+
+    fun deleteNote(id: String) {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { workspaceLabCoordinator.deleteNote(id) }
+            refreshAllState()
+        }
     }
 
     fun addTask(title: String) {
-        container.notesTasksStore.upsertTask(TaskRecord("task-${UUID.randomUUID().toString().take(8)}", title))
-        refreshAllState()
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                container.notesTasksStore.upsertTask(TaskRecord("task-${UUID.randomUUID().toString().take(8)}", title))
+            }
+            refreshAllState()
+        }
     }
 
     fun completeTask(id: String) {
-        container.notesTasksStore.completeTask(id)
-        refreshAllState()
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { container.notesTasksStore.completeTask(id) }
+            refreshAllState()
+        }
+    }
+
+    fun toggleTaskDone(task: TaskRecord) {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { workspaceLabCoordinator.toggleTaskDone(task) }
+            refreshAllState()
+        }
+    }
+
+    fun deleteTask(id: String) {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { workspaceLabCoordinator.deleteTask(id) }
+            refreshAllState()
+        }
     }
 
     fun addMcpServer(name: String, url: String, authHeader: String = "") {
@@ -1696,8 +1968,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun exportTraces() {
-        val file: File = container.tracingRecorder.exportJsonl(container.tracesDir)
-        _uiState.update { it.copy(statusBanner = "Exported traces to ${file.name}") }
+        viewModelScope.launch {
+            val file: File = withContext(Dispatchers.IO) { container.tracingRecorder.exportJsonl(container.tracesDir) }
+            _uiState.update { it.copy(statusBanner = "Exported traces to ${file.name}") }
+        }
     }
 
     // --- GitHub & Self-Updater ---
@@ -1910,5 +2184,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         }
+    }
+
+    companion object {
+        const val SHORTCUT_NEW_CHAT = "com.localagent.app.SHORTCUT_NEW_CHAT"
+        const val SHORTCUT_VOICE_ASK = "com.localagent.app.SHORTCUT_VOICE_ASK"
+        const val SHORTCUT_QUICK_TERMINAL = "com.localagent.app.SHORTCUT_QUICK_TERMINAL"
     }
 }

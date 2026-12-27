@@ -1,3 +1,9 @@
 <resources>
     <string name="app_name">AI Assistant Local</string>
+    <string name="shortcut_new_chat_short">New Chat</string>
+    <string name="shortcut_new_chat_long">Start a New Chat</string>
+    <string name="shortcut_voice_short">Voice Ask</string>
+    <string name="shortcut_voice_long">Ask with Voice Dictation</string>
+    <string name="shortcut_terminal_short">Terminal</string>
+    <string name="shortcut_terminal_long">Open Quick Terminal</string>
 </resources>

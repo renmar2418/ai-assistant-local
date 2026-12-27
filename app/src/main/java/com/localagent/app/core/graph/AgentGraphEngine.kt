@@ -60,9 +60,12 @@ class AgentGraphEngine(
     private val fileAccessManager: FileAccessManager? = null,
     private val hookEngine: HookEngine? = null,
     private val llmClientForConfigProvider: ((LlmConfig) -> LlmClient)? = null,
-    private val secretHydrator: (LlmConfig) -> LlmConfig = { it }
+    private val secretHydrator: (LlmConfig) -> LlmConfig = { it },
+    private val activePersonaPromptProvider: () -> String = { "" }
 ) {
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+    private val snapshotManager = SnapshotRewindManager(workspaceDir, fileAccessManager, json)
+    private val toolBatcher = ToolExecutionBatcher(toolRegistry, hookEngine)
     private val pendingChildSnapshots = ConcurrentHashMap<String, MutableList<FileRollbackSnapshot>>()
 
     fun getLatestState(threadId: String): AgentGraphState? =
@@ -73,7 +76,7 @@ class AgentGraphEngine(
     fun deleteThread(threadId: String) {
         checkpointStore.deleteThread(threadId)
         pendingChildSnapshots.remove(threadId)
-        runCatching { snapshotDirForThread(threadId)?.deleteRecursively() }
+        snapshotManager.deleteThreadSnapshots(threadId)
     }
 
     /**
@@ -84,31 +87,7 @@ class AgentGraphEngine(
         parentThreadId: String,
         snapshots: List<FileRollbackSnapshot>,
         turnUserMessageId: String = ""
-    ): List<FileRollbackSnapshot> {
-        if (snapshots.isEmpty()) return emptyList()
-        val targetDir = snapshotDirForThread(parentThreadId)
-        val root = workspaceDir ?: fileAccessManager?.workspaceDir
-        return snapshots.map { snap ->
-            var adoptedPath = snap.snapshotFilePath
-            if (snap.previousContent == null && !snap.snapshotFilePath.isNullOrBlank() && targetDir != null) {
-                val srcFile = resolveSnapshotBackupFile(snap.snapshotFilePath)
-                if (srcFile != null && srcFile.exists() && srcFile.isFile) {
-                    runCatching {
-                        targetDir.mkdirs()
-                        val dstFile = File(targetDir, "${snap.id}.bak")
-                        if (srcFile.canonicalFile != dstFile.canonicalFile) {
-                            srcFile.copyTo(dstFile, overwrite = true)
-                        }
-                        adoptedPath = relativizeSnapshotFile(dstFile, root)
-                    }
-                }
-            }
-            snap.copy(
-                snapshotFilePath = adoptedPath,
-                turnUserMessageId = if (turnUserMessageId.isNotBlank()) turnUserMessageId else snap.turnUserMessageId
-            )
-        }
-    }
+    ): List<FileRollbackSnapshot> = snapshotManager.adoptChildSnapshots(parentThreadId, snapshots, turnUserMessageId)
 
     internal fun recordChildFileSnapshots(parentThreadId: String, snapshots: List<FileRollbackSnapshot>) {
         if (snapshots.isEmpty()) return
@@ -149,57 +128,19 @@ class AgentGraphEngine(
             ?: return "Thread '$threadId' not found."
         val snap = state.fileSnapshots.firstOrNull { it.id == snapshotId }
             ?: return "Snapshot '$snapshotId' not found."
-        if (!snap.skippedReason.isNullOrBlank()) {
-            return "Rollback unavailable for '${snap.path}': ${snap.skippedReason}"
-        }
-        val file = resolveSnapshotTargetFile(snap.path, state.policy.allFilesAccessEnabled).getOrNull()
-            ?: return "Unable to resolve file path '${snap.path}'."
-        val currentText = if (file.exists() && file.isFile) {
-            runCatching { file.readText(Charsets.UTF_8) }.getOrDefault("")
-        } else ""
-
-        return if (!snap.existedBefore) {
-            if (!file.exists()) {
-                "No differences: '${snap.path}' is already absent (matches pre-edit state)."
-            } else {
-                UnifiedDiffGenerator.diff(snap.path, currentText, "")
-                    .ifBlank { "Will delete newly created file '${snap.path}'." }
-            }
-        } else {
-            val prev = readSnapshotContent(snap)
-                ?: return "Snapshot backup content is missing for '${snap.path}'."
-            UnifiedDiffGenerator.diff(snap.path, currentText, prev)
-                .ifBlank { "No differences: '${snap.path}' already matches snapshot ${snap.id}." }
-        }
+        return snapshotManager.getDiffPreview(snap, state.policy.allFilesAccessEnabled)
     }
 
     /**
      * Wave 1 Add-On (Granular File Rollback Inspector):
      * Restores a single workspace file from [snapshotId] without rewinding chat messages.
      */
-    fun restoreSingleSnapshot(threadId: String, snapshotId: String): Result<String> = runCatching {
+    fun restoreSingleSnapshot(threadId: String, snapshotId: String): Result<String> {
         val state = checkpointStore.getLatestCheckpoint(threadId)?.state
-            ?: throw IllegalStateException("Thread '$threadId' not found.")
+            ?: return Result.failure(IllegalStateException("Thread '$threadId' not found."))
         val snap = state.fileSnapshots.firstOrNull { it.id == snapshotId }
-            ?: throw IllegalArgumentException("Snapshot '$snapshotId' not found in thread '$threadId'.")
-        if (!snap.skippedReason.isNullOrBlank()) {
-            throw IllegalStateException("Cannot restore '${snap.path}': ${snap.skippedReason}")
-        }
-        val file = resolveSnapshotTargetFile(snap.path, state.policy.allFilesAccessEnabled).getOrThrow()
-        if (snap.existedBefore) {
-            val prev = readSnapshotContent(snap)
-                ?: throw IllegalStateException("Snapshot backup content is missing for '${snap.path}'.")
-            file.parentFile?.mkdirs()
-            file.writeText(prev, Charsets.UTF_8)
-            "Restored '${snap.path}' from snapshot ${snap.id}."
-        } else {
-            if (file.exists()) {
-                if (!file.delete()) throw IllegalStateException("Failed to delete '${snap.path}'.")
-                "Removed '${snap.path}' (did not exist before snapshot ${snap.id})."
-            } else {
-                "'${snap.path}' is already absent (matches pre-edit snapshot ${snap.id})."
-            }
-        }
+            ?: return Result.failure(IllegalArgumentException("Snapshot '$snapshotId' not found in thread '$threadId'."))
+        return snapshotManager.restoreSnapshot(snap, state.policy.allFilesAccessEnabled)
     }
 
     /**
@@ -326,26 +267,11 @@ class AgentGraphEngine(
                     warnings.add("Skipped rollback for '${snap.path}': ${snap.skippedReason}")
                     continue
                 }
-                resolveSnapshotTargetFile(snap.path, state.policy.allFilesAccessEnabled).onSuccess { file ->
-                    runCatching {
-                        if (snap.existedBefore) {
-                            val prev = readSnapshotContent(snap)
-                            if (prev != null) {
-                                file.parentFile?.mkdirs()
-                                file.writeText(prev, Charsets.UTF_8)
-                                restoredFiles.add(snap.path)
-                            } else {
-                                warnings.add("Rollback backup missing for '${snap.path}' (${snap.id})")
-                            }
-                        } else if (!snap.existedBefore && file.exists()) {
-                            if (file.delete()) restoredFiles.add(snap.path)
-                        }
-                    }.onFailure { err ->
+                snapshotManager.restoreSnapshot(snap, state.policy.allFilesAccessEnabled)
+                    .onSuccess { restoredFiles.add(snap.path) }
+                    .onFailure { err ->
                         warnings.add("Failed to restore '${snap.path}': ${err.message ?: "unknown error"}")
                     }
-                }.onFailure { err ->
-                    warnings.add("Cannot resolve '${snap.path}' for rollback: ${err.message ?: "access denied"}")
-                }
             }
         }
 
@@ -658,7 +584,8 @@ class AgentGraphEngine(
                         config = llmConfig,
                         specialistRole = specialistRole,
                         workspaceDir = workspaceDir,
-                        ragBlock = ragPack.block
+                        ragBlock = ragPack.block,
+                        personaPrompt = if (specialistRole == null) activePersonaPromptProvider() else ""
                     )
                     val reqMessages = listOf(ChatMessage("sys-agent", ChatRole.SYSTEM, systemPrompt)) + dedupHistory
                     val effectiveMaxTokens = if (llmConfig.providerType == ModelProviderType.OPENAI_COMPATIBLE) {
@@ -936,64 +863,14 @@ class AgentGraphEngine(
                     val turnUserMsgId = state.messages.lastOrNull { it.role == ChatRole.USER }?.id.orEmpty()
 
                     if (parallelBatch.size >= 2) {
-                        // True concurrent read-only batch execution (`async / awaitAll`)
+                        // True concurrent read-only batch execution via ToolExecutionBatcher
                         parallelBatch.forEach { emit(GraphStreamEvent.ToolStarted(it)) }
-                        data class BatchItemOutcome(
-                            val call: ToolCallRequest,
-                            val idemKey: String,
-                            val rawUnframed: String,
-                            val diagnosticHint: String?,
-                            val result: ToolCallResult
+                        val batchOutcomes = toolBatcher.executeParallelBatch(
+                            batch = parallelBatch,
+                            state = state,
+                            maxToolChars = maxToolChars,
+                            scratchDir = scratchDir
                         )
-                        val batchOutcomes = coroutineScope {
-                            parallelBatch.map { c ->
-                                async {
-                                    val cStart = System.currentTimeMillis()
-                                    val cTool = toolRegistry.get(c.name)
-                                    val cKey = c.idempotencyKey.ifBlank { ToolSchemaParser.computeIdempotencyKey(c.name, c.argumentsJson) }
-                                    if (cTool == null) {
-                                        BatchItemOutcome(
-                                            call = c,
-                                            idemKey = cKey,
-                                            rawUnframed = "",
-                                            diagnosticHint = null,
-                                            result = ToolCallResult(c.id, c.name, false, "", "Tool not found: ${c.name}", idempotencyKey = cKey)
-                                        )
-                                    } else {
-                                        val res = runCatching {
-                                            cTool.execute(c.argumentsJson, ToolExecutionContext(state.threadId, state.policy))
-                                        }.getOrElse { err ->
-                                            if (err is CancellationException) throw err
-                                            com.localagent.app.core.tools.ToolResult(false, "", err.message ?: "Tool exception")
-                                        }
-                                        val truncated = if (res.success) {
-                                            TokenBudgetManager.truncateToolOutputWithSpill(res.output, c.id, maxToolChars, scratchDir)
-                                        } else res.output
-                                        val formatted = if (res.success && res.untrustedContent) {
-                                            GuardrailsEngine.frameUntrustedContent(c.name, truncated)
-                                        } else truncated
-                                        BatchItemOutcome(
-                                            call = c,
-                                            idemKey = cKey,
-                                            rawUnframed = res.output,
-                                            diagnosticHint = res.diagnosticHint,
-                                            result = ToolCallResult(
-                                                toolCallId = c.id,
-                                                toolName = c.name,
-                                                success = res.success,
-                                                output = formatted,
-                                                errorMessage = res.errorMessage,
-                                                untrustedContent = res.untrustedContent,
-                                                containsPrivateData = res.containsPrivateData,
-                                                latencyMs = System.currentTimeMillis() - cStart,
-                                                idempotencyKey = cKey,
-                                                diffPreview = res.diffPreview
-                                            )
-                                        )
-                                    }
-                                }
-                            }.awaitAll()
-                        }
 
                         val newWarnings = state.guardrailWarnings.toMutableList()
                         val newMessages = state.messages.toMutableList()
@@ -1003,36 +880,14 @@ class AgentGraphEngine(
                         var privateTaint = state.privateDataTaint
 
                         for (out in batchOutcomes) {
-                            if (out.result.untrustedContent && out.result.success && out.rawUnframed.isNotBlank()) {
-                                val inj = GuardrailsEngine.detectPromptInjection(out.rawUnframed)
-                                if (inj.detected) {
-                                    val w = "Indirect prompt injection detected inside '${out.call.name}' output (${inj.matchedPatterns.joinToString()})"
-                                    newWarnings.add(w)
-                                    GuardrailsEngine.recordSecurityEvent("INDIRECT_INJECTION", out.call.name, w)
-                                    emit(GraphStreamEvent.GuardrailWarning(w))
-                                }
+                            out.injectionWarning?.let { w ->
+                                newWarnings.add(w)
+                                emit(GraphStreamEvent.GuardrailWarning(w))
                             }
                             emit(GraphStreamEvent.ToolFinished(out.result))
-                            val body = if (out.result.success) {
-                                out.result.output
-                            } else {
-                                val hint = out.diagnosticHint ?: VerifyNode.buildDiagnosticHint(out.call.name, out.result.errorMessage.orEmpty())
-                                "ERROR: ${out.result.errorMessage}\n[Recovery Hint]: $hint"
-                            }
-                            val toolMsg = ChatMessage(
-                                id = "msg-${UUID.randomUUID().toString().take(8)}",
-                                role = ChatRole.TOOL,
-                                content = body,
-                                toolCallId = out.call.id,
-                                toolName = out.call.name,
-                                untrusted = out.result.untrustedContent,
-                                durationMs = out.result.latencyMs,
-                                toolSuccess = out.result.success,
-                                diffPreview = out.result.diffPreview
-                            )
-                            emit(GraphStreamEvent.ToolMessageRecorded(toolMsg))
-                            newMessages.add(toolMsg)
-                            if (out.result.success) completedKeys = completedKeys + out.idemKey
+                            emit(GraphStreamEvent.ToolMessageRecorded(out.toolMessage))
+                            newMessages.add(out.toolMessage)
+                            if (out.result.success) completedKeys = completedKeys + out.idempotencyKey
                             signatures = signatures + "${out.call.name}:${out.call.argumentsJson.trim()}"
                             untrusted = untrusted || out.result.untrustedContent
                             privateTaint = privateTaint || out.result.containsPrivateData
@@ -1041,11 +896,6 @@ class AgentGraphEngine(
                                 if (out.result.success) "OK" else "ERROR",
                                 mapOf("latency_ms" to out.result.latencyMs.toString(), "parallel_batch" to parallelBatch.size.toString())
                             )?.let { emit(GraphStreamEvent.SpanRecorded(it)) }
-                            hookEngine?.recordPostToolUse(
-                                out.call,
-                                out.result.success,
-                                if (out.result.success) out.result.output else out.result.errorMessage.orEmpty()
-                            )
                         }
 
                         val remaining = state.pendingToolCalls.drop(parallelBatch.size)
@@ -1071,111 +921,35 @@ class AgentGraphEngine(
 
                     val call = firstCall
                     emit(GraphStreamEvent.ToolStarted(call))
-                    val tStart = System.currentTimeMillis()
-                    val tool = toolRegistry.get(call.name)
-                    val idemKey = call.idempotencyKey.ifBlank { ToolSchemaParser.computeIdempotencyKey(call.name, call.argumentsJson) }
+                    val preEditSnapshot = snapshotManager.captureBeforeMutation(state.threadId, call, state.policy, turnUserMsgId)
+                    val outcome = toolBatcher.executeSingle(
+                        call = call,
+                        state = state,
+                        maxToolChars = maxToolChars,
+                        scratchDir = scratchDir,
+                        runPostValidation = true
+                    )
+                    val rawResult = outcome.result
+                    val inlinePlanUpdate = outcome.updatedPlan
+                    val askedQuestion = outcome.askedQuestion
+                    val idemKey = outcome.idempotencyKey
 
-                    var inlinePlanUpdate: ExecutionPlan? = null
-                    var askedQuestion: PendingUserQuestion? = null
-                    var toolDiagnosticHint: String? = null
-                    var rawUnframedForGuardrail = ""
-                    val preEditSnapshot = captureFileSnapshotBeforeMutation(state.threadId, call, state.policy, turnUserMsgId)
-
-                    val rawResult = if (tool == null) {
-                        ToolCallResult(call.id, call.name, false, "", "Tool not found: ${call.name}", idempotencyKey = idemKey)
-                    } else {
-                        val res = runCatching {
-                            tool.execute(call.argumentsJson, ToolExecutionContext(state.threadId, state.policy))
-                        }.getOrElse { err ->
-                            if (err is CancellationException) throw err
-                            com.localagent.app.core.tools.ToolResult(false, "", err.message ?: "Tool exception")
-                        }
-                        inlinePlanUpdate = res.updatedPlan
-                        askedQuestion = res.askedQuestion
-                        toolDiagnosticHint = res.diagnosticHint
-                        rawUnframedForGuardrail = res.output
-
-                        val truncatedOut = if (res.success) {
-                            TokenBudgetManager.truncateToolOutputWithSpill(
-                                output = res.output,
-                                toolCallId = call.id,
-                                maxChars = maxToolChars,
-                                scratchDir = scratchDir
-                            )
-                        } else res.output
-
-                        val formattedOut = if (res.success && res.untrustedContent) {
-                            GuardrailsEngine.frameUntrustedContent(call.name, truncatedOut)
-                        } else truncatedOut
-
-                        ToolCallResult(
-                            toolCallId = call.id,
-                            toolName = call.name,
-                            success = res.success,
-                            output = formattedOut,
-                            errorMessage = res.errorMessage,
-                            untrustedContent = res.untrustedContent,
-                            containsPrivateData = res.containsPrivateData,
-                            latencyMs = System.currentTimeMillis() - tStart,
-                            idempotencyKey = idemKey,
-                            diffPreview = res.diffPreview
-                        )
-                    }
-
-                    // Indirect prompt-injection check on RAW UNFRAMED tool output (never on our own </untrusted_data> wrapper!)
                     val newWarnings = state.guardrailWarnings.toMutableList()
-                    if (rawResult.untrustedContent && rawResult.success && rawUnframedForGuardrail.isNotBlank()) {
-                        val inj = GuardrailsEngine.detectPromptInjection(rawUnframedForGuardrail)
-                        if (inj.detected) {
-                            val w = "Indirect prompt injection detected inside '${call.name}' output (${inj.matchedPatterns.joinToString()})"
-                            newWarnings.add(w)
-                            GuardrailsEngine.recordSecurityEvent("INDIRECT_INJECTION", call.name, w)
-                            emit(GraphStreamEvent.GuardrailWarning(w))
-                        }
+                    outcome.injectionWarning?.let { w ->
+                        newWarnings.add(w)
+                        emit(GraphStreamEvent.GuardrailWarning(w))
                     }
-
                     if (inlinePlanUpdate != null) {
                         emit(GraphStreamEvent.PlanUpdated(inlinePlanUpdate))
                     }
-                    hookEngine?.recordPostToolUse(
-                        call,
-                        rawResult.success,
-                        if (rawResult.success) rawResult.output else rawResult.errorMessage.orEmpty()
-                    )
-                    val postValidationIssues = if (rawResult.success) {
-                        hookEngine?.evaluatePostToolValidation(call).orEmpty()
-                    } else emptyList()
-                    if (postValidationIssues.isNotEmpty()) {
-                        val warn = "Post-tool validation failed: ${postValidationIssues.joinToString("; ") { it.message }}"
+                    if (outcome.postValidationIssues.isNotEmpty()) {
+                        val warn = "Post-tool validation failed: ${outcome.postValidationIssues.joinToString("; ") { it.message }}"
                         newWarnings.add(warn)
                         emit(GraphStreamEvent.GuardrailWarning(warn))
                     }
 
                     emit(GraphStreamEvent.ToolFinished(rawResult))
-                    val toolBody = if (rawResult.success) {
-                        if (postValidationIssues.isEmpty()) rawResult.output
-                        else buildString {
-                            appendLine(rawResult.output)
-                            appendLine("[PostTool Hook Validation Warning]:")
-                            postValidationIssues.forEach { appendLine("- [${it.ruleId}] ${it.message}") }
-                            append("Please fix the syntax issue above before finishing.")
-                        }
-                    } else {
-                        val hint = toolDiagnosticHint ?: VerifyNode.buildDiagnosticHint(call.name, rawResult.errorMessage.orEmpty())
-                        "ERROR: ${rawResult.errorMessage}\n[Recovery Hint]: $hint"
-                    }
-                    val toolMsg = ChatMessage(
-                        id = "msg-${UUID.randomUUID().toString().take(8)}",
-                        role = ChatRole.TOOL,
-                        content = toolBody,
-                        toolCallId = call.id,
-                        toolName = call.name,
-                        untrusted = rawResult.untrustedContent,
-                        durationMs = rawResult.latencyMs,
-                        toolSuccess = rawResult.success,
-                        diffPreview = rawResult.diffPreview,
-                        planSnapshot = inlinePlanUpdate
-                    )
+                    val toolMsg = outcome.toolMessage
                     emit(GraphStreamEvent.ToolMessageRecorded(toolMsg))
 
                     val remaining = state.pendingToolCalls.drop(1)
@@ -1342,125 +1116,6 @@ class AgentGraphEngine(
                 PlanStep("s2", "Verify results and synthesize concise response")
             ),
             autoAdvance = true
-        )
-    }
-
-    private fun safeThreadDirName(threadId: String): String =
-        threadId.replace(Regex("[^a-zA-Z0-9._-]"), "_").take(64).ifBlank { "default" }
-
-    private fun snapshotDirForThread(threadId: String): File? {
-        val root = workspaceDir ?: fileAccessManager?.workspaceDir ?: return null
-        return File(root, ".harness/snapshots/${safeThreadDirName(threadId)}")
-    }
-
-    private fun relativizeSnapshotFile(file: File, root: File?): String {
-        if (root == null) return file.absolutePath
-        val rootCanon = runCatching { root.canonicalFile.path }.getOrDefault(root.absolutePath)
-        val fileCanon = runCatching { file.canonicalFile.path }.getOrDefault(file.absolutePath)
-        return if (fileCanon.startsWith(rootCanon + File.separator)) {
-            fileCanon.removePrefix(rootCanon + File.separator).replace('\\', '/')
-        } else {
-            file.absolutePath
-        }
-    }
-
-    private fun resolveSnapshotBackupFile(snapshotFilePath: String): File? {
-        val raw = File(snapshotFilePath)
-        if (raw.isAbsolute) return raw
-        val root = workspaceDir ?: fileAccessManager?.workspaceDir ?: return raw
-        return File(root, snapshotFilePath)
-    }
-
-    private fun readSnapshotContent(snap: FileRollbackSnapshot): String? {
-        if (snap.previousContent != null) return snap.previousContent
-        val sp = snap.snapshotFilePath?.takeIf { it.isNotBlank() } ?: return null
-        val bakFile = resolveSnapshotBackupFile(sp) ?: return null
-        if (!bakFile.exists() || !bakFile.isFile) return null
-        return runCatching { bakFile.readText(Charsets.UTF_8) }.getOrNull()
-    }
-
-    private fun resolveSnapshotTargetFile(path: String, allFilesAccessEnabled: Boolean): Result<File> {
-        val fm = fileAccessManager
-        if (fm != null) return fm.resolveLocalFile(path, allFilesAccessEnabled)
-        val ws = workspaceDir ?: return Result.failure(IllegalStateException("Workspace directory unavailable"))
-        return runCatching {
-            val wsCanon = ws.canonicalFile
-            val candidate = if (File(path).isAbsolute) File(path).canonicalFile else File(wsCanon, path).canonicalFile
-            if (candidate.path == wsCanon.path || candidate.path.startsWith(wsCanon.path + File.separator)) {
-                candidate
-            } else {
-                throw SecurityException("Access denied for snapshot path '$path' outside workspace.")
-            }
-        }
-    }
-
-    private fun captureFileSnapshotBeforeMutation(
-        threadId: String,
-        call: ToolCallRequest,
-        policy: PermissionPolicy,
-        turnUserMessageId: String
-    ): FileRollbackSnapshot? {
-        val fm = fileAccessManager ?: return null
-        if (call.name !in setOf("file_edit", "file_write", "file_delete")) return null
-        val path = runCatching {
-            json.parseToJsonElement(call.argumentsJson).jsonObject["path"]?.jsonPrimitive?.contentOrNull
-        }.getOrNull()?.takeIf { it.isNotBlank() } ?: return null
-
-        val file = fm.resolveLocalFile(path, policy.allFilesAccessEnabled).getOrNull() ?: return null
-        val existed = file.exists() && file.isFile
-        val snapId = "snap-${UUID.randomUUID().toString().take(8)}"
-        val relPath = fm.relativizeIfWorkspace(file)
-
-        if (!existed) {
-            return FileRollbackSnapshot(
-                id = snapId,
-                path = relPath,
-                existedBefore = false,
-                previousContent = null,
-                turnUserMessageId = turnUserMessageId
-            )
-        }
-
-        if (file.length() > MAX_SNAPSHOT_BYTES) {
-            return FileRollbackSnapshot(
-                id = snapId,
-                path = relPath,
-                existedBefore = true,
-                previousContent = null,
-                turnUserMessageId = turnUserMessageId,
-                snapshotFilePath = null,
-                skippedReason = "File exceeds 512 KB rollback snapshot limit"
-            )
-        }
-
-        val content = runCatching { file.readText(Charsets.UTF_8) }.getOrNull()
-            ?: return FileRollbackSnapshot(
-                id = snapId,
-                path = relPath,
-                existedBefore = true,
-                previousContent = null,
-                turnUserMessageId = turnUserMessageId,
-                skippedReason = "Unable to read pre-edit file content"
-            )
-
-        val snapDir = snapshotDirForThread(threadId)
-        val root = workspaceDir ?: fm.workspaceDir
-        val offloadedPath = if (snapDir != null) {
-            runCatching {
-                snapDir.mkdirs()
-                val bakFile = File(snapDir, "$snapId.bak")
-                bakFile.writeText(content, Charsets.UTF_8)
-                relativizeSnapshotFile(bakFile, root)
-            }.getOrNull()
-        } else null
-
-        return FileRollbackSnapshot(
-            id = snapId,
-            path = relPath,
-            existedBefore = true,
-            previousContent = if (offloadedPath != null) null else content,
-            turnUserMessageId = turnUserMessageId,
-            snapshotFilePath = offloadedPath
         )
     }
 

@@ -44,6 +44,10 @@ data class ExtendedColors(
     val hairline: Color,
     val surfaceElevated: Color = Color(0xFF232320),
     val linkAccent: Color = Color(0xFF7AA7FF),
+    val terminalText: Color = StudioPalette.TerminalText,
+    val terminalCommand: Color = StudioPalette.TerminalCommand,
+    val terminalSuccess: Color = StudioPalette.TerminalSuccess,
+    val terminalError: Color = StudioPalette.TerminalError,
     val isOled: Boolean = false
 )
 

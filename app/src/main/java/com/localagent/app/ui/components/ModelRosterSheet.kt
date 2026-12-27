@@ -32,6 +32,11 @@ import com.localagent.app.core.model.ModelProviderType
 import com.localagent.app.ui.AppTab
 import com.localagent.app.ui.MainUiState
 import com.localagent.app.ui.MainViewModel
+import com.localagent.app.ui.designsystem.StudioBorders
+import com.localagent.app.ui.designsystem.StudioRadii
+import com.localagent.app.ui.designsystem.StudioSectionHeader
+import com.localagent.app.ui.designsystem.StudioSheetHeader
+import com.localagent.app.ui.designsystem.StudioSpacing
 import com.localagent.app.ui.theme.LocalAgentColors
 
 /**
@@ -55,20 +60,13 @@ fun AntigravityModelRosterSheet(
     val cs = MaterialTheme.colorScheme
     val ext = LocalAgentColors
     val context = LocalContext.current
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     var sheetQuickKey by remember { mutableStateOf("") }
     var searchQuery by remember { mutableStateOf("") }
     var roleRoutingExpanded by remember { mutableStateOf(state.roleRouting.hasAnyCustomBinding()) }
     var browsingProfileId by remember { mutableStateOf<String?>(null) }
-
-    // Detect an unsaved API key sitting in Android clipboard when opening `[✦ Model ▾]`
-    val clipboardDetected: Pair<String, CloudProviderPreset>? = remember(state.cloudProfiles) {
-        val cm = context.getSystemService(ClipboardManager::class.java)
-        val clip = runCatching { cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()?.trim() }.getOrNull().orEmpty()
-        val preset = CloudProviderCatalog.detectFromApiKey(clip)
-        val alreadySaved = state.cloudProfiles.any { it.apiKey.trim() == clip && clip.isNotBlank() }
-        if (preset != null && !alreadySaved) clip to preset else null
-    }
+    var pendingDeleteProfile by remember { mutableStateOf<Pair<String, String>?>(null) }
 
     val sheetDetected = remember(sheetQuickKey) { CloudProviderCatalog.detectFromApiKey(sheetQuickKey) }
 
@@ -93,86 +91,75 @@ fun AntigravityModelRosterSheet(
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
-        containerColor = cs.surface
+        sheetState = sheetState,
+        containerColor = cs.surface,
+        dragHandle = null
     ) {
-        LazyColumn(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(max = 620.dp)
-                .padding(horizontal = 18.dp),
-            contentPadding = PaddingValues(bottom = 28.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+                .fillMaxHeight(0.88f)
+                .navigationBarsPadding()
         ) {
-            // Header
-            item {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("API Models & Routing", style = MaterialTheme.typography.titleMedium, color = cs.onSurface)
-                        Text(
-                            "${readyProfiles.size} connected key(s) · ${state.selectableModels.size} chatbox model(s)",
-                            fontSize = 11.sp,
-                            color = cs.onSurfaceVariant
-                        )
-                    }
-                    TextButton(
-                        onClick = {
-                            onDismiss()
-                            onNavigateTab(AppTab.MODELS)
-                        },
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
-                    ) {
-                        Text("Advanced", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
-                    }
-                }
-            }
-
-            // Clipboard API Key Auto-Detect Banner (1-Tap Connect!)
-            if (clipboardDetected != null) {
+            StudioSheetHeader(
+                title = "API Models & Routing",
+                subtitle = "${readyProfiles.size} connected key(s) · ${state.selectableModels.size} chatbox model(s)",
+                icon = Icons.Default.AutoAwesome,
+                onDismiss = onDismiss
+            )
+            LazyColumn(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .padding(horizontal = StudioSpacing.lg),
+                contentPadding = PaddingValues(top = StudioSpacing.sm, bottom = StudioSpacing.xl),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
                 item {
-                    val (clipKey, clipPreset) = clipboardDetected
-                    Surface(
-                        color = ext.success.copy(alpha = 0.13f),
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .border(1.dp, ext.success.copy(alpha = 0.5f), RoundedCornerShape(14.dp))
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                        Text(
+                            "Paste any API key or pick a connected model below.",
+                            fontSize = 11.5.sp,
+                            color = cs.onSurfaceVariant,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(
+                            onClick = {
+                                onDismiss()
+                                onNavigateTab(AppTab.MODELS)
+                            },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
                         ) {
-                            Icon(Icons.Default.ContentPaste, contentDescription = null, tint = ext.success, modifier = Modifier.size(18.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text("Detected ${clipPreset.shortName} key in clipboard", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = cs.onSurface)
-                                Text("1-tap connect · unlocks ${clipPreset.suggestedModels.size} models", fontSize = 10.5.sp, color = cs.onSurfaceVariant)
-                            }
-                            Button(
-                                onClick = {
-                                    vm.quickConnectApiKey(clipKey)
-                                },
-                                colors = ButtonDefaults.buttonColors(containerColor = ext.success, contentColor = ext.onSuccess),
-                                shape = RoundedCornerShape(10.dp),
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
-                            ) {
-                                Text("Connect", fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
-                            }
+                            Text("Advanced", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
                         }
                     }
                 }
-            }
 
-            // Paste-Key-Only Quick Connect + 1-Tap "Get Free Key" Browser Grabber
+            // Paste-Key-Only Quick Connect + explicit Paste button (no automatic clipboard snooping toast!) + 1-Tap "Get Free Key"
             item {
                 Surface(
                     color = cs.primaryContainer.copy(alpha = 0.22f),
-                    shape = RoundedCornerShape(14.dp),
+                    shape = RoundedCornerShape(StudioRadii.md),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .border(0.75.dp, cs.primary.copy(alpha = 0.35f), RoundedCornerShape(14.dp))
+                        .border(StudioBorders.hairline, cs.primary.copy(alpha = 0.35f), RoundedCornerShape(StudioRadii.md))
                 ) {
                     Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
-                        Text("Add / Connect API Key (Multi-Key Supported)", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = cs.onSurface)
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                            Text("Add / Connect API Key (Multi-Key Supported)", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = cs.onSurface, modifier = Modifier.weight(1f))
+                            TextButton(
+                                onClick = {
+                                    val cm = context.getSystemService(ClipboardManager::class.java)
+                                    val clip = runCatching { cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()?.trim() }.getOrNull().orEmpty()
+                                    if (clip.isNotBlank()) sheetQuickKey = clip
+                                },
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
+                            ) {
+                                Icon(Icons.Default.ContentPaste, contentDescription = null, modifier = Modifier.size(13.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Paste", fontSize = 11.sp)
+                            }
+                        }
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             OutlinedTextField(
                                 value = sheetQuickKey,
@@ -368,10 +355,10 @@ fun AntigravityModelRosterSheet(
                                         )
                                     }
                                     IconButton(
-                                        onClick = { vm.deleteCloudProfile(effId) },
-                                        modifier = Modifier.size(26.dp)
+                                        onClick = { pendingDeleteProfile = effId to prof.friendlyAccountName(preset) },
+                                        modifier = Modifier.size(36.dp)
                                     ) {
-                                        Icon(Icons.Default.DeleteOutline, contentDescription = "Remove key", tint = cs.onSurfaceVariant, modifier = Modifier.size(16.dp))
+                                        Icon(Icons.Default.DeleteOutline, contentDescription = "Remove key", tint = cs.onSurfaceVariant, modifier = Modifier.size(18.dp))
                                     }
                                 }
 
@@ -559,7 +546,28 @@ fun AntigravityModelRosterSheet(
                     }
                 }
             }
+            }
         }
+    }
+
+    pendingDeleteProfile?.let { (delId, delLabel) ->
+        AlertDialog(
+            onDismissRequest = { pendingDeleteProfile = null },
+            title = { Text("Remove API Key?") },
+            text = { Text("Remove saved API key profile \"$delLabel\"? You can reconnect it anytime.", fontSize = 13.sp) },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        vm.deleteCloudProfile(delId)
+                        pendingDeleteProfile = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = ext.danger, contentColor = cs.onError)
+                ) { Text("Remove") }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteProfile = null }) { Text("Cancel") }
+            }
+        )
     }
 }
 

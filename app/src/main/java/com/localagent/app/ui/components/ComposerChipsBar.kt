@@ -7,6 +7,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
@@ -27,6 +28,9 @@ import com.localagent.app.core.model.ModelProviderType
 import com.localagent.app.core.model.RagDocumentRecord
 import com.localagent.app.core.skills.HarnessSkill
 import com.localagent.app.core.tools.UnifiedFileEntry
+import com.localagent.app.ui.designsystem.StudioBorders
+import com.localagent.app.ui.designsystem.StudioRadii
+import com.localagent.app.ui.designsystem.StudioSpacing
 import com.localagent.app.ui.theme.LocalAgentColors
 
 /**
@@ -123,15 +127,15 @@ private fun RemovableChipPill(
 ) {
     Surface(
         color = bg,
-        shape = RoundedCornerShape(14.dp),
+        shape = RoundedCornerShape(StudioRadii.md),
         modifier = Modifier
-            .height(28.dp)
-            .border(0.75.dp, tint.copy(alpha = 0.45f), RoundedCornerShape(14.dp))
+            .height(32.dp)
+            .border(StudioBorders.hairline, tint.copy(alpha = 0.45f), RoundedCornerShape(StudioRadii.md))
     ) {
         Row(
-            modifier = Modifier.padding(start = 8.dp, end = 6.dp),
+            modifier = Modifier.padding(start = StudioSpacing.sm, end = 2.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp)
+            horizontalArrangement = Arrangement.spacedBy(StudioSpacing.xs)
         ) {
             Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(13.dp))
             Text(
@@ -142,14 +146,19 @@ private fun RemovableChipPill(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
-            Icon(
-                Icons.Default.Close,
-                contentDescription = "Remove $label",
-                tint = tint.copy(alpha = 0.8f),
+            Box(
                 modifier = Modifier
-                    .size(14.dp)
-                    .clickable { onRemove() }
-            )
+                    .size(28.dp)
+                    .clickable { onRemove() },
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    Icons.Default.Close,
+                    contentDescription = "Remove $label",
+                    tint = tint.copy(alpha = 0.85f),
+                    modifier = Modifier.size(15.dp)
+                )
+            }
         }
     }
 }
@@ -206,13 +215,19 @@ fun MentionAutocompletePalette(
 
     Surface(
         color = cs.surface,
-        shape = RoundedCornerShape(16.dp),
+        shape = RoundedCornerShape(StudioRadii.card),
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 4.dp)
-            .border(1.dp, cs.primary.copy(alpha = 0.35f), RoundedCornerShape(16.dp))
+            .padding(horizontal = StudioSpacing.md, vertical = StudioSpacing.xs)
+            .border(StudioBorders.subtle, cs.primary.copy(alpha = 0.35f), RoundedCornerShape(StudioRadii.card))
     ) {
-        Column(modifier = Modifier.padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Column(
+            modifier = Modifier
+                .heightIn(max = 310.dp)
+                .verticalScroll(rememberScrollState())
+                .padding(vertical = StudioSpacing.sm),
+            verticalArrangement = Arrangement.spacedBy(StudioSpacing.xs)
+        ) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()

@@ -20,9 +20,16 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.localagent.app.ui.MainUiState
 import com.localagent.app.ui.MainViewModel
+import com.localagent.app.ui.designsystem.StudioBorders
 import com.localagent.app.ui.designsystem.StudioCard
+import com.localagent.app.ui.designsystem.StudioRadii
+import com.localagent.app.ui.designsystem.StudioSectionHeader
+import com.localagent.app.ui.designsystem.StudioSpacing
 import com.localagent.app.ui.theme.LocalAgentColors
 
 @Composable
@@ -30,10 +37,22 @@ fun FilesRagScreen(state: MainUiState, vm: MainViewModel) {
     val cs = MaterialTheme.colorScheme
     val ext = LocalAgentColors
     val ctx = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     var ragQuery by remember { mutableStateOf("") }
     var showCreateFile by remember { mutableStateOf(false) }
     var newFileName by remember { mutableStateOf("notes.md") }
     var newFileBody by remember { mutableStateOf("") }
+
+    // Refresh All Files Access & SAF permissions automatically when returning from Android Settings
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                vm.refreshAllState()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     val safLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) vm.addSafFolder(uri)
@@ -41,7 +60,7 @@ fun FilesRagScreen(state: MainUiState, vm: MainViewModel) {
 
     LazyColumn(
         modifier = Modifier.fillMaxSize().background(cs.background),
-        contentPadding = PaddingValues(14.dp),
+        contentPadding = PaddingValues(StudioSpacing.lg),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         item {
@@ -52,20 +71,20 @@ fun FilesRagScreen(state: MainUiState, vm: MainViewModel) {
         // Permissions Card
         item {
             StudioCard {
-                Text("Storage Permissions", style = MaterialTheme.typography.titleMedium, color = cs.primary)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                StudioSectionHeader(title = "Storage Permissions")
+                Row(horizontalArrangement = Arrangement.spacedBy(StudioSpacing.sm)) {
                     Button(
                         onClick = { safLauncher.launch(null) },
-                        shape = RoundedCornerShape(12.dp),
+                        shape = RoundedCornerShape(StudioRadii.md),
                         modifier = Modifier.weight(1f)
                     ) {
                         Icon(Icons.Default.CreateNewFolder, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
+                        Spacer(Modifier.width(StudioSpacing.xs))
                         Text("Grant SAF Folder", fontSize = 12.sp)
                     }
-                    OutlinedButton(onClick = { showCreateFile = true }, shape = RoundedCornerShape(12.dp), modifier = Modifier.weight(1f)) {
+                    OutlinedButton(onClick = { showCreateFile = true }, shape = RoundedCornerShape(StudioRadii.md), modifier = Modifier.weight(1f)) {
                         Icon(Icons.AutoMirrored.Filled.NoteAdd, contentDescription = null, tint = ext.success, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
+                        Spacer(Modifier.width(StudioSpacing.xs))
                         Text("New File", color = ext.success, fontSize = 12.sp)
                     }
                 }
@@ -73,11 +92,11 @@ fun FilesRagScreen(state: MainUiState, vm: MainViewModel) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text("All Files Access (Optional)", fontSize = 13.sp, color = cs.onSurface, fontWeight = FontWeight.Medium)
                         Text(
-                                if (state.allFilesPermissionGranted) "OS permission granted" else "Not granted — tap switch to open Settings",
-                                fontSize = 11.sp,
-                                color = if (state.allFilesPermissionGranted) ext.success else ext.warning
-                            )
-                        }
+                            if (state.allFilesPermissionGranted) "OS permission granted" else "Not granted — tap switch to open Settings",
+                            fontSize = 11.sp,
+                            color = if (state.allFilesPermissionGranted) ext.success else ext.warning
+                        )
+                    }
                     Switch(
                         checked = state.policy.allFilesAccessEnabled && state.allFilesPermissionGranted,
                         onCheckedChange = { enabled ->
@@ -94,16 +113,16 @@ fun FilesRagScreen(state: MainUiState, vm: MainViewModel) {
 
         // Granted SAF folders
         if (state.safGrants.isNotEmpty()) {
-            item { Text("Authorized SAF Folders", style = MaterialTheme.typography.titleMedium, color = cs.onBackground) }
+            item { StudioSectionHeader(title = "Authorized SAF Folders (${state.safGrants.size})") }
             items(state.safGrants, key = { it.uriString }) { grant ->
                 Surface(
                     color = cs.surface,
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.fillMaxWidth().border(0.75.dp, ext.hairline, RoundedCornerShape(12.dp))
+                    shape = RoundedCornerShape(StudioRadii.md),
+                    modifier = Modifier.fillMaxWidth().border(StudioBorders.hairline, ext.hairline, RoundedCornerShape(StudioRadii.md))
                 ) {
                     Row(modifier = Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
                         Icon(Icons.Default.FolderShared, contentDescription = null, tint = ext.success)
-                        Spacer(Modifier.width(8.dp))
+                        Spacer(Modifier.width(StudioSpacing.sm))
                         Text(grant.displayName, modifier = Modifier.weight(1f), fontSize = 13.sp, color = cs.onSurface)
                         IconButton(onClick = { vm.removeSafFolder(grant.uriString) }) {
                             Icon(Icons.Default.Close, contentDescription = "Revoke", tint = cs.onSurfaceVariant, modifier = Modifier.size(18.dp))
@@ -113,13 +132,13 @@ fun FilesRagScreen(state: MainUiState, vm: MainViewModel) {
             }
         }
 
-        // Workspace Files
-        item { Text("Workspace Files (${state.workspaceEntries.size})", style = MaterialTheme.typography.titleMedium, color = cs.onBackground) }
-        items(state.workspaceEntries) { entry ->
+        // Workspace Files (keyed LazyColumn)
+        item { StudioSectionHeader(title = "Workspace Files (${state.workspaceEntries.size})") }
+        items(state.workspaceEntries, key = { "${it.source}:${it.path}" }) { entry ->
             Surface(
                 color = cs.surface,
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.fillMaxWidth().border(0.75.dp, ext.hairline, RoundedCornerShape(12.dp))
+                shape = RoundedCornerShape(StudioRadii.md),
+                modifier = Modifier.fillMaxWidth().border(StudioBorders.hairline, ext.hairline, RoundedCornerShape(StudioRadii.md))
             ) {
                 Row(modifier = Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
                     Icon(
@@ -127,7 +146,7 @@ fun FilesRagScreen(state: MainUiState, vm: MainViewModel) {
                         contentDescription = null,
                         tint = if (entry.isDirectory) ext.warning else cs.primary
                     )
-                    Spacer(Modifier.width(8.dp))
+                    Spacer(Modifier.width(StudioSpacing.sm))
                     Column(modifier = Modifier.weight(1f)) {
                         Text(entry.name, fontSize = 13.sp, color = cs.onSurface)
                         Text("${entry.source} · ${if (entry.isDirectory) "dir" else "${entry.sizeBytes}B"}", fontSize = 11.sp, color = cs.onSurfaceVariant)
@@ -143,24 +162,28 @@ fun FilesRagScreen(state: MainUiState, vm: MainViewModel) {
 
         // Local RAG Knowledge Base & Hybrid Search
         item {
-            Spacer(Modifier.height(4.dp))
-            Text("Local RAG Knowledge Base (${state.ragDocs.size} docs)", style = MaterialTheme.typography.titleMedium, color = cs.tertiary)
-            Row(modifier = Modifier.fillMaxWidth().padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Spacer(Modifier.height(StudioSpacing.xs))
+            StudioSectionHeader(title = "Local RAG Knowledge Base (${state.ragDocs.size} docs)")
+            Row(modifier = Modifier.fillMaxWidth().padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(StudioSpacing.sm)) {
                 OutlinedTextField(
                     value = ragQuery,
                     onValueChange = { ragQuery = it },
                     modifier = Modifier.weight(1f),
                     singleLine = true,
-                    shape = RoundedCornerShape(12.dp),
+                    shape = RoundedCornerShape(StudioRadii.md),
                     placeholder = { Text("Test hybrid BM25 + vector search...", fontSize = 12.sp) }
                 )
-                Button(onClick = { vm.searchRag(ragQuery) }, shape = RoundedCornerShape(12.dp)) { Text("Search", fontSize = 12.sp) }
+                Button(onClick = { vm.searchRag(ragQuery) }, shape = RoundedCornerShape(StudioRadii.md)) { Text("Search", fontSize = 12.sp) }
             }
         }
 
         items(state.ragSearchResults, key = { it.chunkId }) { hit ->
-            Surface(color = cs.surface, shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth().border(1.dp, cs.tertiary.copy(alpha = 0.45f), RoundedCornerShape(12.dp))) {
-                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Surface(
+                color = cs.surface,
+                shape = RoundedCornerShape(StudioRadii.md),
+                modifier = Modifier.fillMaxWidth().border(StudioBorders.subtle, cs.tertiary.copy(alpha = 0.45f), RoundedCornerShape(StudioRadii.md))
+            ) {
+                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(StudioSpacing.xs)) {
                     Text("${hit.docTitle} · RRF=${"%.4f".format(hit.rrfScore)} · Cos=${"%.2f".format(hit.cosineScore)}", fontSize = 11.sp, color = cs.tertiary, fontWeight = FontWeight.Bold)
                     Text(hit.content, fontSize = 12.sp, color = cs.onSurface, maxLines = 4)
                 }
@@ -168,10 +191,14 @@ fun FilesRagScreen(state: MainUiState, vm: MainViewModel) {
         }
 
         items(state.ragDocs, key = { it.docId }) { doc ->
-            Surface(color = cs.surface, shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth().border(0.75.dp, ext.hairline, RoundedCornerShape(12.dp))) {
+            Surface(
+                color = cs.surface,
+                shape = RoundedCornerShape(StudioRadii.md),
+                modifier = Modifier.fillMaxWidth().border(StudioBorders.hairline, ext.hairline, RoundedCornerShape(StudioRadii.md))
+            ) {
                 Row(modifier = Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
                     Icon(Icons.AutoMirrored.Filled.MenuBook, contentDescription = null, tint = cs.tertiary, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(8.dp))
+                    Spacer(Modifier.width(StudioSpacing.sm))
                     Column(modifier = Modifier.weight(1f)) {
                         Text(doc.title, fontSize = 13.sp, color = cs.onSurface)
                         Text("${doc.chunkCount} chunks · ${doc.sourceUri}", fontSize = 11.sp, color = cs.onSurfaceVariant, maxLines = 1)
@@ -189,9 +216,9 @@ fun FilesRagScreen(state: MainUiState, vm: MainViewModel) {
             onDismissRequest = { showCreateFile = false },
             title = { Text("Create Workspace File") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(value = newFileName, onValueChange = { newFileName = it }, label = { Text("Filename") })
-                    OutlinedTextField(value = newFileBody, onValueChange = { newFileBody = it }, label = { Text("Content") }, minLines = 3)
+                Column(verticalArrangement = Arrangement.spacedBy(StudioSpacing.sm)) {
+                    OutlinedTextField(value = newFileName, onValueChange = { newFileName = it }, label = { Text("Filename") }, shape = RoundedCornerShape(StudioRadii.md))
+                    OutlinedTextField(value = newFileBody, onValueChange = { newFileBody = it }, label = { Text("Content") }, minLines = 3, shape = RoundedCornerShape(StudioRadii.md))
                 }
             },
             confirmButton = {

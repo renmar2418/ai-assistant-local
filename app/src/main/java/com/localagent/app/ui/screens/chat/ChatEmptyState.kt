@@ -28,6 +28,7 @@ import com.localagent.app.core.llm.ComposerContextPin
 import com.localagent.app.core.llm.ContextPinType
 import com.localagent.app.core.llm.SelectableModelTarget
 import com.localagent.app.core.skills.HarnessSkill
+import com.localagent.app.core.skills.StudioPersona
 import com.localagent.app.ui.components.InChatOverlayTool
 import com.localagent.app.ui.designsystem.StudioBorders
 import com.localagent.app.ui.designsystem.StudioRadii
@@ -51,6 +52,9 @@ fun ChatEmptyState(
     modeLabel: String,
     availableSkills: List<HarnessSkill> = emptyList(),
     selectableModels: List<SelectableModelTarget> = emptyList(),
+    availablePersonas: List<StudioPersona> = emptyList(),
+    activePersonaId: String = "default",
+    onSelectPersona: (String) -> Unit = {},
     onPromptPick: (String) -> Unit,
     onInsertSkill: (HarnessSkill) -> Unit = {},
     onInsertModel: (SelectableModelTarget) -> Unit = {},
@@ -109,6 +113,28 @@ fun ChatEmptyState(
             StudioQuickToolPill(Icons.Default.Public, "Browser") { onOpenToolOverlay(InChatOverlayTool.BROWSER) }
             StudioQuickToolPill(Icons.Default.Terminal, "CLI") { onOpenToolOverlay(InChatOverlayTool.TERMINAL) }
             StudioQuickToolPill(Icons.Default.Folder, "Files") { onOpenToolOverlay(InChatOverlayTool.FILES) }
+        }
+
+        // Studio Personas Strip (Wave 2 Add-On Pack 3)
+        if (availablePersonas.size > 1) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                availablePersonas.forEach { persona ->
+                    val selected = persona.id.equals(activePersonaId, ignoreCase = true)
+                    FilterChip(
+                        selected = selected,
+                        onClick = { onSelectPersona(persona.id) },
+                        label = { Text(persona.name, fontSize = 11.5.sp) },
+                        leadingIcon = if (selected) {
+                            { Icon(Icons.Default.Person, contentDescription = null, modifier = Modifier.size(14.dp)) }
+                        } else null
+                    )
+                }
+            }
         }
 
         // 2x2 Editorial Starter Intent Cards

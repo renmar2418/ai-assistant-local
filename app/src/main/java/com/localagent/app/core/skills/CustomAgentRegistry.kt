@@ -21,8 +21,18 @@ class CustomAgentRegistry(private val workspaceDir: File) {
     val harnessAgentsDir: File = File(workspaceDir, ".harness/agents")
     val claudeAgentsDir: File = File(workspaceDir, ".claude/agents")
 
+    @Volatile
+    private var cachedSignature: String? = null
+
+    @Volatile
+    private var cachedAgents: List<CustomAgentSpec> = emptyList()
+
     init {
         seedStarterAgentsIfMissing()
+    }
+
+    fun invalidateCache() {
+        cachedSignature = null
     }
 
     fun seedStarterAgentsIfMissing() {
@@ -38,6 +48,10 @@ class CustomAgentRegistry(private val workspaceDir: File) {
     }
 
     fun listAgents(): List<CustomAgentSpec> {
+        val sig = PersonaEngine.computeDirSignature(claudeAgentsDir, harnessAgentsDir)
+        if (cachedSignature == sig && cachedAgents.isNotEmpty()) {
+            return cachedAgents
+        }
         val byName = LinkedHashMap<String, CustomAgentSpec>()
         // Load `.claude/agents/` first, then `.harness/agents/` so `.harness/` takes precedence on duplicate names
         val dirs = listOf(
@@ -54,7 +68,10 @@ class CustomAgentRegistry(private val workspaceDir: File) {
                     }
                 }
         }
-        return byName.values.sortedBy { it.name.lowercase() }
+        val sorted = byName.values.sortedBy { it.name.lowercase() }
+        cachedSignature = sig
+        cachedAgents = sorted
+        return sorted
     }
 
     fun findByName(name: String): CustomAgentSpec? {

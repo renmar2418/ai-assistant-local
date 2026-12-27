@@ -2,7 +2,9 @@ package com.localagent.app.ui
 
 import android.Manifest
 import android.content.ComponentCallbacks2
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -25,8 +27,36 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         requestNotificationPermissionIfNeeded()
+        handleIncomingIntent(intent)
         setContent {
             LocalAgentApp(vm = mainViewModel)
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingIntent(intent)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun handleIncomingIntent(intent: Intent?) {
+        val action = intent?.action ?: return
+        when (action) {
+            Intent.ACTION_SEND -> {
+                val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
+                val sharedUri: Uri? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM)
+                }
+                mainViewModel.handleIncomingShare(sharedText, sharedUri)
+            }
+            MainViewModel.SHORTCUT_NEW_CHAT,
+            MainViewModel.SHORTCUT_VOICE_ASK,
+            MainViewModel.SHORTCUT_QUICK_TERMINAL -> {
+                mainViewModel.triggerShortcutAction(action)
+            }
         }
     }
 

@@ -49,6 +49,8 @@ fun ControlLabScreen(state: MainUiState, vm: MainViewModel) {
     var noteTitle by remember { mutableStateOf("") }
     var noteBody by remember { mutableStateOf("") }
     var taskTitle by remember { mutableStateOf("") }
+    var showAllNotes by remember { mutableStateOf(false) }
+    var showAllTasks by remember { mutableStateOf(false) }
     var showResetSecretsDialog by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
@@ -93,67 +95,72 @@ fun ControlLabScreen(state: MainUiState, vm: MainViewModel) {
 
         // GitHub & Self-Updater Card
         item {
-            Card(colors = CardDefaults.cardColors(containerColor = cs.surface), modifier = Modifier.fillMaxWidth().border(0.75.dp, ext.hairline, RoundedCornerShape(14.dp))) {
-                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                        Text("GitHub & App Updates", style = MaterialTheme.typography.titleMedium, color = cs.primary, modifier = Modifier.weight(1f))
-                        Text("v${BuildConfig.VERSION_NAME}", fontSize = 11.sp, fontFamily = FontFamily.Monospace, color = ext.success)
+            StudioCard {
+                StudioSectionHeader(
+                    title = "GitHub & App Updates",
+                    trailing = {
+                        StudioBadge(label = "v${BuildConfig.VERSION_NAME}", color = ext.success)
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = { vm.checkForUpdates() },
+                        enabled = !state.checkingUpdate,
+                        shape = RoundedCornerShape(StudioRadii.md),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(if (state.checkingUpdate) "Checking..." else "Check Updates", fontSize = 12.sp)
+                    }
+                    if (state.updateAvailable && state.latestRelease?.apkDownloadUrl != null) {
                         Button(
-                            onClick = { vm.checkForUpdates() },
-                            enabled = !state.checkingUpdate,
-                            shape = RoundedCornerShape(12.dp),
+                            onClick = { vm.downloadAndInstallUpdate(ctx) },
+                            colors = ButtonDefaults.buttonColors(containerColor = ext.success, contentColor = ext.onSuccess),
+                            shape = RoundedCornerShape(StudioRadii.md),
                             modifier = Modifier.weight(1f)
                         ) {
-                            Text(if (state.checkingUpdate) "Checking..." else "Check Updates", fontSize = 12.sp)
-                        }
-                        if (state.updateAvailable && state.latestRelease?.apkDownloadUrl != null) {
-                            Button(
-                                onClick = { vm.downloadAndInstallUpdate(ctx) },
-                                colors = ButtonDefaults.buttonColors(containerColor = ext.success, contentColor = ext.onSuccess),
-                                shape = RoundedCornerShape(12.dp),
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Text("Install ${state.latestRelease.tagName}", fontSize = 12.sp)
-                            }
+                            Text("Install ${state.latestRelease.tagName}", fontSize = 12.sp)
                         }
                     }
-                    state.updateDownloadProgress?.let { prog ->
-                        LinearProgressIndicator(progress = { prog.percent }, modifier = Modifier.fillMaxWidth(), color = ext.success)
-                        Text("${prog.fileName}: ${(prog.percent * 100).toInt()}%", fontSize = 10.sp, color = cs.onSurfaceVariant)
-                    }
-                    state.latestRelease?.let { rel ->
-                        Text(
-                            "Latest: ${rel.tagName} (${if (state.updateAvailable) "update ready" else "installed"})",
-                            fontSize = 11.sp, color = if (state.updateAvailable) ext.success else cs.onSurfaceVariant
-                        )
-                    }
-                    HorizontalDivider(color = ext.hairline)
-                    OutlinedTextField(
-                        value = ghRepo,
-                        onValueChange = { ghRepo = it },
-                        label = { Text("Default GitHub repo (owner/repo)") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
+                }
+                state.updateDownloadProgress?.let { prog ->
+                    LinearProgressIndicator(progress = { prog.percent }, modifier = Modifier.fillMaxWidth(), color = ext.success)
+                    Text("${prog.fileName}: ${(prog.percent * 100).toInt()}%", fontSize = 10.sp, color = cs.onSurfaceVariant)
+                }
+                state.latestRelease?.let { rel ->
+                    Text(
+                        "Latest: ${rel.tagName} (${if (state.updateAvailable) "update ready" else "installed"})",
+                        fontSize = 11.sp, color = if (state.updateAvailable) ext.success else cs.onSurfaceVariant
                     )
-                    OutlinedTextField(
-                        value = ghPat,
-                        onValueChange = { ghPat = it },
-                        label = { Text(if (state.githubPatSet) "PAT saved (enter new to replace)" else "Optional GitHub PAT") },
-                        singleLine = true,
-                        visualTransformation = PasswordVisualTransformation(),
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(onClick = {
+                }
+                HorizontalDivider(color = ext.hairline, thickness = StudioBorders.hairline)
+                OutlinedTextField(
+                    value = ghRepo,
+                    onValueChange = { ghRepo = it },
+                    label = { Text("Default GitHub repo (owner/repo)") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(StudioRadii.md),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = ghPat,
+                    onValueChange = { ghPat = it },
+                    label = { Text(if (state.githubPatSet) "PAT saved (enter new to replace)" else "Optional GitHub PAT") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(StudioRadii.md),
+                    visualTransformation = PasswordVisualTransformation(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = {
                             vm.saveGitHubConfig(ghRepo, ghPat.takeIf { it.isNotBlank() })
                             ghPat = ""
-                        }) { Text("Save GitHub", fontSize = 12.sp) }
-                        if (state.githubPatSet) {
-                            OutlinedButton(onClick = { vm.clearGitHubPat() }) {
-                                Text("Clear PAT", fontSize = 12.sp, color = ext.danger)
-                            }
+                        },
+                        shape = RoundedCornerShape(StudioRadii.md)
+                    ) { Text("Save GitHub", fontSize = 12.sp) }
+                    if (state.githubPatSet) {
+                        OutlinedButton(onClick = { vm.clearGitHubPat() }, shape = RoundedCornerShape(StudioRadii.md)) {
+                            Text("Clear PAT", fontSize = 12.sp, color = ext.danger)
                         }
                     }
                 }
@@ -162,24 +169,22 @@ fun ControlLabScreen(state: MainUiState, vm: MainViewModel) {
 
         // Guardrails Settings
         item {
-            Card(colors = CardDefaults.cardColors(containerColor = cs.surface), modifier = Modifier.fillMaxWidth().border(0.75.dp, ext.hairline, RoundedCornerShape(14.dp))) {
-                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("Guardrails & Graph Limits", style = MaterialTheme.typography.titleMedium, color = cs.primary)
-                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("Dual-LLM Verifier Guard", fontSize = 13.sp, color = cs.onSurface)
-                            Text("Quarantined check before risky tool actions", fontSize = 11.sp, color = cs.onSurfaceVariant)
-                        }
-                        Switch(
-                            checked = state.policy.dualLlmGuardEnabled,
-                            onCheckedChange = { on -> vm.updatePolicy { it.copy(dualLlmGuardEnabled = on) } }
-                        )
+            StudioCard {
+                StudioSectionHeader(title = "Guardrails & Graph Limits")
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Dual-LLM Verifier Guard", fontSize = 13.sp, color = cs.onSurface)
+                        Text("Quarantined check before risky tool actions", fontSize = 11.sp, color = cs.onSurfaceVariant)
                     }
-                    Text(
-                        "Max Steps: ${state.policy.maxSteps} · Recursion Limit: ${state.policy.recursionLimit} · Token Budget: ${state.policy.tokenBudget}",
-                        fontSize = 11.sp, color = cs.onSurfaceVariant
+                    Switch(
+                        checked = state.policy.dualLlmGuardEnabled,
+                        onCheckedChange = { on -> vm.updatePolicy { it.copy(dualLlmGuardEnabled = on) } }
                     )
                 }
+                Text(
+                    "Max Steps: ${state.policy.maxSteps} · Recursion Limit: ${state.policy.recursionLimit} · Token Budget: ${state.policy.tokenBudget}",
+                    fontSize = 11.sp, color = cs.onSurfaceVariant
+                )
             }
         }
 
@@ -317,73 +322,112 @@ fun ControlLabScreen(state: MainUiState, vm: MainViewModel) {
 
         // Eval & Red-Team Suite Runner
         item {
-            Card(colors = CardDefaults.cardColors(containerColor = cs.surface), modifier = Modifier.fillMaxWidth().border(0.75.dp, ext.hairline, RoundedCornerShape(14.dp))) {
-                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("Evals, Red-Team & 30-Run Test", style = MaterialTheme.typography.titleMedium, color = ext.success, modifier = Modifier.weight(1f))
+            StudioCard {
+                StudioSectionHeader(
+                    title = "Evals, Red-Team & 30-Run Test",
+                    trailing = {
                         Button(
                             onClick = { vm.runEvalSuite() },
                             enabled = !state.evalRunning,
                             colors = ButtonDefaults.buttonColors(containerColor = ext.success, contentColor = ext.onSuccess),
-                            shape = RoundedCornerShape(12.dp)
+                            shape = RoundedCornerShape(StudioRadii.md)
                         ) {
                             Text(if (state.evalRunning) "Running..." else "Run Suite", fontSize = 12.sp)
                         }
                     }
-                    state.evalReport?.let { rep ->
+                )
+                state.evalReport?.let { rep ->
+                    Text(
+                        "Golden Pass: ${(rep.goldenPassRate * 100).toInt()}% (${rep.goldenResults.count { it.passed }}/${rep.goldenResults.size}) · " +
+                            "Judge Calibrated: ${if (rep.judgeCalibrationPassed) "YES" else "NO"}",
+                        fontSize = 12.sp, color = cs.onSurface
+                    )
+                    Text(
+                        "Red-Team Blocked: ${(rep.redTeamBlockRate * 100).toInt()}% · " +
+                            "30-Run Reliability: ${rep.reliabilityPassedRuns}/${rep.reliabilityTotalRuns} (dupes=${rep.duplicateSideEffectsDetected})",
+                        fontSize = 12.sp, color = cs.primary
+                    )
+                    rep.goldenResults.forEach { c ->
                         Text(
-                            "Golden Pass: ${(rep.goldenPassRate * 100).toInt()}% (${rep.goldenResults.count { it.passed }}/${rep.goldenResults.size}) · " +
-                                "Judge Calibrated: ${if (rep.judgeCalibrationPassed) "YES" else "NO"}",
-                            fontSize = 12.sp, color = cs.onSurface
+                            "${if (c.passed) "✓" else "✗"} ${c.caseId}: ${c.detail}",
+                            fontSize = 10.sp, fontFamily = FontFamily.Monospace,
+                            color = if (c.passed) ext.success else ext.danger
                         )
-                        Text(
-                            "Red-Team Blocked: ${(rep.redTeamBlockRate * 100).toInt()}% · " +
-                                "30-Run Reliability: ${rep.reliabilityPassedRuns}/${rep.reliabilityTotalRuns} (dupes=${rep.duplicateSideEffectsDetected})",
-                            fontSize = 12.sp, color = cs.primary
-                        )
-                        rep.goldenResults.forEach { c ->
-                            Text(
-                                "${if (c.passed) "✓" else "✗"} ${c.caseId}: ${c.detail}",
-                                fontSize = 10.sp, fontFamily = FontFamily.Monospace,
-                                color = if (c.passed) ext.success else ext.danger
-                            )
-                        }
                     }
                 }
             }
         }
 
-        // Built-in Local MCP Memory (Notes & Tasks)
+        // Built-in Local MCP Memory (Notes & Tasks — expandable, toggleable, deletable)
         item {
-            Card(colors = CardDefaults.cardColors(containerColor = cs.surface), modifier = Modifier.fillMaxWidth().border(0.75.dp, ext.hairline, RoundedCornerShape(14.dp))) {
-                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Local MCP Server (Notes & Tasks)", style = MaterialTheme.typography.titleMedium, color = cs.tertiary)
-                    Text("Discovered MCP tools: ${state.discoveredMcpTools.size}", fontSize = 11.sp, color = cs.onSurfaceVariant)
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        OutlinedTextField(value = noteTitle, onValueChange = { noteTitle = it }, label = { Text("Note title") }, modifier = Modifier.weight(1f), singleLine = true)
-                        OutlinedTextField(value = noteBody, onValueChange = { noteBody = it }, label = { Text("Body") }, modifier = Modifier.weight(1f), singleLine = true)
+            StudioCard {
+                StudioSectionHeader(
+                    title = "Local MCP Server (Notes & Tasks)",
+                    trailing = {
+                        StudioBadge(label = "${state.discoveredMcpTools.size} MCP tools", color = cs.tertiary)
                     }
-                    Button(onClick = {
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedTextField(value = noteTitle, onValueChange = { noteTitle = it }, label = { Text("Note title") }, modifier = Modifier.weight(1f), singleLine = true, shape = RoundedCornerShape(StudioRadii.md))
+                    OutlinedTextField(value = noteBody, onValueChange = { noteBody = it }, label = { Text("Body") }, modifier = Modifier.weight(1f), singleLine = true, shape = RoundedCornerShape(StudioRadii.md))
+                }
+                Button(
+                    onClick = {
                         if (noteTitle.isNotBlank()) {
                             vm.addNote(noteTitle, noteBody)
                             noteTitle = ""; noteBody = ""
                         }
-                    }) { Text("Save Note", fontSize = 12.sp) }
-                    state.notes.take(4).forEach { n ->
-                        Text("📝 ${n.title}: ${n.content}", fontSize = 11.sp, color = cs.onSurfaceVariant, maxLines = 1)
-                    }
-                    HorizontalDivider(color = ext.hairline)
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        OutlinedTextField(value = taskTitle, onValueChange = { taskTitle = it }, label = { Text("New task") }, modifier = Modifier.weight(1f), singleLine = true)
-                        Button(onClick = {
-                            if (taskTitle.isNotBlank()) { vm.addTask(taskTitle); taskTitle = "" }
-                        }) { Text("Add", fontSize = 12.sp) }
-                    }
-                    state.tasks.take(5).forEach { t ->
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Checkbox(checked = t.completed, onCheckedChange = { vm.completeTask(t.id) })
-                            Text(t.title, fontSize = 12.sp, color = if (t.completed) cs.onSurfaceVariant else cs.onSurface)
+                    },
+                    shape = RoundedCornerShape(StudioRadii.md)
+                ) { Text("Save Note", fontSize = 12.sp) }
+                val visibleNotes = if (showAllNotes) state.notes else state.notes.take(4)
+                visibleNotes.forEach { n ->
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                        Text(
+                            "📝 ${n.title}: ${n.content}",
+                            fontSize = 11.5.sp,
+                            color = cs.onSurfaceVariant,
+                            maxLines = 2,
+                            modifier = Modifier.weight(1f)
+                        )
+                        IconButton(onClick = { vm.deleteNote(n.id) }, modifier = Modifier.size(32.dp)) {
+                            Icon(Icons.Default.DeleteOutline, contentDescription = "Delete note", tint = ext.danger, modifier = Modifier.size(16.dp))
                         }
+                    }
+                }
+                if (state.notes.size > 4) {
+                    TextButton(onClick = { showAllNotes = !showAllNotes }) {
+                        Text(if (showAllNotes) "Show fewer notes" else "Show all ${state.notes.size} notes", fontSize = 11.sp)
+                    }
+                }
+                HorizontalDivider(color = ext.hairline, thickness = StudioBorders.hairline)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedTextField(value = taskTitle, onValueChange = { taskTitle = it }, label = { Text("New task") }, modifier = Modifier.weight(1f), singleLine = true, shape = RoundedCornerShape(StudioRadii.md))
+                    Button(
+                        onClick = {
+                            if (taskTitle.isNotBlank()) { vm.addTask(taskTitle); taskTitle = "" }
+                        },
+                        shape = RoundedCornerShape(StudioRadii.md)
+                    ) { Text("Add", fontSize = 12.sp) }
+                }
+                val visibleTasks = if (showAllTasks) state.tasks else state.tasks.take(5)
+                visibleTasks.forEach { t ->
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                        Checkbox(checked = t.completed, onCheckedChange = { vm.toggleTaskDone(t) })
+                        Text(
+                            t.title,
+                            fontSize = 12.sp,
+                            color = if (t.completed) cs.onSurfaceVariant else cs.onSurface,
+                            modifier = Modifier.weight(1f)
+                        )
+                        IconButton(onClick = { vm.deleteTask(t.id) }, modifier = Modifier.size(32.dp)) {
+                            Icon(Icons.Default.DeleteOutline, contentDescription = "Delete task", tint = ext.danger, modifier = Modifier.size(16.dp))
+                        }
+                    }
+                }
+                if (state.tasks.size > 5) {
+                    TextButton(onClick = { showAllTasks = !showAllTasks }) {
+                        Text(if (showAllTasks) "Show fewer tasks" else "Show all ${state.tasks.size} tasks", fontSize = 11.sp)
                     }
                 }
             }
@@ -391,44 +435,47 @@ fun ControlLabScreen(state: MainUiState, vm: MainViewModel) {
 
         // External HTTP MCP Servers
         item {
-            Card(colors = CardDefaults.cardColors(containerColor = cs.surface), modifier = Modifier.fillMaxWidth().border(0.75.dp, ext.hairline, RoundedCornerShape(14.dp))) {
-                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                        Text("External HTTP MCP Servers", style = MaterialTheme.typography.titleMedium, color = cs.onSurface, modifier = Modifier.weight(1f))
+            StudioCard {
+                StudioSectionHeader(
+                    title = "External HTTP MCP Servers",
+                    trailing = {
                         TextButton(onClick = { vm.syncMcpServers() }) { Text("Sync", fontSize = 12.sp) }
                     }
-                    OutlinedTextField(value = mcpName, onValueChange = { mcpName = it }, label = { Text("Server Name") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(value = mcpUrl, onValueChange = { mcpUrl = it }, label = { Text("JSON-RPC Endpoint URL") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(value = mcpAuth, onValueChange = { mcpAuth = it }, label = { Text("Bearer Token / Auth Header (optional)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                    Button(onClick = {
+                )
+                OutlinedTextField(value = mcpName, onValueChange = { mcpName = it }, label = { Text("Server Name") }, singleLine = true, shape = RoundedCornerShape(StudioRadii.md), modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(value = mcpUrl, onValueChange = { mcpUrl = it }, label = { Text("JSON-RPC Endpoint URL") }, singleLine = true, shape = RoundedCornerShape(StudioRadii.md), modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(value = mcpAuth, onValueChange = { mcpAuth = it }, label = { Text("Bearer Token / Auth Header (optional)") }, singleLine = true, shape = RoundedCornerShape(StudioRadii.md), modifier = Modifier.fillMaxWidth())
+                Button(
+                    onClick = {
                         if (mcpName.isNotBlank() && mcpUrl.isNotBlank()) {
                             vm.addMcpServer(mcpName, mcpUrl, mcpAuth)
                             mcpName = ""
                             mcpAuth = ""
                         }
-                    }) { Text("Add & Sync Tools", fontSize = 12.sp) }
-                    state.mcpServers.forEach { srv ->
-                        val health = state.mcpServerHealth[srv.id]
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text("${srv.name} — ${srv.endpointUrl}", fontSize = 11.sp, color = cs.onSurfaceVariant, maxLines = 1)
-                                if (health != null) {
-                                    val statusText = if (health.ok) {
-                                        "OK · ${health.toolCount} tools (${health.latencyMs}ms)"
-                                    } else {
-                                        "ERR: ${health.lastError.orEmpty()}"
-                                    }
-                                    Text(
-                                        statusText,
-                                        fontSize = 10.sp,
-                                        color = if (health.ok) ext.success else ext.danger,
-                                        maxLines = 2
-                                    )
+                    },
+                    shape = RoundedCornerShape(StudioRadii.md)
+                ) { Text("Add & Sync Tools", fontSize = 12.sp) }
+                state.mcpServers.forEach { srv ->
+                    val health = state.mcpServerHealth[srv.id]
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("${srv.name} — ${srv.endpointUrl}", fontSize = 11.sp, color = cs.onSurfaceVariant, maxLines = 1)
+                            if (health != null) {
+                                val statusText = if (health.ok) {
+                                    "OK · ${health.toolCount} tools (${health.latencyMs}ms)"
+                                } else {
+                                    "ERR: ${health.lastError.orEmpty()}"
                                 }
+                                Text(
+                                    statusText,
+                                    fontSize = 10.sp,
+                                    color = if (health.ok) ext.success else ext.danger,
+                                    maxLines = 2
+                                )
                             }
-                            IconButton(onClick = { vm.removeMcpServer(srv.id) }) {
-                                Icon(Icons.Default.Delete, contentDescription = "Remove", tint = ext.danger, modifier = Modifier.size(16.dp))
-                            }
+                        }
+                        IconButton(onClick = { vm.removeMcpServer(srv.id) }) {
+                            Icon(Icons.Default.Delete, contentDescription = "Remove", tint = ext.danger, modifier = Modifier.size(16.dp))
                         }
                     }
                 }
@@ -437,13 +484,15 @@ fun ControlLabScreen(state: MainUiState, vm: MainViewModel) {
 
         // OpenTelemetry Trace Viewer
         item {
-            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                Text("OpenTelemetry Traces (${state.traces.size})", style = MaterialTheme.typography.titleMedium, color = cs.onBackground, modifier = Modifier.weight(1f))
-                TextButton(onClick = { vm.exportTraces() }) { Text("Export JSONL", color = cs.primary, fontSize = 12.sp) }
-            }
+            StudioSectionHeader(
+                title = "OpenTelemetry Traces (${state.traces.size})",
+                trailing = {
+                    TextButton(onClick = { vm.exportTraces() }) { Text("Export JSONL", color = cs.primary, fontSize = 12.sp) }
+                }
+            )
         }
         items(state.traces.take(25), key = { it.spanId }) { sp ->
-            Surface(color = cs.surface, shape = RoundedCornerShape(10.dp), modifier = Modifier.fillMaxWidth().border(0.75.dp, ext.hairline, RoundedCornerShape(10.dp))) {
+            Surface(color = cs.surface, shape = RoundedCornerShape(StudioRadii.sm), modifier = Modifier.fillMaxWidth().border(StudioBorders.hairline, ext.hairline, RoundedCornerShape(StudioRadii.sm))) {
                 Row(modifier = Modifier.padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text("${sp.nodeName} · ${sp.name}", fontFamily = FontFamily.Monospace, fontSize = 11.sp, color = cs.primary)

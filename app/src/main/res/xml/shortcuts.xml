@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="new_chat"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_new_chat_short"
+        android:shortcutLongLabel="@string/shortcut_new_chat_long">
+        <intent
+            android:action="com.localagent.app.SHORTCUT_NEW_CHAT"
+            android:targetPackage="com.localagent.app"
+            android:targetClass="com.localagent.app.ui.MainActivity" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="voice_ask"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_voice_short"
+        android:shortcutLongLabel="@string/shortcut_voice_long">
+        <intent
+            android:action="com.localagent.app.SHORTCUT_VOICE_ASK"
+            android:targetPackage="com.localagent.app"
+            android:targetClass="com.localagent.app.ui.MainActivity" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="quick_terminal"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_terminal_short"
+        android:shortcutLongLabel="@string/shortcut_terminal_long">
+        <intent
+            android:action="com.localagent.app.SHORTCUT_QUICK_TERMINAL"
+            android:targetPackage="com.localagent.app"
+            android:targetClass="com.localagent.app.ui.MainActivity" />
+    </shortcut>
+</shortcuts>

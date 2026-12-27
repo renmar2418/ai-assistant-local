@@ -12,6 +12,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.CompareArrows
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -23,12 +24,16 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.localagent.app.core.model.ChatMessage
+import com.localagent.app.ui.designsystem.StudioBadge
+import com.localagent.app.ui.designsystem.StudioBorders
+import com.localagent.app.ui.designsystem.StudioRadii
+import com.localagent.app.ui.designsystem.StudioSpacing
 import com.localagent.app.ui.theme.LocalAgentColors
 
 /**
- * Tabbed Multi-Model Comparison Card rendered when 2+ `@model` chips execute in parallel:
+ * Tabbed Multi-Model Comparison Card (migrated to Studio Design System in Wave 2 v1.4.7):
  * - Pill tabs per model with provider badge, latency, and status dot
- * - Optional Thought accordion + full highlightable Markdown body
+ * - Optional Thought accordion + full highlightable Markdown body with Code Expand & TTS Read-Aloud
  * - 1-tap `Keep This Answer` button pinning the preferred model's output as canonical chat history
  */
 @Composable
@@ -36,7 +41,10 @@ fun MultiModelComparisonCard(
     message: ChatMessage,
     onSelectVariant: (Int) -> Unit,
     onCopy: (String) -> Unit,
-    onOpenUrl: ((String) -> Unit)? = null
+    onOpenUrl: ((String) -> Unit)? = null,
+    onExpandCode: ((CodeArtifactPreview) -> Unit)? = null,
+    isSpeaking: Boolean = false,
+    onToggleSpeak: ((String) -> Unit)? = null
 ) {
     val cs = MaterialTheme.colorScheme
     val ext = LocalAgentColors
@@ -52,12 +60,12 @@ fun MultiModelComparisonCard(
 
     Surface(
         color = cs.surface,
-        shape = RoundedCornerShape(16.dp),
+        shape = RoundedCornerShape(StudioRadii.card),
         modifier = Modifier
             .fillMaxWidth()
-            .border(1.dp, cs.primary.copy(alpha = 0.35f), RoundedCornerShape(16.dp))
+            .border(StudioBorders.subtle, cs.primary.copy(alpha = 0.35f), RoundedCornerShape(StudioRadii.card))
     ) {
-        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Column(modifier = Modifier.padding(StudioSpacing.md), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Icon(Icons.AutoMirrored.Filled.CompareArrows, contentDescription = null, tint = cs.primary, modifier = Modifier.size(16.dp))
                 Text(
@@ -68,7 +76,7 @@ fun MultiModelComparisonCard(
                     modifier = Modifier.weight(1f)
                 )
                 if (isCanonical) {
-                    Text("Kept", fontSize = 10.5.sp, fontWeight = FontWeight.Bold, color = ext.success)
+                    StudioBadge(label = "Kept", color = ext.success)
                 }
             }
 
@@ -85,12 +93,12 @@ fun MultiModelComparisonCard(
                     val dur = if (v.durationMs > 0L) " · ${"%.1f".format(v.durationMs / 1000.0)}s" else ""
                     Surface(
                         color = if (selected) cs.primaryContainer else cs.surfaceVariant.copy(alpha = 0.55f),
-                        shape = RoundedCornerShape(12.dp),
+                        shape = RoundedCornerShape(StudioRadii.md),
                         modifier = Modifier
                             .border(
-                                if (selected) 1.dp else 0.6.dp,
+                                if (selected) StudioBorders.subtle else StudioBorders.hairline,
                                 if (selected) cs.primary else ext.hairline,
-                                RoundedCornerShape(12.dp)
+                                RoundedCornerShape(StudioRadii.md)
                             )
                             .clickable { activeIdx = idx }
                     ) {
@@ -125,7 +133,7 @@ fun MultiModelComparisonCard(
             if (current.thinking.isNotBlank()) {
                 Surface(
                     color = cs.surfaceVariant.copy(alpha = 0.4f),
-                    shape = RoundedCornerShape(10.dp),
+                    shape = RoundedCornerShape(StudioRadii.sm),
                     modifier = Modifier
                         .fillMaxWidth()
                         .clickable { thoughtExpanded = !thoughtExpanded }
@@ -169,20 +177,21 @@ fun MultiModelComparisonCard(
                 MarkdownRenderer(
                     markdown = current.content,
                     onCopy = onCopy,
-                    onOpenUrl = onOpenUrl
+                    onOpenUrl = onOpenUrl,
+                    onExpandCode = onExpandCode
                 )
             }
 
-            // Footer Actions: Keep This Answer + Copy + Perf
+            // Footer Actions: Keep This Answer + Copy + Speak + Perf
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(StudioSpacing.sm)
             ) {
                 if (!isCanonical && !current.isError) {
                     FilledTonalButton(
                         onClick = { onSelectVariant(activeIdx) },
-                        shape = RoundedCornerShape(10.dp),
+                        shape = RoundedCornerShape(StudioRadii.sm),
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
                     ) {
                         Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(14.dp))
@@ -197,6 +206,20 @@ fun MultiModelComparisonCard(
                     Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(13.dp))
                     Spacer(Modifier.width(4.dp))
                     Text("Copy", fontSize = 11.sp)
+                }
+                if (onToggleSpeak != null && !current.isError && current.content.isNotBlank()) {
+                    TextButton(
+                        onClick = { onToggleSpeak(current.content) },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                    ) {
+                        Icon(
+                            if (isSpeaking) Icons.Default.StopCircle else Icons.AutoMirrored.Filled.VolumeUp,
+                            contentDescription = null,
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(if (isSpeaking) "Stop" else "Read", fontSize = 11.sp)
+                    }
                 }
                 Spacer(Modifier.weight(1f))
                 if (current.perfSummary.isNotBlank()) {

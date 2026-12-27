@@ -4,10 +4,12 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.ContentCopy
@@ -124,7 +126,8 @@ fun CodeArtifactReaderSheet(
                 }
             }
 
-            // Spacious 2-axis scrollable code canvas with line numbers
+            // Spacious virtualized 2-axis scrollable code canvas with non-selectable line numbers
+            val horizScroll = rememberScrollState()
             Box(
                 modifier = Modifier
                     .weight(1f)
@@ -134,14 +137,11 @@ fun CodeArtifactReaderSheet(
                     .border(StudioBorders.hairline, ext.hairline, RoundedCornerShape(StudioRadii.md))
             ) {
                 SelectionContainer {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .verticalScroll(rememberScrollState())
-                            .horizontalScroll(rememberScrollState())
-                            .padding(vertical = 10.dp)
+                    LazyColumn(
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(vertical = 10.dp)
                     ) {
-                        lines.forEachIndexed { idx, line ->
+                        itemsIndexed(lines, key = { idx, _ -> idx }) { idx, line ->
                             val (bg, fg) = if (artifact.isDiff) {
                                 when {
                                     line.startsWith("+++") || line.startsWith("---") -> Color.Transparent to cs.onSurfaceVariant
@@ -157,17 +157,20 @@ fun CodeArtifactReaderSheet(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .background(bg)
+                                    .horizontalScroll(horizScroll)
                                     .padding(horizontal = 10.dp, vertical = 1.dp),
                                 verticalAlignment = Alignment.Top
                             ) {
-                                Text(
-                                    text = "${idx + 1}".padStart(3, ' '),
-                                    fontFamily = FontFamily.Monospace,
-                                    fontSize = 11.5.sp,
-                                    lineHeight = 18.sp,
-                                    color = cs.onSurfaceVariant.copy(alpha = 0.45f),
-                                    modifier = Modifier.padding(end = 12.dp)
-                                )
+                                DisableSelection {
+                                    Text(
+                                        text = "${idx + 1}".padStart(3, ' '),
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 11.5.sp,
+                                        lineHeight = 18.sp,
+                                        color = cs.onSurfaceVariant.copy(alpha = 0.68f),
+                                        modifier = Modifier.padding(end = 12.dp)
+                                    )
+                                }
                                 Text(
                                     text = line.ifEmpty { " " },
                                     fontFamily = FontFamily.Monospace,

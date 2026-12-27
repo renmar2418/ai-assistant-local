@@ -72,7 +72,7 @@ object StudioPalette {
     val PaperMuted = Color(0xFF6B6860)
     val PaperCodeBg = Color(0xFFF4F2EC)
     val PaperUserBubble = Color(0xFFEEECE5)
-    val PaperAccent = Color(0xFFC25937)
+    val PaperAccent = Color(0xFFA63E1F) // WCAG AA >= 5.8:1 on #FFFFFF
     val PaperAccentContainer = Color(0xFFFBE7DF)
     val PaperAccentOnContainer = Color(0xFF5D210E)
     val PaperLink = Color(0xFF2563EB)
@@ -84,17 +84,21 @@ object StudioPalette {
     val OledHairline = Color(0xFF242421)
     val OledInk = Color(0xFFF5F5F2)
     val OledMuted = Color(0xFF9A9890)
-    val OledCodeBg = Color(0xFF070706)
+    val OledCodeBg = Color(0xFF121210)
     val OledUserBubble = Color(0xFF181815)
     val OledAccent = Color(0xFFE07D5C)
     val OledAccentContainer = Color(0xFF2B1A14)
     val OledAccentOnContainer = Color(0xFFFAD1C2)
 
-    // Semantic Status Accents
+    // Semantic Status & Terminal Accents
     val DarkSuccess = Color(0xFF4ADE80)
     val LightSuccess = Color(0xFF15803D)
     val DarkWarning = Color(0xFFFBBF24)
     val LightWarning = Color(0xFFB45309)
     val DarkDanger = Color(0xFFF87171)
     val LightDanger = Color(0xFFDC2626)
+    val TerminalText = Color(0xFFE5E5E0)
+    val TerminalCommand = Color(0xFF7AA7FF)
+    val TerminalSuccess = Color(0xFF4ADE80)
+    val TerminalError = Color(0xFFF87171)
 }

@@ -4,6 +4,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -19,12 +20,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.delay
 import com.localagent.app.core.model.ChatMessage
 import com.localagent.app.core.model.ChatRole
 import com.localagent.app.ui.components.*
@@ -323,11 +326,14 @@ fun EditorialAssistantMessage(
     label: String,
     isStreaming: Boolean,
     isSpeaking: Boolean = false,
+    isBookmarked: Boolean = false,
     sources: List<SourceCitation> = emptyList(),
     onCopy: (String) -> Unit,
     onOpenUrl: ((String) -> Unit)? = null,
     onExpandCode: ((CodeArtifactPreview) -> Unit)? = null,
     onToggleSpeak: (() -> Unit)? = null,
+    onToggleBookmark: (() -> Unit)? = null,
+    onQuote: (() -> Unit)? = null,
     onRetry: (() -> Unit)? = null,
     onRewind: (() -> Unit)? = null
 ) {
@@ -336,8 +342,34 @@ fun EditorialAssistantMessage(
     val haptics = LocalHapticFeedback.current
     var copied by remember { mutableStateOf(false) }
 
+    LaunchedEffect(copied) {
+        if (copied) {
+            delay(2_000L)
+            copied = false
+        }
+    }
+
+    val swipeModifier = if (!isStreaming && onQuote != null) {
+        Modifier.pointerInput(content) {
+            var totalDrag = 0f
+            detectHorizontalDragGestures(
+                onDragEnd = {
+                    if (totalDrag < -90f) {
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onQuote()
+                    }
+                    totalDrag = 0f
+                },
+                onDragCancel = { totalDrag = 0f },
+                onHorizontalDrag = { _, dragAmount -> totalDrag += dragAmount }
+            )
+        }
+    } else Modifier
+
     Column(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(swipeModifier),
         verticalArrangement = Arrangement.spacedBy(7.dp)
     ) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -398,9 +430,12 @@ fun EditorialAssistantMessage(
 
         if (!isStreaming && content.isNotBlank()) {
             Row(
-                modifier = Modifier.padding(top = 2.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(top = 2.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(14.dp)
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Row(
                     modifier = Modifier
@@ -410,7 +445,7 @@ fun EditorialAssistantMessage(
                             onCopy(content)
                             copied = true
                         }
-                        .padding(horizontal = 4.dp, vertical = 3.dp),
+                        .padding(horizontal = 4.dp, vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
@@ -435,7 +470,7 @@ fun EditorialAssistantMessage(
                                 haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 onToggleSpeak()
                             }
-                            .padding(horizontal = 4.dp, vertical = 3.dp),
+                            .padding(horizontal = 4.dp, vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
@@ -453,12 +488,55 @@ fun EditorialAssistantMessage(
                     }
                 }
 
+                if (onQuote != null) {
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable {
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onQuote()
+                            }
+                            .padding(horizontal = 4.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(Icons.Default.FormatQuote, contentDescription = "Quote", tint = cs.onSurfaceVariant, modifier = Modifier.size(14.dp))
+                        Text("Quote", fontSize = 11.sp, color = cs.onSurfaceVariant)
+                    }
+                }
+
+                if (onToggleBookmark != null) {
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable {
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onToggleBookmark()
+                            }
+                            .padding(horizontal = 4.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            if (isBookmarked) Icons.Default.Bookmark else Icons.Default.BookmarkBorder,
+                            contentDescription = if (isBookmarked) "Remove bookmark" else "Bookmark message",
+                            tint = if (isBookmarked) ext.warning else cs.onSurfaceVariant,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Text(
+                            if (isBookmarked) "Saved" else "Star",
+                            fontSize = 11.sp,
+                            color = if (isBookmarked) ext.warning else cs.onSurfaceVariant
+                        )
+                    }
+                }
+
                 if (onRetry != null) {
                     Row(
                         modifier = Modifier
                             .clip(RoundedCornerShape(8.dp))
                             .clickable { onRetry() }
-                            .padding(horizontal = 4.dp, vertical = 3.dp),
+                            .padding(horizontal = 4.dp, vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
@@ -472,7 +550,7 @@ fun EditorialAssistantMessage(
                         modifier = Modifier
                             .clip(RoundedCornerShape(8.dp))
                             .clickable { onRewind() }
-                            .padding(horizontal = 4.dp, vertical = 3.dp),
+                            .padding(horizontal = 4.dp, vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
