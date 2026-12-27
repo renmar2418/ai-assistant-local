@@ -173,9 +173,10 @@ class TerminalSessionManager(
                 return@withContext ok to out
             }
 
-            // Fallback to OS shell (/system/bin/sh on Android; cmd on Windows JVM tests)
+            // Fallback to OS shell (/system/bin/sh on Android; /bin/sh on Linux/macOS JVM; cmd on Windows JVM)
             val isWindows = System.getProperty("os.name").orEmpty().lowercase().contains("win")
-            val procCmd = if (isWindows) listOf("cmd", "/c", trimmed) else listOf("/system/bin/sh", "-c", trimmed)
+            val unixShell = if (File("/system/bin/sh").exists()) "/system/bin/sh" else "/bin/sh"
+            val procCmd = if (isWindows) listOf("cmd", "/c", trimmed) else listOf(unixShell, "-c", trimmed)
 
             var proc: Process? = null
             try {
