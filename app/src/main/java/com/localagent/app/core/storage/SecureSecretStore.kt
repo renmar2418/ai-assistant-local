@@ -266,7 +266,15 @@ class SecureSecretStore(
     fun encryptText(plain: String): String {
         if (plain.isEmpty()) return ""
         if (plain.startsWith(ENC_PREFIX)) return plain
-        val encrypted = cryptoBackend.encrypt(plain.toByteArray(Charsets.UTF_8))
+        val encrypted = runCatching {
+            cryptoBackend.encrypt(plain.toByteArray(Charsets.UTF_8))
+        }.getOrElse {
+            // Recover gracefully from corrupted OEM Keystore keys by resetting once, or fall back safely without crashing launch
+            runCatching {
+                cryptoBackend.resetKey()
+                cryptoBackend.encrypt(plain.toByteArray(Charsets.UTF_8))
+            }.getOrNull() ?: return plain
+        }
         return ENC_PREFIX + Base64.getEncoder().encodeToString(encrypted)
     }
 

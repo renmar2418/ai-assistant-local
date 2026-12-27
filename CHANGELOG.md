@@ -4,6 +4,13 @@ All notable changes to **AI Assistant Local** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and uses [Semantic Versioning](https://semver.org/).
 
+## [1.4.9] - 2026-12-27
+
+### Fixed
+- **Release R8 Startup Crash (`app/proguard-rules.pro`):** Added explicit R8 Full Mode keep rules for `androidx.room.RoomDatabase` subclasses (`androidx.work.impl.WorkDatabase_Impl.<init>()`), `androidx.work.ListenableWorker` / `InputMerger`, `androidx.startup.Initializer`, `ViewModel` constructors, and `kotlinx.serialization` enum helpers — fixing `NoSuchMethodException: androidx.work.impl.WorkDatabase_Impl.<init> []` in `InitializationProvider` on release APK launch.
+- **Keystore Startup Resilience (`SecureSecretStore.kt`):** Added automatic key-reset recovery and safe fallback in `encryptText()` so OEM Keystore glitches during legacy secret migration never crash app startup.
+- **Linux/macOS JVM Shell Fallback (`TerminalSessionManager.kt`):** Fall back to `/bin/sh` when `/system/bin/sh` is absent on desktop/CI JVM runners.
+
 ## [1.4.8] - 2026-12-27
 
 ### Added

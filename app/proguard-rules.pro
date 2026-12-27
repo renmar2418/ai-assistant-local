@@ -1,8 +1,32 @@
-# AI Assistant Local — R8 / ProGuard Keep Rules (v1.4.8)
+# AI Assistant Local — R8 / ProGuard Keep Rules (v1.4.9)
 
 # Keep readable crash stack traces
 -keepattributes SourceFile,LineNumberTable
 -keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod
+
+# AndroidX Room / WorkManager / Startup (R8 Full Mode reflection keep rules)
+# Prevents NoSuchMethodException: androidx.work.impl.WorkDatabase_Impl.<init>() on app launch
+-keep class * extends androidx.room.RoomDatabase {
+    public <init>();
+    <init>();
+}
+-keep class androidx.work.impl.WorkDatabase_Impl { *; }
+-keep class * extends androidx.work.ListenableWorker {
+    public <init>(android.content.Context, androidx.work.WorkerParameters);
+}
+-keep class * extends androidx.work.InputMerger {
+    public <init>();
+}
+-keep class * implements androidx.startup.Initializer {
+    public <init>();
+    <init>();
+}
+-keep class * extends androidx.lifecycle.ViewModel {
+    public <init>(...);
+}
+-keep class * extends androidx.lifecycle.AndroidViewModel {
+    public <init>(android.app.Application);
+}
 
 # Native JNI bridge (llama_jni.cpp invokes ByteTokenCallback.onTokenBytes via GetMethodID)
 -keep class com.localagent.app.core.llm.LlamaCppBridge { *; }
@@ -12,8 +36,7 @@
     native <methods>;
 }
 
-# kotlinx.serialization runtime & generated serializers
--keepattributes *Annotation*, InnerClasses
+# kotlinx.serialization runtime, enums & generated serializers
 -dontnote kotlinx.serialization.AnnotationsKt
 -keepclassmembers class kotlinx.serialization.json.** {
     *** Companion;
@@ -29,8 +52,12 @@
     kotlinx.serialization.KSerializer serializer(...);
 }
 -keep @kotlinx.serialization.Serializable class com.localagent.app.** { *; }
+-keepclassmembers enum com.localagent.app.** {
+    public static **[] values();
+    public static ** valueOf(java.lang.String);
+}
 
-# Android WorkManager background automation worker
+# Android WorkManager background automation worker & components
 -keep class com.localagent.app.core.runtime.AutomationWorker { *; }
 -keep class com.localagent.app.core.runtime.AgentRuntimeService { *; }
 -keep class com.localagent.app.core.runtime.TermuxResultReceiver { *; }
