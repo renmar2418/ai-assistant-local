@@ -111,6 +111,7 @@ data class MainUiState(
     val tasks: List<TaskRecord> = emptyList(),
     val mcpServers: List<McpServerConfig> = emptyList(),
     val discoveredMcpTools: List<String> = emptyList(),
+    val mcpServerHealth: Map<String, McpServerHealth> = emptyMap(),
     val traces: List<TraceSpan> = emptyList(),
     val evalReport: EvalReport? = null,
     val evalRunning: Boolean = false,
@@ -151,7 +152,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         refreshAllState()
         viewModelScope.launch {
             val tools = container.mcpClientManager.refreshAndRegisterAll()
-            _uiState.update { it.copy(discoveredMcpTools = tools) }
+            _uiState.update {
+                it.copy(
+                    discoveredMcpTools = tools,
+                    mcpServerHealth = container.mcpClientManager.serverHealth()
+                )
+            }
         }
     }
 
@@ -501,7 +507,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
             // CASE A / B: Standard single-model or 1-@model override full tool-calling AgentGraphEngine
             val flow = if (s.agentMode == AgentMode.MULTI_AGENT && finalModels.isEmpty()) {
-                container.multiAgentCoordinator.runTeam(s.threadId, effectivePrompt, turnPolicy)
+                container.multiAgentCoordinator.runTeam(
+                    parentThreadId = s.threadId,
+                    userPrompt = effectivePrompt,
+                    policy = turnPolicy,
+                    existingMessages = priorMessages,
+                    displayUserContent = displayUserText,
+                    attachedChips = allDisplayChips
+                )
             } else {
                 container.graphEngine.startRun(
                     threadId = s.threadId,
@@ -903,18 +916,44 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun stopRun() {
+        val snap = _uiState.value
         runJob?.cancel()
         LlamaCppBridge.cancel()
         AgentRuntimeService.finish(getApplication())
+
+        // Bug #2 Fix: Persist STOPPED status & any partial streamed output so reopening never auto-restarts!
+        val stoppedState = container.graphEngine.markThreadStopped(
+            threadId = snap.threadId,
+            partialAssistantText = snap.streamingText,
+            partialThinking = snap.streamingThinking,
+            modelLabel = snap.activeTurnModelLabel.orEmpty()
+        )
+        val nextMessages = stoppedState?.messages?.filter { it.role != ChatRole.SYSTEM } ?: run {
+            val trimmed = snap.streamingText.trimEnd()
+            val trimmedThink = snap.streamingThinking.trim()
+            if (trimmed.isNotEmpty() || trimmedThink.isNotEmpty()) {
+                snap.messages + ChatMessage(
+                    id = "msg-stop-${UUID.randomUUID().toString().take(8)}",
+                    role = ChatRole.ASSISTANT,
+                    content = if (trimmed.isNotEmpty()) "$trimmed\n\n*(stopped)*" else "*(stopped)*",
+                    thinking = trimmedThink,
+                    modelLabel = snap.activeTurnModelLabel.orEmpty()
+                )
+            } else snap.messages
+        }
         _uiState.update {
             it.copy(
+                messages = nextMessages,
                 isRunning = false,
+                pendingApproval = null,
                 streamingText = "",
                 streamingThinking = "",
                 draftingToolName = null,
-                activeNodeLabel = "STOPPED"
+                activeNodeLabel = "STOPPED",
+                statusBanner = if (snap.streamingText.isNotBlank()) "Stopped — partial response preserved" else "Stopped"
             )
         }
+        refreshAllState()
     }
 
     fun submitApproval(decision: ApprovalDecision) {
@@ -932,7 +971,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         AgentRuntimeService.startOrUpdate(getApplication(), "Resuming approved action...")
         runJob = viewModelScope.launch {
-            val flow = container.graphEngine.resumeRun(pending.threadId, decision, actorId = s.policy.ownerActorId)
+            val latestParent = container.graphEngine.getLatestState(pending.threadId)
+            val flow = if (latestParent?.pendingTeamSession != null) {
+                container.multiAgentCoordinator.resumeTeamApproval(
+                    parentThreadId = pending.threadId,
+                    approvalDecision = decision,
+                    actorId = s.policy.ownerActorId
+                )
+            } else {
+                container.graphEngine.resumeRun(pending.threadId, decision, actorId = s.policy.ownerActorId)
+            }
             collectGraphEvents(flow)
         }
     }
@@ -964,10 +1012,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     is GraphStreamEvent.NodeEntered -> _uiState.update { it.copy(activeNodeLabel = ev.node.name) }
                     is GraphStreamEvent.PlanUpdated -> _uiState.update { it.copy(currentPlan = ev.plan) }
                     is GraphStreamEvent.AssistantMessage -> {
-                        val hasVisible = ev.message.content.isNotBlank() || ev.message.thinking.isNotBlank()
+                        val hasVisibleOrTools = ev.message.content.isNotBlank() ||
+                            ev.message.thinking.isNotBlank() ||
+                            ev.message.toolCalls.isNotEmpty()
                         _uiState.update {
                             it.copy(
-                                messages = if (hasVisible) it.messages + ev.message else it.messages,
+                                messages = if (hasVisibleOrTools) it.messages + ev.message else it.messages,
                                 streamingText = "",
                                 streamingThinking = "",
                                 draftingToolName = null,
@@ -1476,23 +1526,55 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         refreshAllState()
     }
 
-    fun addMcpServer(name: String, url: String) {
+    fun addMcpServer(name: String, url: String, authHeader: String = "") {
         container.mcpServerConfigStore.upsertServer(
-            McpServerConfig("srv-${UUID.randomUUID().toString().take(6)}", name, "HTTP", url, true)
+            McpServerConfig("srv-${UUID.randomUUID().toString().take(6)}", name.trim(), "HTTP", url.trim(), true, authHeader.trim())
         )
+        syncMcpServers()
+    }
+
+    fun syncMcpServers() {
         viewModelScope.launch {
             val tools = container.mcpClientManager.refreshAndRegisterAll()
-            _uiState.update { it.copy(discoveredMcpTools = tools, statusBanner = "Synced ${tools.size} MCP tools") }
+            val health = container.mcpClientManager.serverHealth()
+            val failedCount = health.values.count { !it.ok }
+            val msg = if (failedCount > 0) {
+                "Synced ${tools.size} MCP tools ($failedCount server error${if (failedCount == 1) "" else "s"})"
+            } else {
+                "Synced ${tools.size} MCP tools"
+            }
+            _uiState.update {
+                it.copy(
+                    discoveredMcpTools = tools,
+                    mcpServerHealth = health,
+                    statusBanner = msg
+                )
+            }
             refreshAllState()
         }
     }
 
     fun removeMcpServer(id: String) {
         container.mcpServerConfigStore.deleteServer(id)
-        viewModelScope.launch {
-            val tools = container.mcpClientManager.refreshAndRegisterAll()
-            _uiState.update { it.copy(discoveredMcpTools = tools) }
-            refreshAllState()
+        syncMcpServers()
+    }
+
+    fun saveWorkspaceSnippet(relativePath: String, content: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val res = container.fileAccessManager.resolveLocalFile(relativePath, _uiState.value.policy.allFilesAccessEnabled)
+            res.onSuccess { file ->
+                runCatching {
+                    file.parentFile?.mkdirs()
+                    file.writeText(content, Charsets.UTF_8)
+                    val rel = container.fileAccessManager.relativizeIfWorkspace(file)
+                    _uiState.update { it.copy(statusBanner = "Saved snippet to $rel") }
+                    refreshAllState()
+                }.onFailure { err ->
+                    _uiState.update { it.copy(statusBanner = "Save failed: ${err.message}") }
+                }
+            }.onFailure { err ->
+                _uiState.update { it.copy(statusBanner = "Save blocked: ${err.message}") }
+            }
         }
     }
 

@@ -136,7 +136,8 @@ class LocalAgentDbHelper(context: Context) : SQLiteOpenHelper(context, DB_NAME, 
                 name TEXT NOT NULL,
                 transport_type TEXT NOT NULL,
                 endpoint_url TEXT NOT NULL,
-                enabled INTEGER NOT NULL
+                enabled INTEGER NOT NULL,
+                auth_header TEXT NOT NULL DEFAULT ''
             )
             """.trimIndent()
         )
@@ -144,10 +145,15 @@ class LocalAgentDbHelper(context: Context) : SQLiteOpenHelper(context, DB_NAME, 
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         onCreate(db)
+        if (oldVersion < 2) {
+            runCatching {
+                db.execSQL("ALTER TABLE mcp_servers ADD COLUMN auth_header TEXT NOT NULL DEFAULT ''")
+            }
+        }
     }
 
     companion object {
         const val DB_NAME = "local_agent.db"
-        const val DB_VERSION = 1
+        const val DB_VERSION = 2
     }
 }

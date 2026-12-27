@@ -1,5 +1,6 @@
 package com.localagent.app.core.model
 
+import com.localagent.app.core.llm.LlmConfig
 import kotlinx.serialization.Serializable
 
 @Serializable
@@ -166,9 +167,39 @@ enum class GraphRunStatus {
     RUNNING,
     WAITING_APPROVAL,
     COMPLETED,
+    STOPPED,
     FAILED,
     RECURSION_LIMIT_REACHED
 }
+
+@Serializable
+data class TeamWorkerReport(
+    val role: SpecialistRole,
+    val modelBadge: String,
+    val summary: String,
+    val failed: Boolean = false
+)
+
+@Serializable
+data class PendingTeamAssignment(
+    val role: SpecialistRole,
+    val subPrompt: String,
+    val modelBadge: String = "",
+    val llmConfigOverride: LlmConfig? = null
+)
+
+@Serializable
+data class PendingTeamSession(
+    val parentThreadId: String,
+    val traceId: String,
+    val userPrompt: String,
+    val pausedRole: SpecialistRole,
+    val pausedChildThreadId: String,
+    val pausedModelBadge: String,
+    val completedReports: List<TeamWorkerReport> = emptyList(),
+    val remainingAssignments: List<PendingTeamAssignment> = emptyList(),
+    val modeLabel: String = "parallel"
+)
 
 @Serializable
 enum class AgentMode(val label: String) {
@@ -217,6 +248,8 @@ data class AgentGraphState(
     val budgetWindDownTriggered: Boolean = false,
     val completionVerifyRetries: Int = 0,
     val subagentDepth: Int = 0,
+    val activeLlmConfigOverride: LlmConfig? = null,
+    val pendingTeamSession: PendingTeamSession? = null,
     val updatedAtMs: Long = System.currentTimeMillis()
 )
 
@@ -395,7 +428,18 @@ data class McpServerConfig(
     val name: String,
     val transportType: String = "HTTP",
     val endpointUrl: String,
-    val enabled: Boolean = true
+    val enabled: Boolean = true,
+    val authHeader: String = ""
+)
+
+@Serializable
+data class McpServerHealth(
+    val serverId: String,
+    val serverName: String,
+    val ok: Boolean,
+    val toolCount: Int = 0,
+    val lastError: String? = null,
+    val latencyMs: Long = 0L
 )
 
 @Serializable

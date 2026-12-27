@@ -148,6 +148,7 @@ class FailoverLlmClient(
             if (err is IOException) return true
             val msg = err.message.orEmpty().lowercase()
             return isRateLimitError(err) ||
+                OpenAiCompatibleClient.isToolUnsupportedBody(msg) ||
                 msg.contains("http 404") ||
                 msg.contains("provider returned error") ||
                 msg.contains("model not found") ||

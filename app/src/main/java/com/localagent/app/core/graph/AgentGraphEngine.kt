@@ -66,6 +66,55 @@ class AgentGraphEngine(
     fun deleteThread(threadId: String) = checkpointStore.deleteThread(threadId)
 
     /**
+     * Persists a completed or paused state produced by an external coordinator (e.g., MultiAgentCoordinator).
+     */
+    fun saveExternalState(state: AgentGraphState) {
+        val parentId = checkpointStore.getLatestCheckpoint(state.threadId)?.checkpointId
+        saveCheckpoint(state, parentId)
+    }
+
+    /**
+     * Bug #2 Fix: Marks an active/canceled thread as STOPPED in SQLite so reopening the thread
+     * never auto-restarts it, and optionally preserves partial streamed text/thinking so the user
+     * can copy, retry, or continue from it.
+     */
+    fun markThreadStopped(
+        threadId: String,
+        partialAssistantText: String = "",
+        partialThinking: String = "",
+        modelLabel: String = ""
+    ): AgentGraphState? {
+        val latest = checkpointStore.getLatestCheckpoint(threadId) ?: return null
+        val cur = latest.state
+        val trimmedText = partialAssistantText.trimEnd()
+        val trimmedThink = partialThinking.trim()
+        val nextMessages = if (trimmedText.isNotEmpty() || trimmedThink.isNotEmpty()) {
+            val formattedContent = if (trimmedText.isNotEmpty()) "$trimmedText\n\n*(stopped)*" else "*(stopped)*"
+            cur.messages + ChatMessage(
+                id = "msg-stop-${UUID.randomUUID().toString().take(8)}",
+                role = ChatRole.ASSISTANT,
+                content = formattedContent,
+                thinking = trimmedThink,
+                modelLabel = modelLabel
+            )
+        } else {
+            cur.messages
+        }
+        val stoppedState = cur.copy(
+            messages = nextMessages,
+            pendingToolCalls = emptyList(),
+            pendingApproval = null,
+            pendingTeamSession = null,
+            finalAnswer = if (trimmedText.isNotEmpty()) trimmedText else cur.finalAnswer,
+            status = GraphRunStatus.STOPPED,
+            currentNode = GraphNodeName.END,
+            updatedAtMs = System.currentTimeMillis()
+        )
+        saveCheckpoint(stoppedState, parentId = latest.checkpointId)
+        return stoppedState
+    }
+
+    /**
      * Compacts long conversation history into a concise checkpoint summary (`/compact` command).
      */
     fun compactThread(threadId: String, targetTokenBudget: Int = 900): AgentGraphState? {
@@ -183,7 +232,10 @@ class AgentGraphEngine(
         val traceId = "tr-${UUID.randomUUID().toString().take(12)}"
         val previousState = checkpointStore.getLatestCheckpoint(threadId)?.state
         val inheritedSessionAllowed = (previousState?.sessionAllowedTools ?: emptySet()) + sessionAllowedTools
-        val baseHistory = if (existingMessages.isNotEmpty()) existingMessages else previousState?.messages.orEmpty()
+        // Bug #1 Fix: Always prefer the canonical SQLite checkpoint history (which preserves ASSISTANT toolCalls!)
+        // over UI-filtered existingMessages so Turn 2+ never sends orphaned ChatRole.TOOL messages (HTTP 400).
+        val rawHistory = previousState?.messages?.takeIf { it.isNotEmpty() } ?: existingMessages
+        val baseHistory = sanitizeToolMessageHistory(rawHistory)
 
         val initialMessages = baseHistory + ChatMessage(
             id = "msg-${UUID.randomUUID().toString().take(8)}",
@@ -220,7 +272,8 @@ class AgentGraphEngine(
             guardrailWarnings = warnings,
             policy = policy,
             agentMode = agentMode,
-            subagentDepth = subagentDepth
+            subagentDepth = subagentDepth,
+            activeLlmConfigOverride = llmConfigOverride
         )
 
         saveCheckpoint(initialState, parentId = null)
@@ -309,7 +362,8 @@ class AgentGraphEngine(
             return@flow
         }
 
-        executeLoop(state, specialistRole = null).collect { emit(it) }
+        // Bug #5 Fix: Preserve the turn's original @model / Role Router llmConfigOverride across HITL resume!
+        executeLoop(state, specialistRole = null, llmConfigOverride = state.activeLlmConfigOverride).collect { emit(it) }
     }
 
     private fun executeLoop(
@@ -409,8 +463,10 @@ class AgentGraphEngine(
                         )
                     }
                     val ragPack = ContextEngineer.buildRagContextBlock(state.userPrompt, ragEngine, state.policy)
-                    val dedupHistory = ContextEngineer.maskStaleToolObservations(
-                        ContextEngineer.deduplicateHistory(state.messages)
+                    val dedupHistory = sanitizeToolMessageHistory(
+                        ContextEngineer.maskStaleToolObservations(
+                            ContextEngineer.deduplicateHistory(state.messages)
+                        )
                     )
                     val systemPrompt = HarnessPromptBuilder.buildSystemPrompt(
                         state = state,
@@ -1146,6 +1202,52 @@ class AgentGraphEngine(
 
     companion object {
         const val MAX_SUBAGENT_DEPTH = 2
+
+        /**
+         * Bug #1 Defense-in-Depth: Guarantees every `ChatRole.TOOL` message is immediately preceded
+         * by an `ASSISTANT` message carrying its matching `toolCallId` (or another valid `TOOL` in the same batch).
+         * Orphaned tool messages from legacy/UI-filtered threads are converted to compact system notes so
+         * strict OpenAI/Groq/Gemini/Anthropic endpoints never reject Turn 2+ with HTTP 400.
+         */
+        fun sanitizeToolMessageHistory(messages: List<ChatMessage>): List<ChatMessage> {
+            if (messages.isEmpty()) return messages
+            val out = mutableListOf<ChatMessage>()
+            var activeToolCallIds: Set<String> = emptySet()
+
+            for (msg in messages) {
+                when (msg.role) {
+                    ChatRole.ASSISTANT -> {
+                        activeToolCallIds = if (msg.toolCalls.isNotEmpty()) {
+                            msg.toolCalls.map { it.id }.toSet()
+                        } else {
+                            emptySet()
+                        }
+                        out.add(msg)
+                    }
+                    ChatRole.TOOL -> {
+                        val tid = msg.toolCallId
+                        val validParent = activeToolCallIds.isNotEmpty() && (tid == null || tid in activeToolCallIds)
+                        if (validParent) {
+                            out.add(msg)
+                        } else {
+                            // Heal orphaned tool observation into a passive note so context isn't lost and API stays valid
+                            out.add(
+                                ChatMessage(
+                                    id = "healed-${msg.id}",
+                                    role = ChatRole.SYSTEM,
+                                    content = "[Prior ${msg.toolName ?: "tool"} output]: ${msg.content.take(400)}"
+                                )
+                            )
+                        }
+                    }
+                    else -> {
+                        activeToolCallIds = emptySet()
+                        out.add(msg)
+                    }
+                }
+            }
+            return out
+        }
 
         private val planningKeywords = listOf(
             "file", "write", "create", "edit", "delete", "remove", "terminal", "shell",

@@ -28,6 +28,7 @@ fun UnifiedDiffCard(
     diffText: String,
     title: String = "Diff Preview",
     onCopy: ((String) -> Unit)? = null,
+    onExpand: ((CodeArtifactPreview) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val cs = MaterialTheme.colorScheme
@@ -57,6 +58,19 @@ fun UnifiedDiffCard(
                     color = cs.onSurfaceVariant,
                     modifier = Modifier.weight(1f)
                 )
+                if (onExpand != null) {
+                    Text(
+                        "Expand",
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = ext.linkAccent,
+                        modifier = Modifier
+                            .padding(end = 12.dp)
+                            .clickable {
+                                onExpand(CodeArtifactPreview(title = title, language = "diff", content = diffText, isDiff = true))
+                            }
+                    )
+                }
                 if (onCopy != null) {
                     Text(
                         "Copy",

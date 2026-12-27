@@ -1,5 +1,8 @@
 package com.localagent.app.ui.theme
 
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Typography
@@ -8,17 +11,22 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
+import androidx.core.view.WindowCompat
+import com.localagent.app.ui.designsystem.StudioPalette
 
 enum class ThemePreference(val label: String) {
     SYSTEM("System"),
-    DARK("Dark"),
-    LIGHT("Light")
+    DARK("Obsidian"),
+    LIGHT("Paper"),
+    OLED("OLED")
 }
 
 @Immutable
@@ -33,119 +41,202 @@ data class ExtendedColors(
     val terminalBg: Color,
     val userBubbleBg: Color,
     val composerBg: Color,
-    val hairline: Color
+    val hairline: Color,
+    val surfaceElevated: Color = Color(0xFF232320),
+    val linkAccent: Color = Color(0xFF7AA7FF),
+    val isOled: Boolean = false
 )
 
-private val DarkExtended = ExtendedColors(
-    success = Color(0xFF34D399),
-    onSuccess = Color(0xFF042218),
-    warning = Color(0xFFFBBF24),
-    danger = Color(0xFFF87171),
-    sparkleStart = Color(0xFF60A5FA),
-    sparkleEnd = Color(0xFF38BDF8),
-    codeBg = Color(0xFF0A0E14),
-    terminalBg = Color(0xFF090C10),
-    userBubbleBg = Color(0xFF1F2A3E),
-    composerBg = Color(0xFF161C27),
-    hairline = Color(0xFF2A3446)
+private val ObsidianExtended = ExtendedColors(
+    success = StudioPalette.DarkSuccess,
+    onSuccess = Color(0xFF042214),
+    warning = StudioPalette.DarkWarning,
+    danger = StudioPalette.DarkDanger,
+    sparkleStart = StudioPalette.ObsidianAccent,
+    sparkleEnd = Color(0xFFE89F7B),
+    codeBg = StudioPalette.ObsidianCodeBg,
+    terminalBg = Color(0xFF090908),
+    userBubbleBg = StudioPalette.ObsidianUserBubble,
+    composerBg = StudioPalette.ObsidianSurface,
+    hairline = StudioPalette.ObsidianHairline,
+    surfaceElevated = StudioPalette.ObsidianElevated,
+    linkAccent = StudioPalette.ObsidianLink,
+    isOled = false
 )
 
-private val LightExtended = ExtendedColors(
-    success = Color(0xFF059669),
+private val OledExtended = ExtendedColors(
+    success = StudioPalette.DarkSuccess,
+    onSuccess = Color(0xFF042214),
+    warning = StudioPalette.DarkWarning,
+    danger = StudioPalette.DarkDanger,
+    sparkleStart = StudioPalette.OledAccent,
+    sparkleEnd = Color(0xFFF0A686),
+    codeBg = StudioPalette.OledCodeBg,
+    terminalBg = Color(0xFF050504),
+    userBubbleBg = StudioPalette.OledUserBubble,
+    composerBg = StudioPalette.OledSurface,
+    hairline = StudioPalette.OledHairline,
+    surfaceElevated = StudioPalette.OledElevated,
+    linkAccent = StudioPalette.ObsidianLink,
+    isOled = true
+)
+
+private val PaperExtended = ExtendedColors(
+    success = StudioPalette.LightSuccess,
     onSuccess = Color(0xFFFFFFFF),
-    warning = Color(0xFFD97706),
-    danger = Color(0xFFDC2626),
-    sparkleStart = Color(0xFF2563EB),
-    sparkleEnd = Color(0xFF4F46E5),
-    codeBg = Color(0xFFEFF3F8),
-    terminalBg = Color(0xFF0F172A),
-    userBubbleBg = Color(0xFFE6EEFF),
-    composerBg = Color(0xFFFFFFFF),
-    hairline = Color(0xFFD5DDE8)
+    warning = StudioPalette.LightWarning,
+    danger = StudioPalette.LightDanger,
+    sparkleStart = StudioPalette.PaperAccent,
+    sparkleEnd = Color(0xFFDC7E5D),
+    codeBg = StudioPalette.PaperCodeBg,
+    terminalBg = Color(0xFF141413),
+    userBubbleBg = StudioPalette.PaperUserBubble,
+    composerBg = StudioPalette.PaperSurface,
+    hairline = StudioPalette.PaperHairline,
+    surfaceElevated = StudioPalette.PaperElevated,
+    linkAccent = StudioPalette.PaperLink,
+    isOled = false
 )
 
-val LocalExtendedColors = staticCompositionLocalOf { DarkExtended }
+val LocalExtendedColors = staticCompositionLocalOf { ObsidianExtended }
 
 val LocalAgentColors: ExtendedColors
     @Composable
     get() = LocalExtendedColors.current
 
-private val DarkColors = darkColorScheme(
-    primary = Color(0xFF60A5FA),
-    onPrimary = Color(0xFF071936),
-    primaryContainer = Color(0xFF1A2D4D),
-    onPrimaryContainer = Color(0xFFBFDBFE),
-    secondary = Color(0xFF34D399),
-    onSecondary = Color(0xFF042218),
-    secondaryContainer = Color(0xFF0E3427),
-    onSecondaryContainer = Color(0xFFA7F3D0),
-    tertiary = Color(0xFF818CF8),
-    onTertiary = Color(0xFF12143A),
-    tertiaryContainer = Color(0xFF262A56),
-    onTertiaryContainer = Color(0xFFE0E7FF),
-    background = Color(0xFF0D1117),
-    onBackground = Color(0xFFF1F5F9),
-    surface = Color(0xFF141923),
-    onSurface = Color(0xFFF1F5F9),
-    surfaceVariant = Color(0xFF1B2230),
-    onSurfaceVariant = Color(0xFF94A3B8),
-    outline = Color(0xFF334155),
-    outlineVariant = Color(0xFF263042),
-    error = Color(0xFFF87171),
-    onError = Color(0xFF2A0909)
+private val ObsidianColors = darkColorScheme(
+    primary = StudioPalette.ObsidianAccent,
+    onPrimary = Color(0xFF1F0C06),
+    primaryContainer = StudioPalette.ObsidianAccentContainer,
+    onPrimaryContainer = StudioPalette.ObsidianAccentOnContainer,
+    secondary = StudioPalette.DarkSuccess,
+    onSecondary = Color(0xFF042214),
+    secondaryContainer = Color(0xFF11291B),
+    onSecondaryContainer = Color(0xFFB6F5CB),
+    tertiary = StudioPalette.ObsidianLink,
+    onTertiary = Color(0xFF0B1C3D),
+    tertiaryContainer = Color(0xFF1B273D),
+    onTertiaryContainer = Color(0xFFD6E4FF),
+    background = StudioPalette.ObsidianCanvas,
+    onBackground = StudioPalette.ObsidianInk,
+    surface = StudioPalette.ObsidianSurface,
+    onSurface = StudioPalette.ObsidianInk,
+    surfaceVariant = StudioPalette.ObsidianElevated,
+    onSurfaceVariant = StudioPalette.ObsidianMuted,
+    outline = Color(0xFF3F3F39),
+    outlineVariant = StudioPalette.ObsidianHairline,
+    error = StudioPalette.DarkDanger,
+    onError = Color(0xFF2B0A0A)
 )
 
-private val LightColors = lightColorScheme(
-    primary = Color(0xFF2563EB),
+private val OledColors = darkColorScheme(
+    primary = StudioPalette.OledAccent,
+    onPrimary = Color(0xFF1F0C06),
+    primaryContainer = StudioPalette.OledAccentContainer,
+    onPrimaryContainer = StudioPalette.OledAccentOnContainer,
+    secondary = StudioPalette.DarkSuccess,
+    onSecondary = Color(0xFF042214),
+    secondaryContainer = Color(0xFF0C2215),
+    onSecondaryContainer = Color(0xFFB6F5CB),
+    tertiary = StudioPalette.ObsidianLink,
+    onTertiary = Color(0xFF0B1C3D),
+    tertiaryContainer = Color(0xFF141E30),
+    onTertiaryContainer = Color(0xFFD6E4FF),
+    background = StudioPalette.OledCanvas,
+    onBackground = StudioPalette.OledInk,
+    surface = StudioPalette.OledSurface,
+    onSurface = StudioPalette.OledInk,
+    surfaceVariant = StudioPalette.OledElevated,
+    onSurfaceVariant = StudioPalette.OledMuted,
+    outline = Color(0xFF33332E),
+    outlineVariant = StudioPalette.OledHairline,
+    error = StudioPalette.DarkDanger,
+    onError = Color(0xFF2B0A0A)
+)
+
+private val PaperColors = lightColorScheme(
+    primary = StudioPalette.PaperAccent,
     onPrimary = Color(0xFFFFFFFF),
-    primaryContainer = Color(0xFFDBEAFE),
-    onPrimaryContainer = Color(0xFF1E3A8A),
-    secondary = Color(0xFF059669),
+    primaryContainer = StudioPalette.PaperAccentContainer,
+    onPrimaryContainer = StudioPalette.PaperAccentOnContainer,
+    secondary = StudioPalette.LightSuccess,
     onSecondary = Color(0xFFFFFFFF),
-    secondaryContainer = Color(0xFFD1FAE5),
-    onSecondaryContainer = Color(0xFF064E3B),
-    tertiary = Color(0xFF4F46E5),
+    secondaryContainer = Color(0xFFDCFCE7),
+    onSecondaryContainer = Color(0xFF14532D),
+    tertiary = StudioPalette.PaperLink,
     onTertiary = Color(0xFFFFFFFF),
-    tertiaryContainer = Color(0xFFE0E7FF),
-    onTertiaryContainer = Color(0xFF312E81),
-    background = Color(0xFFF8FAFC),
-    onBackground = Color(0xFF0F172A),
-    surface = Color(0xFFFFFFFF),
-    onSurface = Color(0xFF0F172A),
-    surfaceVariant = Color(0xFFEEF2F7),
-    onSurfaceVariant = Color(0xFF475569),
-    outline = Color(0xFF94A3B8),
-    outlineVariant = Color(0xFFD5DDE8),
-    error = Color(0xFFDC2626),
+    tertiaryContainer = Color(0xFFDBEAFE),
+    onTertiaryContainer = Color(0xFF1E3A8A),
+    background = StudioPalette.PaperCanvas,
+    onBackground = StudioPalette.PaperInk,
+    surface = StudioPalette.PaperSurface,
+    onSurface = StudioPalette.PaperInk,
+    surfaceVariant = StudioPalette.PaperElevated,
+    onSurfaceVariant = StudioPalette.PaperMuted,
+    outline = Color(0xFFC8C4B8),
+    outlineVariant = StudioPalette.PaperHairline,
+    error = StudioPalette.LightDanger,
     onError = Color(0xFFFFFFFF)
 )
 
-private val AppTypography = Typography(
-    titleLarge = TextStyle(fontSize = 20.sp, fontWeight = FontWeight.SemiBold, letterSpacing = (-0.2).sp),
-    titleMedium = TextStyle(fontSize = 15.sp, fontWeight = FontWeight.SemiBold),
-    bodyMedium = TextStyle(fontSize = 14.sp, lineHeight = 21.sp),
-    bodySmall = TextStyle(fontSize = 12.sp, lineHeight = 17.sp),
-    labelSmall = TextStyle(fontSize = 11.sp, fontWeight = FontWeight.Medium, fontFamily = FontFamily.SansSerif)
+private val StudioTypography = Typography(
+    headlineSmall = TextStyle(fontSize = 24.sp, lineHeight = 30.sp, fontWeight = FontWeight.SemiBold, letterSpacing = (-0.4).sp),
+    titleLarge = TextStyle(fontSize = 20.sp, lineHeight = 26.sp, fontWeight = FontWeight.SemiBold, letterSpacing = (-0.25).sp),
+    titleMedium = TextStyle(fontSize = 15.5.sp, lineHeight = 21.sp, fontWeight = FontWeight.SemiBold, letterSpacing = (-0.1).sp),
+    bodyLarge = TextStyle(fontSize = 15.sp, lineHeight = 23.sp, fontWeight = FontWeight.Normal),
+    bodyMedium = TextStyle(fontSize = 14.sp, lineHeight = 21.sp, fontWeight = FontWeight.Normal),
+    bodySmall = TextStyle(fontSize = 12.sp, lineHeight = 17.sp, fontWeight = FontWeight.Normal),
+    labelMedium = TextStyle(fontSize = 12.sp, fontWeight = FontWeight.Medium, letterSpacing = 0.1.sp),
+    labelSmall = TextStyle(fontSize = 10.5.sp, fontWeight = FontWeight.Medium, letterSpacing = 0.4.sp, fontFamily = FontFamily.SansSerif)
 )
+
+fun resolveStudioPalettePair(
+    preference: ThemePreference,
+    systemDark: Boolean
+): Pair<androidx.compose.material3.ColorScheme, ExtendedColors> = when (preference) {
+    ThemePreference.OLED -> OledColors to OledExtended
+    ThemePreference.DARK -> ObsidianColors to ObsidianExtended
+    ThemePreference.LIGHT -> PaperColors to PaperExtended
+    ThemePreference.SYSTEM -> if (systemDark) ObsidianColors to ObsidianExtended else PaperColors to PaperExtended
+}
 
 @Composable
 fun LocalAgentTheme(
     preference: ThemePreference = ThemePreference.SYSTEM,
     content: @Composable () -> Unit
 ) {
+    val systemDark = isSystemInDarkTheme()
     val isDark = when (preference) {
-        ThemePreference.SYSTEM -> isSystemInDarkTheme()
-        ThemePreference.DARK -> true
+        ThemePreference.SYSTEM -> systemDark
+        ThemePreference.DARK, ThemePreference.OLED -> true
         ThemePreference.LIGHT -> false
     }
-    val colors = if (isDark) DarkColors else LightColors
-    val extended = if (isDark) DarkExtended else LightExtended
+    val (colors, extended) = resolveStudioPalettePair(preference, systemDark)
+
+    // Dynamic Status & Navigation Bar icon contrast sync (v1.4.5 Tactile Polish Pack)
+    val view = LocalView.current
+    if (!view.isInEditMode) {
+        SideEffect {
+            val activity = view.context.findActivity()
+            if (activity != null) {
+                val controller = WindowCompat.getInsetsController(activity.window, view)
+                controller.isAppearanceLightStatusBars = !isDark
+                controller.isAppearanceLightNavigationBars = !isDark
+            }
+        }
+    }
 
     CompositionLocalProvider(LocalExtendedColors provides extended) {
         MaterialTheme(
             colorScheme = colors,
-            typography = AppTypography,
+            typography = StudioTypography,
             content = content
         )
     }
+}
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
 }

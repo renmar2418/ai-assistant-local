@@ -11,6 +11,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.JsonPrimitive
 import java.net.URI
 
 data class BrowserUiState(
@@ -38,12 +39,16 @@ class BrowserController {
     @Volatile
     var delegate: BrowserBridgeDelegate? = null
 
+    @Volatile
+    private var pendingPageLoad: CompletableDeferred<Unit>? = null
+
     fun onPageStarted(url: String) {
         _uiState.value = _uiState.value.copy(currentUrl = url, isLoading = true)
     }
 
     fun onPageFinished(url: String, title: String) {
         _uiState.value = _uiState.value.copy(currentUrl = url, title = title, isLoading = false)
+        pendingPageLoad?.complete(Unit)
     }
 
     fun setAgentBanner(message: String?) {
@@ -67,14 +72,33 @@ class BrowserController {
         url.trim()
     }
 
-    suspend fun navigate(url: String, policy: PermissionPolicy): Result<String> = runCatching {
+    private suspend fun <T> runOnMainOrDirect(block: suspend () -> T): T {
+        return try {
+            withContext(Dispatchers.Main.immediate) { block() }
+        } catch (_: IllegalStateException) {
+            // JVM unit tests without Android Main looper
+            block()
+        }
+    }
+
+    suspend fun navigate(url: String, policy: PermissionPolicy, waitForLoadMs: Long = 12_000L): Result<String> = runCatching {
         val safeUrl = checkEgressAllowed(url, policy).getOrThrow()
         setAgentBanner("Agent navigating to $safeUrl")
-        withContext(Dispatchers.Main.immediate) {
-            delegate?.loadUrl(safeUrl)
+        val d = delegate
+        val deferred = if (d != null) CompletableDeferred<Unit>().also { pendingPageLoad = it } else null
+        runOnMainOrDirect {
+            d?.loadUrl(safeUrl)
         }
         _uiState.value = _uiState.value.copy(currentUrl = safeUrl)
-        "Navigated built-in browser to $safeUrl"
+        if (deferred != null) {
+            val loaded = withTimeoutOrNull(waitForLoadMs.coerceIn(500L, 25_000L)) { deferred.await() } != null
+            if (pendingPageLoad === deferred) pendingPageLoad = null
+            setAgentBanner(null)
+            if (loaded) "Navigated built-in browser to $safeUrl (page loaded)"
+            else "Navigated built-in browser to $safeUrl (still loading; you can call browser_read_page shortly)"
+        } else {
+            "Navigated built-in browser to $safeUrl"
+        }
     }
 
     suspend fun readPageText(): Result<String> = runCatching {
@@ -91,7 +115,7 @@ class BrowserController {
             })();
         """.trimIndent()
         val raw = withTimeoutOrNull(8_000L) {
-            withContext(Dispatchers.Main.immediate) { d.evaluateJs(js) }
+            runOnMainOrDirect { d.evaluateJs(js) }
         } ?: error("Timed out reading page")
         val cleaned = unescapeJsString(raw)
         _uiState.value = _uiState.value.copy(lastExtractedText = cleaned, agentStatusBanner = null)
@@ -101,11 +125,12 @@ class BrowserController {
     suspend fun clickElement(selectorOrText: String): Result<String> = runCatching {
         val d = delegate ?: error("Browser WebView not attached. Open the Browser tab first.")
         setAgentBanner("Agent clicking: $selectorOrText")
-        val escaped = selectorOrText.replace("\\", "\\\\").replace("'", "\\'")
+        val jsLiteral = JsonPrimitive(selectorOrText).toString()
         val js = """
             (function() {
-                var q = '$escaped';
-                var el = document.querySelector(q);
+                var q = $jsLiteral;
+                var el = null;
+                try { el = document.querySelector(q); } catch (e) { el = null; }
                 if (!el) {
                     el = Array.from(document.querySelectorAll('a,button,input[type=submit]'))
                         .find(n => (n.innerText || n.value || '').toLowerCase().includes(q.toLowerCase()));
@@ -114,7 +139,7 @@ class BrowserController {
                 return 'NOT_FOUND';
             })();
         """.trimIndent()
-        val res = unescapeJsString(withContext(Dispatchers.Main.immediate) { d.evaluateJs(js) })
+        val res = unescapeJsString(runOnMainOrDirect { d.evaluateJs(js) })
         setAgentBanner(null)
         res
     }
@@ -122,19 +147,21 @@ class BrowserController {
     suspend fun fillInput(selector: String, value: String): Result<String> = runCatching {
         val d = delegate ?: error("Browser WebView not attached. Open the Browser tab first.")
         setAgentBanner("Agent filling field: $selector")
-        val escSel = selector.replace("\\", "\\\\").replace("'", "\\'")
-        val escVal = value.replace("\\", "\\\\").replace("'", "\\'")
+        val jsSel = JsonPrimitive(selector).toString()
+        val jsVal = JsonPrimitive(value).toString()
         val js = """
             (function() {
-                var el = document.querySelector('$escSel') || document.querySelector('input,textarea');
+                var el = null;
+                try { el = document.querySelector($jsSel); } catch (e) { el = null; }
+                if (!el) el = document.querySelector('input,textarea');
                 if (!el) return 'NOT_FOUND';
-                el.value = '$escVal';
+                el.value = $jsVal;
                 el.dispatchEvent(new Event('input', { bubbles: true }));
                 el.dispatchEvent(new Event('change', { bubbles: true }));
                 return 'FILLED:' + (el.name || el.id || el.tagName);
             })();
         """.trimIndent()
-        val res = unescapeJsString(withContext(Dispatchers.Main.immediate) { d.evaluateJs(js) })
+        val res = unescapeJsString(runOnMainOrDirect { d.evaluateJs(js) })
         setAgentBanner(null)
         res
     }

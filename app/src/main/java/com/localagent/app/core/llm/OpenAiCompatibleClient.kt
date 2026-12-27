@@ -1,11 +1,16 @@
 package com.localagent.app.core.llm
 
+import com.localagent.app.core.model.ChatMessage
 import com.localagent.app.core.model.ChatRole
 import com.localagent.app.core.model.ModelProviderType
 import com.localagent.app.core.model.ToolCallRequest
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.*
 import okhttp3.MediaType.Companion.toMediaType
@@ -19,7 +24,11 @@ import java.util.concurrent.TimeUnit
 
 /**
  * OpenAI-compatible client for LAN Ollama / LM Studio / llama.cpp-server / cloud endpoints.
- * Supports full Server-Sent Events (SSE) token, reasoning_content, and incremental tool_calls streaming.
+ * Features (v1.4.4):
+ * - Transparent dispatch to [AnthropicMessagesClient] for `api.anthropic.com` / `sk-ant-` keys.
+ * - Immediate OkHttp `call.cancel()` on coroutine cancellation (zero 120s socket leaks on Stop).
+ * - Full SSE streaming with `stream_options.include_usage` (graceful fallback on older servers).
+ * - Same-model XML `<tool_call>` fallback when a cloud/free model rejects native `tools` (HTTP 400).
  */
 class OpenAiCompatibleClient(
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
@@ -30,34 +39,74 @@ class OpenAiCompatibleClient(
     override val providerType: ModelProviderType = ModelProviderType.OPENAI_COMPATIBLE
     private val json = Json { ignoreUnknownKeys = true }
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
+    private val anthropicClient = AnthropicMessagesClient(httpClient)
 
-    private fun buildRequestBody(request: LlmRequest, stream: Boolean): String {
+    private fun buildRequestBody(
+        request: LlmRequest,
+        stream: Boolean,
+        includeStreamOptions: Boolean = stream,
+        forceXmlTools: Boolean = false
+    ): String {
         val cfg = request.config
-        val compacted = TokenBudgetManager.compactMessages(request.messages, cfg.contextLength)
+        val baseMessages = if (forceXmlTools && request.tools.isNotEmpty()) {
+            injectXmlToolInstructions(request.messages, request.tools)
+        } else {
+            request.messages
+        }
+        val compacted = TokenBudgetManager.compactMessages(baseMessages, cfg.contextLength)
         val bodyJson = buildJsonObject {
             put("model", cfg.modelName)
             put("temperature", cfg.temperature)
             put("max_tokens", cfg.maxTokens)
             if (stream) {
                 put("stream", true)
+                if (includeStreamOptions) {
+                    putJsonObject("stream_options") {
+                        put("include_usage", true)
+                    }
+                }
+            }
+            if (request.requireJson && request.tools.isEmpty()) {
+                putJsonObject("response_format") {
+                    put("type", "json_object")
+                }
             }
             putJsonArray("messages") {
                 for (m in compacted) {
-                    addJsonObject {
-                        put("role", m.role.name.lowercase())
-                        put("content", m.content)
-                        if (m.role == ChatRole.TOOL && m.toolCallId != null) {
-                            put("tool_call_id", m.toolCallId)
+                    if (forceXmlTools && m.role == ChatRole.TOOL) {
+                        addJsonObject {
+                            put("role", "user")
+                            put("content", "<tool_response name=\"${m.toolName ?: "tool"}\">\n${m.content}\n</tool_response>")
                         }
-                        if (m.toolCalls.isNotEmpty()) {
-                            putJsonArray("tool_calls") {
-                                for (tc in m.toolCalls) {
-                                    addJsonObject {
-                                        put("id", tc.id)
-                                        put("type", "function")
-                                        putJsonObject("function") {
-                                            put("name", tc.name)
-                                            put("arguments", tc.argumentsJson)
+                    } else if (forceXmlTools && m.role == ChatRole.ASSISTANT && m.toolCalls.isNotEmpty()) {
+                        val xml = ToolSchemaParser.formatAssistantToolCallsAsXml(m.toolCalls)
+                        val combined = listOf(m.content, xml).filter { it.isNotBlank() }.joinToString("\n")
+                        addJsonObject {
+                            put("role", "assistant")
+                            put("content", combined)
+                        }
+                    } else {
+                        addJsonObject {
+                            put("role", m.role.name.lowercase())
+                            if (m.role == ChatRole.ASSISTANT && m.toolCalls.isNotEmpty() && m.content.isBlank()) {
+                                put("content", JsonNull)
+                            } else {
+                                put("content", m.content)
+                            }
+                            if (m.role == ChatRole.TOOL) {
+                                m.toolCallId?.let { put("tool_call_id", it) }
+                                m.toolName?.takeIf { it.isNotBlank() }?.let { put("name", it) }
+                            }
+                            if (m.toolCalls.isNotEmpty()) {
+                                putJsonArray("tool_calls") {
+                                    for (tc in m.toolCalls) {
+                                        addJsonObject {
+                                            put("id", tc.id)
+                                            put("type", "function")
+                                            putJsonObject("function") {
+                                                put("name", tc.name)
+                                                put("arguments", tc.argumentsJson)
+                                            }
                                         }
                                     }
                                 }
@@ -66,7 +115,7 @@ class OpenAiCompatibleClient(
                     }
                 }
             }
-            if (request.tools.isNotEmpty()) {
+            if (!forceXmlTools && request.tools.isNotEmpty()) {
                 put("tools", ToolSchemaParser.buildOpenAiToolsJson(request.tools))
                 put("tool_choice", "auto")
             }
@@ -74,177 +123,256 @@ class OpenAiCompatibleClient(
         return bodyJson.toString()
     }
 
-    override suspend fun generate(request: LlmRequest): LlmResponse = withContext(Dispatchers.IO) {
-        val start = System.currentTimeMillis()
+    private fun injectXmlToolInstructions(
+        messages: List<ChatMessage>,
+        tools: List<com.localagent.app.core.tools.ToolDefinition>
+    ): List<ChatMessage> {
+        val toolPrompt = ToolSchemaParser.buildCompactToolPrompt(tools, ultraCompact = false)
+        val firstSysIdx = messages.indexOfFirst { it.role == ChatRole.SYSTEM }
+        return if (firstSysIdx >= 0) {
+            messages.mapIndexed { idx, m ->
+                if (idx == firstSysIdx) m.copy(content = "${m.content}\n\n$toolPrompt") else m
+            }
+        } else {
+            listOf(ChatMessage("xml-tools-sys", ChatRole.SYSTEM, toolPrompt)) + messages
+        }
+    }
+
+    override suspend fun generate(request: LlmRequest): LlmResponse {
         val cfg = request.config
         val normalizedBase = normalizeBaseUrl(cfg.baseUrl)
+        if (AnthropicMessagesClient.isAnthropicTarget(normalizedBase, cfg.apiKey, cfg.activeCloudPresetId)) {
+            return anthropicClient.generate(request.copy(config = cfg.copy(baseUrl = normalizedBase)))
+        }
+        return executeGenerate(request, normalizedBase, forceXmlTools = false)
+    }
+
+    private suspend fun executeGenerate(
+        request: LlmRequest,
+        normalizedBase: String,
+        forceXmlTools: Boolean
+    ): LlmResponse = coroutineScope {
+        val start = System.currentTimeMillis()
+        val cfg = request.config
         val endpoint = "$normalizedBase/chat/completions"
         val compacted = TokenBudgetManager.compactMessages(request.messages, cfg.contextLength)
 
         val reqBuilder = Request.Builder()
             .url(endpoint)
-            .post(buildRequestBody(request, stream = false).toRequestBody(jsonMediaType))
+            .post(buildRequestBody(request, stream = false, includeStreamOptions = false, forceXmlTools = forceXmlTools).toRequestBody(jsonMediaType))
         applyCommonHeaders(reqBuilder, normalizedBase, cfg.apiKey)
 
-        httpClient.newCall(reqBuilder.build()).execute().use { resp ->
-            val rawBody = resp.body?.string().orEmpty()
-            if (!resp.isSuccessful) {
-                throw IllegalStateException(formatHttpError(endpoint, resp.code, rawBody, resp.header("Retry-After")))
+        val call = httpClient.newCall(reqBuilder.build())
+        val cancelWatcher = launch(start = CoroutineStart.UNDISPATCHED) {
+            try { awaitCancellation() } finally { call.cancel() }
+        }
+        try {
+            withContext(Dispatchers.IO) {
+                call.execute().use { resp ->
+                    val rawBody = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) {
+                        if (!forceXmlTools && request.tools.isNotEmpty() && resp.code in setOf(400, 422) && isToolUnsupportedBody(rawBody)) {
+                            return@withContext executeGenerate(request, normalizedBase, forceXmlTools = true)
+                        }
+                        throw IllegalStateException(formatHttpError(endpoint, resp.code, rawBody, resp.header("Retry-After")))
+                    }
+                    parseNonStreamingResponse(rawBody, endpoint, request, compacted, start)
+                }
             }
-            parseNonStreamingResponse(rawBody, endpoint, request, compacted, start)
+        } finally {
+            cancelWatcher.cancel()
         }
     }
 
-    override fun streamGenerate(request: LlmRequest): Flow<LlmStreamChunk> = channelFlow {
-        val start = System.currentTimeMillis()
+    override fun streamGenerate(request: LlmRequest): Flow<LlmStreamChunk> {
         val cfg = request.config
         val normalizedBase = normalizeBaseUrl(cfg.baseUrl)
+        if (AnthropicMessagesClient.isAnthropicTarget(normalizedBase, cfg.apiKey, cfg.activeCloudPresetId)) {
+            return anthropicClient.streamGenerate(request.copy(config = cfg.copy(baseUrl = normalizedBase)))
+        }
+        return streamOpenAi(request, normalizedBase, includeStreamOptions = true, forceXmlTools = false)
+    }
+
+    private fun streamOpenAi(
+        request: LlmRequest,
+        normalizedBase: String,
+        includeStreamOptions: Boolean,
+        forceXmlTools: Boolean
+    ): Flow<LlmStreamChunk> = channelFlow {
+        val start = System.currentTimeMillis()
+        val cfg = request.config
         val endpoint = "$normalizedBase/chat/completions"
         val compacted = TokenBudgetManager.compactMessages(request.messages, cfg.contextLength)
 
         val reqBuilder = Request.Builder()
             .url(endpoint)
             .header("Accept", "text/event-stream")
-            .post(buildRequestBody(request, stream = true).toRequestBody(jsonMediaType))
+            .post(buildRequestBody(request, stream = true, includeStreamOptions = includeStreamOptions, forceXmlTools = forceXmlTools).toRequestBody(jsonMediaType))
         applyCommonHeaders(reqBuilder, normalizedBase, cfg.apiKey)
 
-        withContext(Dispatchers.IO) {
-            httpClient.newCall(reqBuilder.build()).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    val errBody = resp.body?.string().orEmpty()
-                    throw IllegalStateException(formatHttpError(endpoint, resp.code, errBody, resp.header("Retry-After")))
-                }
-                val contentType = resp.header("Content-Type").orEmpty().lowercase()
-                if (!contentType.contains("text/event-stream")) {
-                    // Server ignored stream=true and returned normal JSON (or HTML on wrong URL)
-                    val rawBody = resp.body?.string().orEmpty()
-                    val parsed = parseNonStreamingResponse(rawBody, endpoint, request, compacted, start)
-                    if (parsed.thinking.isNotEmpty()) send(LlmStreamChunk(thinkingDelta = parsed.thinking))
-                    if (parsed.content.isNotEmpty()) send(LlmStreamChunk(delta = parsed.content))
-                    send(LlmStreamChunk(done = true, finalResponse = parsed))
-                    return@use
-                }
+        val call = httpClient.newCall(reqBuilder.build())
+        val cancelWatcher = launch(start = CoroutineStart.UNDISPATCHED) {
+            try { awaitCancellation() } finally { call.cancel() }
+        }
 
-                val tagParser = StreamTagParser()
-                val rawContentBuf = StringBuilder()
-                val reasoningBuf = StringBuilder()
-                val toolAccum = LinkedHashMap<Int, ToolCallAccumulator>()
-                var promptTokens = 0
-                var completionTokens = 0
+        try {
+            withContext(Dispatchers.IO) {
+                var retryWithoutStreamOptions = false
+                var retryWithXmlTools = false
 
-                val reader = BufferedReader(InputStreamReader(resp.body!!.byteStream(), Charsets.UTF_8))
-                var line: String?
-                while (reader.readLine().also { line = it } != null) {
-                    val trimmed = line!!.trim()
-                    if (!trimmed.startsWith("data:")) continue
-                    val payload = trimmed.removePrefix("data:").trim()
-                    if (payload == "[DONE]" || payload.isEmpty()) break
-
-                    val root = runCatching { json.parseToJsonElement(payload).jsonObject }.getOrNull() ?: continue
-                    // Handle OpenRouter/OpenAI inline SSE error frames (often sent over HTTP 200)
-                    root["error"]?.let { errElem ->
-                        val errObj = runCatching { errElem.jsonObject }.getOrNull()
-                        val code = errObj?.get("code")?.jsonPrimitive?.contentOrNull ?: "500"
-                        val msg = errObj?.get("message")?.jsonPrimitive?.contentOrNull ?: errElem.toString().take(240)
-                        throw IllegalStateException("OpenAI-compatible endpoint HTTP $code: $msg")
+                call.execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        val errBody = resp.body?.string().orEmpty()
+                        if (includeStreamOptions && resp.code in setOf(400, 422) && errBody.contains("stream_options", ignoreCase = true)) {
+                            retryWithoutStreamOptions = true
+                            return@use
+                        }
+                        if (!forceXmlTools && request.tools.isNotEmpty() && resp.code in setOf(400, 422) && isToolUnsupportedBody(errBody)) {
+                            retryWithXmlTools = true
+                            return@use
+                        }
+                        throw IllegalStateException(formatHttpError(endpoint, resp.code, errBody, resp.header("Retry-After")))
                     }
-                    root["usage"]?.jsonObject?.let { u ->
-                        u["prompt_tokens"]?.jsonPrimitive?.intOrNull?.let { promptTokens = it }
-                        u["completion_tokens"]?.jsonPrimitive?.intOrNull?.let { completionTokens = it }
-                    }
-                    val delta = root["choices"]?.jsonArray?.firstOrNull()?.jsonObject?.get("delta")?.jsonObject ?: continue
-
-                    val reasoningDelta = delta["reasoning_content"]?.jsonPrimitive?.contentOrNull
-                        ?: delta["reasoning"]?.jsonPrimitive?.contentOrNull
-                    if (!reasoningDelta.isNullOrEmpty()) {
-                        reasoningBuf.append(reasoningDelta)
-                        send(LlmStreamChunk(thinkingDelta = reasoningDelta))
+                    val contentType = resp.header("Content-Type").orEmpty().lowercase()
+                    if (!contentType.contains("text/event-stream")) {
+                        val rawBody = resp.body?.string().orEmpty()
+                        val parsed = parseNonStreamingResponse(rawBody, endpoint, request, compacted, start)
+                        if (parsed.thinking.isNotEmpty()) send(LlmStreamChunk(thinkingDelta = parsed.thinking))
+                        if (parsed.content.isNotEmpty()) send(LlmStreamChunk(delta = parsed.content))
+                        send(LlmStreamChunk(done = true, finalResponse = parsed))
+                        return@use
                     }
 
-                    val textDelta = delta["content"]?.jsonPrimitive?.contentOrNull
-                    if (!textDelta.isNullOrEmpty()) {
-                        rawContentBuf.append(textDelta)
-                        for (ev in tagParser.push(textDelta)) {
-                            when (ev) {
-                                is ParsedStreamChunk.ProseDelta -> send(LlmStreamChunk(delta = ev.text))
-                                is ParsedStreamChunk.ThinkingDelta -> send(LlmStreamChunk(thinkingDelta = ev.text))
-                                is ParsedStreamChunk.ToolCallDrafting -> send(LlmStreamChunk(toolCallDraftName = ev.toolName))
+                    val tagParser = StreamTagParser()
+                    val rawContentBuf = StringBuilder()
+                    val reasoningBuf = StringBuilder()
+                    val toolAccum = LinkedHashMap<Int, ToolCallAccumulator>()
+                    var promptTokens = 0
+                    var completionTokens = 0
+
+                    val reader = BufferedReader(InputStreamReader(resp.body!!.byteStream(), Charsets.UTF_8))
+                    var line: String?
+                    while (reader.readLine().also { line = it } != null) {
+                        val trimmed = line!!.trim()
+                        if (!trimmed.startsWith("data:")) continue
+                        val payload = trimmed.removePrefix("data:").trim()
+                        if (payload == "[DONE]" || payload.isEmpty()) break
+
+                        val root = runCatching { json.parseToJsonElement(payload).jsonObject }.getOrNull() ?: continue
+                        root["error"]?.let { errElem ->
+                            val errObj = runCatching { errElem.jsonObject }.getOrNull()
+                            val code = errObj?.get("code")?.jsonPrimitive?.contentOrNull ?: "500"
+                            val msg = errObj?.get("message")?.jsonPrimitive?.contentOrNull ?: errElem.toString().take(240)
+                            throw IllegalStateException("OpenAI-compatible endpoint HTTP $code: $msg")
+                        }
+                        root["usage"]?.jsonObject?.let { u ->
+                            u["prompt_tokens"]?.jsonPrimitive?.intOrNull?.let { promptTokens = it }
+                            u["completion_tokens"]?.jsonPrimitive?.intOrNull?.let { completionTokens = it }
+                        }
+                        val delta = root["choices"]?.jsonArray?.firstOrNull()?.jsonObject?.get("delta")?.jsonObject ?: continue
+
+                        val reasoningDelta = delta["reasoning_content"]?.jsonPrimitive?.contentOrNull
+                            ?: delta["reasoning"]?.jsonPrimitive?.contentOrNull
+                        if (!reasoningDelta.isNullOrEmpty()) {
+                            reasoningBuf.append(reasoningDelta)
+                            send(LlmStreamChunk(thinkingDelta = reasoningDelta))
+                        }
+
+                        val textDelta = delta["content"]?.jsonPrimitive?.contentOrNull
+                        if (!textDelta.isNullOrEmpty()) {
+                            rawContentBuf.append(textDelta)
+                            for (ev in tagParser.push(textDelta)) {
+                                when (ev) {
+                                    is ParsedStreamChunk.ProseDelta -> send(LlmStreamChunk(delta = ev.text))
+                                    is ParsedStreamChunk.ThinkingDelta -> send(LlmStreamChunk(thinkingDelta = ev.text))
+                                    is ParsedStreamChunk.ToolCallDrafting -> send(LlmStreamChunk(toolCallDraftName = ev.toolName))
+                                }
                             }
+                        }
+
+                        delta["tool_calls"]?.jsonArray?.forEach { tcElem ->
+                            val tcObj = tcElem.jsonObject
+                            val idx = tcObj["index"]?.jsonPrimitive?.intOrNull ?: toolAccum.size
+                            val acc = toolAccum.getOrPut(idx) { ToolCallAccumulator() }
+                            tcObj["id"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }?.let { acc.id = it }
+                            val fn = tcObj["function"]?.jsonObject
+                            val namePiece = fn?.get("name")?.jsonPrimitive?.contentOrNull
+                            if (!namePiece.isNullOrEmpty()) {
+                                val wasEmpty = acc.name.isEmpty()
+                                acc.name.append(namePiece)
+                                if (wasEmpty) {
+                                    send(LlmStreamChunk(toolCallDraftName = acc.name.toString()))
+                                }
+                            }
+                            fn?.get("arguments")?.jsonPrimitive?.contentOrNull?.let { acc.args.append(it) }
                         }
                     }
 
-                    delta["tool_calls"]?.jsonArray?.forEach { tcElem ->
-                        val tcObj = tcElem.jsonObject
-                        val idx = tcObj["index"]?.jsonPrimitive?.intOrNull ?: toolAccum.size
-                        val acc = toolAccum.getOrPut(idx) { ToolCallAccumulator() }
-                        tcObj["id"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }?.let { acc.id = it }
-                        val fn = tcObj["function"]?.jsonObject
-                        val namePiece = fn?.get("name")?.jsonPrimitive?.contentOrNull
-                        if (!namePiece.isNullOrEmpty()) {
-                            val wasEmpty = acc.name.isEmpty()
-                            acc.name.append(namePiece)
-                            if (wasEmpty) {
-                                send(LlmStreamChunk(toolCallDraftName = acc.name.toString()))
-                            }
+                    for (ev in tagParser.finish()) {
+                        when (ev) {
+                            is ParsedStreamChunk.ProseDelta -> send(LlmStreamChunk(delta = ev.text))
+                            is ParsedStreamChunk.ThinkingDelta -> send(LlmStreamChunk(thinkingDelta = ev.text))
+                            is ParsedStreamChunk.ToolCallDrafting -> send(LlmStreamChunk(toolCallDraftName = ev.toolName))
                         }
-                        fn?.get("arguments")?.jsonPrimitive?.contentOrNull?.let { acc.args.append(it) }
                     }
-                }
 
-                for (ev in tagParser.finish()) {
-                    when (ev) {
-                        is ParsedStreamChunk.ProseDelta -> send(LlmStreamChunk(delta = ev.text))
-                        is ParsedStreamChunk.ThinkingDelta -> send(LlmStreamChunk(thinkingDelta = ev.text))
-                        is ParsedStreamChunk.ToolCallDrafting -> send(LlmStreamChunk(toolCallDraftName = ev.toolName))
+                    val parsedCalls = toolAccum.values.mapNotNull { acc ->
+                        val name = acc.name.toString().trim()
+                        if (name.isEmpty()) return@mapNotNull null
+                        val rawArgs = acc.args.toString().ifBlank { "{}" }
+                        val cleanArgs = runCatching { json.parseToJsonElement(rawArgs); rawArgs }
+                            .getOrElse { ToolSchemaParser.repairMalformedJson(rawArgs) }
+                        ToolCallRequest(
+                            id = acc.id.ifBlank { "tc-${UUID.randomUUID().toString().take(8)}" },
+                            name = name,
+                            argumentsJson = cleanArgs,
+                            idempotencyKey = ToolSchemaParser.computeIdempotencyKey(name, cleanArgs)
+                        )
                     }
-                }
 
-                val parsedCalls = toolAccum.values.mapNotNull { acc ->
-                    val name = acc.name.toString().trim()
-                    if (name.isEmpty()) return@mapNotNull null
-                    val rawArgs = acc.args.toString().ifBlank { "{}" }
-                    val cleanArgs = runCatching { json.parseToJsonElement(rawArgs); rawArgs }
-                        .getOrElse { ToolSchemaParser.repairMalformedJson(rawArgs) }
-                    ToolCallRequest(
-                        id = acc.id.ifBlank { "tc-${UUID.randomUUID().toString().take(8)}" },
-                        name = name,
-                        argumentsJson = cleanArgs,
-                        idempotencyKey = ToolSchemaParser.computeIdempotencyKey(name, cleanArgs)
-                    )
-                }
+                    val rawText = rawContentBuf.toString()
+                    val (withoutThink, embeddedThink) = StreamTagParser.stripThinkingTags(rawText)
+                    val combinedThink = listOf(reasoningBuf.toString().trim(), embeddedThink)
+                        .filter { it.isNotEmpty() }
+                        .joinToString("\n")
+                    val knownNames = request.tools.map { it.name }.toSet()
+                    val (cleanContent, fallbackCalls) = if (parsedCalls.isEmpty()) {
+                        ToolSchemaParser.extractToolCalls(withoutThink, knownNames)
+                    } else {
+                        withoutThink to emptyList()
+                    }
 
-                val rawText = rawContentBuf.toString()
-                val (withoutThink, embeddedThink) = StreamTagParser.stripThinkingTags(rawText)
-                val combinedThink = listOf(reasoningBuf.toString().trim(), embeddedThink)
-                    .filter { it.isNotEmpty() }
-                    .joinToString("\n")
-                val knownNames = request.tools.map { it.name }.toSet()
-                val (cleanContent, fallbackCalls) = if (parsedCalls.isEmpty()) {
-                    ToolSchemaParser.extractToolCalls(withoutThink, knownNames)
-                } else {
-                    withoutThink to emptyList()
-                }
+                    val elapsed = (System.currentTimeMillis() - start).coerceAtLeast(1L)
+                    val compToks = if (completionTokens > 0) completionTokens else TokenBudgetManager.estimateTokens(rawText + combinedThink)
+                    val tps = if (compToks > 0) compToks * 1000.0 / elapsed else 0.0
+                    val modeTag = if (forceXmlTools) " xml-tools" else ""
 
-                val elapsed = (System.currentTimeMillis() - start).coerceAtLeast(1L)
-                val compToks = if (completionTokens > 0) completionTokens else TokenBudgetManager.estimateTokens(rawText + combinedThink)
-                val tps = if (compToks > 0) compToks * 1000.0 / elapsed else 0.0
-
-                send(
-                    LlmStreamChunk(
-                        done = true,
-                        finalResponse = LlmResponse(
-                            content = cleanContent,
-                            thinking = combinedThink,
-                            toolCalls = if (parsedCalls.isNotEmpty()) parsedCalls else fallbackCalls,
-                            promptTokens = if (promptTokens > 0) promptTokens else TokenBudgetManager.estimateTokens(compacted),
-                            completionTokens = compToks,
-                            tokensPerSec = tps,
-                            latencyMs = elapsed,
-                            providerName = "openai-compat (${cfg.modelName})"
+                    send(
+                        LlmStreamChunk(
+                            done = true,
+                            finalResponse = LlmResponse(
+                                content = cleanContent,
+                                thinking = combinedThink,
+                                toolCalls = if (parsedCalls.isNotEmpty()) parsedCalls else fallbackCalls,
+                                promptTokens = if (promptTokens > 0) promptTokens else TokenBudgetManager.estimateTokens(compacted),
+                                completionTokens = compToks,
+                                tokensPerSec = tps,
+                                latencyMs = elapsed,
+                                providerName = "openai-compat (${cfg.modelName}$modeTag)"
+                            )
                         )
                     )
-                )
+                }
+
+                if (retryWithoutStreamOptions) {
+                    streamOpenAi(request, normalizedBase, includeStreamOptions = false, forceXmlTools = forceXmlTools).collect { send(it) }
+                } else if (retryWithXmlTools) {
+                    streamOpenAi(request, normalizedBase, includeStreamOptions = includeStreamOptions, forceXmlTools = true).collect { send(it) }
+                }
             }
+        } finally {
+            cancelWatcher.cancel()
+            call.cancel()
         }
     }
 
@@ -252,7 +380,7 @@ class OpenAiCompatibleClient(
         rawBody: String,
         endpoint: String,
         request: LlmRequest,
-        compacted: List<com.localagent.app.core.model.ChatMessage>,
+        compacted: List<ChatMessage>,
         start: Long
     ): LlmResponse {
         val trimmed = rawBody.trimStart()
@@ -325,7 +453,7 @@ class OpenAiCompatibleClient(
     }
 
     /**
-     * Fetches live model IDs from any OpenAI-compatible `GET /models` endpoint (Gemini, Groq, OpenRouter, Cerebras, Ollama).
+     * Fetches live model IDs from any OpenAI-compatible `GET /models` endpoint (and Anthropic `GET /v1/models`).
      * Sorts `:free` models and `openrouter/free` first so free tiers are immediately visible.
      */
     suspend fun fetchAvailableModels(baseUrl: String, apiKey: String): Result<List<String>> = withContext(Dispatchers.IO) {
@@ -333,7 +461,12 @@ class OpenAiCompatibleClient(
             val normalized = normalizeBaseUrl(baseUrl)
             val endpoint = "$normalized/models"
             val reqBuilder = Request.Builder().url(endpoint).get()
-            applyCommonHeaders(reqBuilder, normalized, apiKey)
+            if (AnthropicMessagesClient.isAnthropicTarget(normalized, apiKey)) {
+                reqBuilder.header("x-api-key", apiKey.trim())
+                reqBuilder.header("anthropic-version", AnthropicMessagesClient.ANTHROPIC_VERSION)
+            } else {
+                applyCommonHeaders(reqBuilder, normalized, apiKey)
+            }
             httpClient.newCall(reqBuilder.build()).execute().use { resp ->
                 val raw = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
@@ -367,7 +500,7 @@ class OpenAiCompatibleClient(
             val normalized = normalizeBaseUrl(baseUrl)
             val resp = generate(
                 LlmRequest(
-                    messages = listOf(com.localagent.app.core.model.ChatMessage("ping", ChatRole.USER, "Reply with OK")),
+                    messages = listOf(ChatMessage("ping", ChatRole.USER, "Reply with OK")),
                     config = LlmConfig(
                         providerType = ModelProviderType.OPENAI_COMPATIBLE,
                         baseUrl = normalized,
@@ -400,6 +533,17 @@ class OpenAiCompatibleClient(
     }
 
     companion object {
+        fun isToolUnsupportedBody(body: String): Boolean {
+            val lower = body.lowercase()
+            return lower.contains("tool use") ||
+                lower.contains("tools is not supported") ||
+                lower.contains("does not support tools") ||
+                lower.contains("does not support function") ||
+                lower.contains("function calling is not") ||
+                lower.contains("no endpoints found that support tool") ||
+                lower.contains("tool_choice")
+        }
+
         /**
          * Auto-normalizes common cloud provider Base URLs so accidentally omitting `/api/v1`
          * or pasting `/chat/completions` or a model webpage URL never hits HTML pages.
@@ -409,6 +553,8 @@ class OpenAiCompatibleClient(
             if (url.isEmpty()) return url
             if (url.endsWith("/chat/completions", ignoreCase = true)) {
                 url = url.dropLast("/chat/completions".length).trimEnd('/')
+            } else if (url.endsWith("/messages", ignoreCase = true)) {
+                url = url.dropLast("/messages".length).trimEnd('/')
             } else if (url.endsWith("/models", ignoreCase = true)) {
                 url = url.dropLast("/models".length).trimEnd('/')
             }

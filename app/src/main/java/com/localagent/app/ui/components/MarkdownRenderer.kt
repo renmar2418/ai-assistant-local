@@ -53,6 +53,7 @@ fun MarkdownRenderer(
     markdown: String,
     onCopy: (String) -> Unit,
     onOpenUrl: ((String) -> Unit)? = null,
+    onExpandCode: ((CodeArtifactPreview) -> Unit)? = null,
     textColor: Color = MaterialTheme.colorScheme.onBackground,
     modifier: Modifier = Modifier
 ) {
@@ -63,32 +64,33 @@ fun MarkdownRenderer(
     SelectionContainer {
         Column(
             modifier = modifier.fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
+            verticalArrangement = Arrangement.spacedBy(7.dp)
         ) {
             blocks.forEach { block ->
                 when (block) {
                     is MdBlock.Heading -> {
                         val fontSize = when (block.level) {
-                            1 -> 19.sp
-                            2 -> 17.sp
-                            3 -> 15.5.sp
-                            else -> 14.5.sp
+                            1 -> 20.sp
+                            2 -> 17.5.sp
+                            3 -> 16.sp
+                            else -> 15.sp
                         }
                         Text(
-                            text = parseInlineSpans(block.text, cs.primary, ext.codeBg, onOpenUrl),
+                            text = parseInlineSpans(block.text, ext.linkAccent, ext.codeBg, onOpenUrl),
                             fontSize = fontSize,
-                            fontWeight = FontWeight.Bold,
+                            fontWeight = FontWeight.SemiBold,
+                            letterSpacing = (-0.2).sp,
                             color = textColor,
                             lineHeight = (fontSize.value + 6f).sp,
-                            modifier = Modifier.padding(top = 4.dp)
+                            modifier = Modifier.padding(top = 6.dp)
                         )
                     }
 
                     is MdBlock.Paragraph -> {
                         Text(
-                            text = parseInlineSpans(block.text, cs.primary, ext.codeBg, onOpenUrl),
-                            fontSize = 14.5.sp,
-                            lineHeight = 21.5.sp,
+                            text = parseInlineSpans(block.text, ext.linkAccent, ext.codeBg, onOpenUrl),
+                            fontSize = 15.sp,
+                            lineHeight = 23.sp,
                             color = textColor
                         )
                     }
@@ -100,15 +102,15 @@ fun MarkdownRenderer(
                         ) {
                             Text(
                                 text = block.bullet,
-                                fontSize = 14.sp,
+                                fontSize = 14.5.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 color = cs.primary,
                                 modifier = Modifier.widthIn(min = 18.dp)
                             )
                             Text(
-                                text = parseInlineSpans(block.text, cs.primary, ext.codeBg, onOpenUrl),
-                                fontSize = 14.5.sp,
-                                lineHeight = 21.sp,
+                                text = parseInlineSpans(block.text, ext.linkAccent, ext.codeBg, onOpenUrl),
+                                fontSize = 15.sp,
+                                lineHeight = 22.5.sp,
                                 color = textColor,
                                 modifier = Modifier.weight(1f)
                             )
@@ -119,8 +121,8 @@ fun MarkdownRenderer(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .background(cs.surfaceVariant.copy(alpha = 0.4f), RoundedCornerShape(8.dp))
-                                .padding(vertical = 6.dp, horizontal = 10.dp)
+                                .background(cs.surfaceVariant.copy(alpha = 0.4f), RoundedCornerShape(10.dp))
+                                .padding(vertical = 8.dp, horizontal = 12.dp)
                         ) {
                             Box(
                                 modifier = Modifier
@@ -130,9 +132,9 @@ fun MarkdownRenderer(
                             )
                             Spacer(Modifier.width(10.dp))
                             Text(
-                                text = parseInlineSpans(block.text, cs.primary, ext.codeBg, onOpenUrl),
-                                fontSize = 13.5.sp,
-                                lineHeight = 20.sp,
+                                text = parseInlineSpans(block.text, ext.linkAccent, ext.codeBg, onOpenUrl),
+                                fontSize = 14.sp,
+                                lineHeight = 21.sp,
                                 color = cs.onSurfaceVariant,
                                 fontStyle = FontStyle.Italic
                             )
@@ -141,7 +143,7 @@ fun MarkdownRenderer(
 
                     is MdBlock.CodeBlock -> {
                         if (block.lang.equals("diff", ignoreCase = true)) {
-                            UnifiedDiffCard(diffText = block.code, title = "diff", onCopy = onCopy)
+                            UnifiedDiffCard(diffText = block.code, title = "diff", onCopy = onCopy, onExpand = onExpandCode)
                         } else {
                             Surface(
                                 color = ext.codeBg,
@@ -155,19 +157,39 @@ fun MarkdownRenderer(
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .background(cs.surfaceVariant.copy(alpha = 0.55f))
-                                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                                            .padding(horizontal = 10.dp, vertical = 6.dp),
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
                                         Text(
                                             block.lang.ifBlank { "code" },
-                                            fontSize = 10.sp,
+                                            fontSize = 10.5.sp,
                                             fontFamily = FontFamily.Monospace,
                                             color = cs.onSurfaceVariant,
                                             modifier = Modifier.weight(1f)
                                         )
+                                        if (onExpandCode != null) {
+                                            Text(
+                                                "Expand",
+                                                fontSize = 10.5.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = ext.linkAccent,
+                                                modifier = Modifier
+                                                    .padding(end = 12.dp)
+                                                    .clickable {
+                                                        onExpandCode(
+                                                            CodeArtifactPreview(
+                                                                title = block.lang.ifBlank { "snippet" },
+                                                                language = block.lang.ifBlank { "text" },
+                                                                content = block.code,
+                                                                isDiff = false
+                                                            )
+                                                        )
+                                                    }
+                                            )
+                                        }
                                         Text(
                                             "Copy",
-                                            fontSize = 10.sp,
+                                            fontSize = 10.5.sp,
                                             fontWeight = FontWeight.SemiBold,
                                             color = cs.primary,
                                             modifier = Modifier.clickable { onCopy(block.code) }
@@ -447,4 +469,24 @@ private fun parseInlineSpans(
         append(text[i])
         i++
     }
+}
+
+/**
+ * Strips Markdown formatting (fenced code blocks, links, headers, inline backticks, emphasis)
+ * so Android TextToSpeech reads assistant replies cleanly without spelling out punctuation.
+ */
+fun stripMarkdownForSpeech(markdown: String): String {
+    if (markdown.isBlank()) return ""
+    return markdown
+        .replace(Regex("```[\\s\\S]*?```"), " Code snippet omitted. ")
+        .replace(Regex("!\\[[^\\]]*\\]\\([^)]*\\)"), "")
+        .replace(Regex("\\[([^\\]]+)\\]\\([^)]*\\)"), "$1")
+        .replace(Regex("`([^`]+)`"), "$1")
+        .replace(Regex("(?m)^#{1,6}\\s+"), "")
+        .replace(Regex("(?m)^\\s*>\\s?"), "")
+        .replace(Regex("[*~]+"), "")
+        .replace(Regex("(?<![A-Za-z0-9])_+|_+(?![A-Za-z0-9])"), "")
+        .replace(Regex("\\s+"), " ")
+        .trim()
+        .take(3_600)
 }

@@ -183,22 +183,24 @@ class StreamTagParser {
         private val OPEN_TAGS = listOf("<think>", "<thought>", "<tool_call>")
         private val TOOL_NAME_REGEX = Regex("\"(?:name|tool)\"\\s*:\\s*\"([a-zA-Z0-9_.-]+)\"")
 
+        private val THINK_BLOCK_REGEX = Regex(
+            "<(think|thought)>(.*?)(?:</\\1>|$)",
+            setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE)
+        )
+
         /**
-         * Strips `<think>...</think>` / `<thought>...</thought>` from a finished response
-         * and returns Pair(cleanText, extractedThinking).
+         * Strips ONLY `<think>...</think>` / `<thought>...</thought>` from a finished response
+         * while preserving `<tool_call>...</tool_call>` blocks intact for [ToolSchemaParser.extractToolCalls].
+         * Returns Pair(textWithoutThink, extractedThinking).
          */
         fun stripThinkingTags(raw: String): Pair<String, String> {
-            val parser = StreamTagParser()
-            val prose = StringBuilder()
-            val thinking = StringBuilder()
-            for (ev in parser.push(raw) + parser.finish()) {
-                when (ev) {
-                    is ParsedStreamChunk.ProseDelta -> prose.append(ev.text)
-                    is ParsedStreamChunk.ThinkingDelta -> thinking.append(ev.text)
-                    is ParsedStreamChunk.ToolCallDrafting -> Unit
-                }
+            val thinkingParts = mutableListOf<String>()
+            val withoutThink = THINK_BLOCK_REGEX.replace(raw) { m ->
+                val inner = m.groupValues[2].trim()
+                if (inner.isNotEmpty()) thinkingParts.add(inner)
+                ""
             }
-            return prose.toString().trim() to thinking.toString().trim()
+            return withoutThink.trim() to thinkingParts.joinToString("\n").trim()
         }
     }
 }

@@ -491,6 +491,7 @@ class SqliteMcpServerConfigStore(private val dbHelper: LocalAgentDbHelper) : Mcp
             put("transport_type", server.transportType)
             put("endpoint_url", server.endpointUrl)
             put("enabled", if (server.enabled) 1 else 0)
+            put("auth_header", server.authHeader)
         }
         dbHelper.writableDatabase.insertWithOnConflict("mcp_servers", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
     }
@@ -498,7 +499,7 @@ class SqliteMcpServerConfigStore(private val dbHelper: LocalAgentDbHelper) : Mcp
     override fun listServers(): List<McpServerConfig> {
         val list = mutableListOf<McpServerConfig>()
         dbHelper.readableDatabase.rawQuery(
-            "SELECT id, name, transport_type, endpoint_url, enabled FROM mcp_servers ORDER BY name ASC",
+            "SELECT id, name, transport_type, endpoint_url, enabled, auth_header FROM mcp_servers ORDER BY name ASC",
             null
         ).use { c ->
             while (c.moveToNext()) {
@@ -508,7 +509,8 @@ class SqliteMcpServerConfigStore(private val dbHelper: LocalAgentDbHelper) : Mcp
                         name = c.getString(1),
                         transportType = c.getString(2),
                         endpointUrl = c.getString(3),
-                        enabled = c.getInt(4) == 1
+                        enabled = c.getInt(4) == 1,
+                        authHeader = if (c.columnCount > 5 && !c.isNull(5)) c.getString(5) else ""
                     )
                 )
             }

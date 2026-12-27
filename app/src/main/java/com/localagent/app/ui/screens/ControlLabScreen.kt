@@ -21,6 +21,12 @@ import androidx.compose.ui.unit.sp
 import com.localagent.app.BuildConfig
 import com.localagent.app.ui.MainUiState
 import com.localagent.app.ui.MainViewModel
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
+import com.localagent.app.ui.designsystem.StudioCard
+import com.localagent.app.ui.designsystem.StudioSectionHeader
 import com.localagent.app.ui.theme.LocalAgentColors
 import com.localagent.app.ui.theme.ThemePreference
 
@@ -33,6 +39,7 @@ fun ControlLabScreen(state: MainUiState, vm: MainViewModel) {
     var ghPat by remember { mutableStateOf("") }
     var mcpName by remember { mutableStateOf("") }
     var mcpUrl by remember { mutableStateOf("http://127.0.0.1:8080/mcp") }
+    var mcpAuth by remember { mutableStateOf("") }
     var noteTitle by remember { mutableStateOf("") }
     var noteBody by remember { mutableStateOf("") }
     var taskTitle by remember { mutableStateOf("") }
@@ -47,20 +54,27 @@ fun ControlLabScreen(state: MainUiState, vm: MainViewModel) {
             Text("Appearance, GitHub, Guardrails, MCP servers, OpenTelemetry Traces, Red-Teaming & 30-Run Reliability.", fontSize = 12.sp, color = cs.onSurfaceVariant)
         }
 
-        // Appearance Theme Card
+        // Appearance Theme Card (4 Studio Themes: System, Obsidian Dark, Warm Paper, OLED Black)
         item {
-            Card(colors = CardDefaults.cardColors(containerColor = cs.surface), modifier = Modifier.fillMaxWidth().border(0.75.dp, ext.hairline, RoundedCornerShape(14.dp))) {
-                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Appearance", style = MaterialTheme.typography.titleMedium, color = cs.onSurface)
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        ThemePreference.entries.forEach { pref ->
-                            FilterChip(
-                                selected = state.themePreference == pref,
-                                onClick = { vm.setThemePreference(pref) },
-                                label = { Text(pref.label, fontSize = 12.sp) },
-                                modifier = Modifier.weight(1f)
-                            )
-                        }
+            val haptics = LocalHapticFeedback.current
+            StudioCard {
+                Text("Appearance", style = MaterialTheme.typography.titleMedium, color = cs.onSurface)
+                Text("Editorial Minimalist Studio palette with dynamic system bar contrast.", fontSize = 11.5.sp, color = cs.onSurfaceVariant)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    ThemePreference.entries.forEach { pref ->
+                        FilterChip(
+                            selected = state.themePreference == pref,
+                            onClick = {
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                vm.setThemePreference(pref)
+                            },
+                            label = { Text(pref.label, fontSize = 12.sp) }
+                        )
                     }
                 }
             }
@@ -236,18 +250,39 @@ fun ControlLabScreen(state: MainUiState, vm: MainViewModel) {
         item {
             Card(colors = CardDefaults.cardColors(containerColor = cs.surface), modifier = Modifier.fillMaxWidth().border(0.75.dp, ext.hairline, RoundedCornerShape(14.dp))) {
                 Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("External HTTP MCP Servers", style = MaterialTheme.typography.titleMedium, color = cs.onSurface)
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                        Text("External HTTP MCP Servers", style = MaterialTheme.typography.titleMedium, color = cs.onSurface, modifier = Modifier.weight(1f))
+                        TextButton(onClick = { vm.syncMcpServers() }) { Text("Sync", fontSize = 12.sp) }
+                    }
                     OutlinedTextField(value = mcpName, onValueChange = { mcpName = it }, label = { Text("Server Name") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                     OutlinedTextField(value = mcpUrl, onValueChange = { mcpUrl = it }, label = { Text("JSON-RPC Endpoint URL") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = mcpAuth, onValueChange = { mcpAuth = it }, label = { Text("Bearer Token / Auth Header (optional)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                     Button(onClick = {
                         if (mcpName.isNotBlank() && mcpUrl.isNotBlank()) {
-                            vm.addMcpServer(mcpName, mcpUrl)
+                            vm.addMcpServer(mcpName, mcpUrl, mcpAuth)
                             mcpName = ""
+                            mcpAuth = ""
                         }
                     }) { Text("Add & Sync Tools", fontSize = 12.sp) }
                     state.mcpServers.forEach { srv ->
+                        val health = state.mcpServerHealth[srv.id]
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text("${srv.name} — ${srv.endpointUrl}", fontSize = 11.sp, color = cs.onSurfaceVariant, modifier = Modifier.weight(1f), maxLines = 1)
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("${srv.name} — ${srv.endpointUrl}", fontSize = 11.sp, color = cs.onSurfaceVariant, maxLines = 1)
+                                if (health != null) {
+                                    val statusText = if (health.ok) {
+                                        "OK · ${health.toolCount} tools (${health.latencyMs}ms)"
+                                    } else {
+                                        "ERR: ${health.lastError.orEmpty()}"
+                                    }
+                                    Text(
+                                        statusText,
+                                        fontSize = 10.sp,
+                                        color = if (health.ok) ext.success else ext.danger,
+                                        maxLines = 2
+                                    )
+                                }
+                            }
                             IconButton(onClick = { vm.removeMcpServer(srv.id) }) {
                                 Icon(Icons.Default.Delete, contentDescription = "Remove", tint = ext.danger, modifier = Modifier.size(16.dp))
                             }

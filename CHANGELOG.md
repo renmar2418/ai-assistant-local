@@ -4,6 +4,45 @@ All notable changes to **AI Assistant Local** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and uses [Semantic Versioning](https://semver.org/).
 
+## [1.4.5] - 2026-12-27
+
+### Added
+- **Editorial Minimalist Studio Design System (`ui/designsystem/StudioTokens.kt`, `StudioPrimitives.kt`, `Theme.kt`):**
+  - Replaced flat palettes with warm **Obsidian Dark** (`#121211`), tactile **Warm Paper Light** (`#FAF9F6`), and **OLED Pure Black (`#000000`)** themes plus `System` auto-switching (`ThemePreference.OLED`).
+  - Added reusable Studio primitives (`StudioCard`, `StudioSectionHeader`, `StudioBadge`, `StudioPulsingDot`, `StudioSheetHeader`) and dynamic Light/Dark Android status & navigation bar contrast sync (`WindowCompat.getInsetsController`).
+- **Modular Chat Workspace Architecture (`ui/screens/chat/`):**
+  - Refactored the 2,053-line `ChatScreen.kt` monolith into clean, cohesive modules: `ChatEmptyState.kt` (minimal centered hero + 2×2 starter intent cards), `ChatTimeline.kt` (generous `15sp/23sp` editorial prose + calm auto-collapsing pulsing activity pill), `ChatActionCards.kt`, `ChatComposerDock.kt`, and `ChatSheetsAndDialogs.kt` (thumb-zone Command Dock with Models/Lab/Overlay shortcuts).
+- **v1.4.5 Studio UX Add-Ons (`ChatScreen.kt`, `ChatComposerDock.kt`, `ChatTimeline.kt`, `CodeArtifactReaderSheet.kt`, `MarkdownRenderer.kt`, `DiffCard.kt`):**
+  - **Full Tactile Polish Pack:** Subtle Studio haptics on send/stop/copy/approve/theme changes, floating **Scroll-to-Bottom** pill when scrolled up, pulsing live agent indicators, and smooth `Crossfade` tab transitions in `LocalAgentApp.kt`.
+  - **Hands-Free Voice Pack:** 1-tap **Voice Dictation** mic (`RecognizerIntent.ACTION_RECOGNIZE_SPEECH`) in the composer + 1-tap **Read-Aloud** (`TextToSpeech` with `stripMarkdownForSpeech`) toggle under assistant replies.
+  - **Full-Screen Code & Diff Reader Sheet (`CodeArtifactReaderSheet.kt`):** Tap **Expand** on any code block or unified diff to read in a 2-axis scrollable line-numbered canvas with 1-tap `Copy All` and `Save File` to workspace.
+
+## [1.4.4] - 2026-12-27
+
+### Added
+- **Native Anthropic Messages API Transport (`AnthropicMessagesClient.kt`, `OpenAiCompatibleClient.kt`):**
+  - Added full native Anthropic `/v1/messages` client (`x-api-key`, `anthropic-version: 2023-06-01`, top-level `system`, alternating `tool_use` / merged `tool_result` blocks, and SSE `text_delta` / `thinking_delta` / `input_json_delta` streaming) auto-dispatched whenever an `api.anthropic.com` / `sk-ant-` profile is active.
+- **Same-Model XML `<tool_call>` Fallback & Streaming Token Usage (`OpenAiCompatibleClient.kt`, `FailoverLlmClient.kt`):**
+  - Automatically retries once on the **same model** using XML `<tool_call>` prompt mode when a cloud/free model (e.g. Gemma 3 / DeepSeek-R1 `:free`) returns HTTP 400/422 `"tools not supported"`, and rotates via `FailoverLlmClient` if that also fails.
+  - Enabled `stream_options.include_usage` (with automatic retry fallback for legacy LAN servers) and `response_format: json_object` when `requireJson = true`.
+- **Hybrid Multi-Agent Team Decomposition, Parent Checkpoint Persistence & Coordinated HITL Resume (`MultiAgentCoordinator.kt`, `AgentGraphEngine.kt`, `MainViewModel.kt`, `AgentModels.kt`):**
+  - Team mode now preserves prior parent conversation history, persists full parent checkpoints across restarts, runs fast LLM JSON task decomposition on Cloud/LAN (with automatic keyword fallback on local GGUF), and supports parent-coordinated `resumeTeamApproval` so approving a specialist completes, synthesizes, and persists the full parent Team turn.
+- **Authenticated External MCP Servers & Per-Server Health Diagnostics (`McpClientManager.kt`, `LocalAgentDbHelper.kt`, `SqliteStores.kt`, `ControlLabScreen.kt`):**
+  - Added optional `Bearer Token / Auth Header` support (`DB_VERSION` 1 → 2 lossless `ALTER TABLE` migration), Streamable HTTP SSE JSON-RPC response parsing, and live per-server `McpServerHealth` (`OK · N tools` or exact error) with a `Sync` button in the Lab screen.
+
+### Fixed
+- **Local GGUF & XML `<tool_call>` Swallowing Bug (`StreamTagParser.kt`):**
+  - Fixed `StreamTagParser.stripThinkingTags` silently discarding `<tool_call>...</tool_call>` blocks before `ToolSchemaParser.extractToolCalls` could parse them (affecting both on-device `llama.cpp` GGUF and cloud XML-tool fallback turns).
+- **Turn-2+ Orphaned Tool-Call HTTP 400 Crash (`MainViewModel.kt`, `AgentGraphEngine.kt`, `TurnTimelineGrouper.kt`):**
+  - Preserved pure tool-call `ASSISTANT` messages in UI state & canonical checkpoint history, added `AgentGraphEngine.sanitizeToolMessageHistory` defense-in-depth for legacy corrupted threads, and prevented blank `Activity` cards from flickering before tool results arrive.
+- **OkHttp SSE Cancellation Leak & Ghost Auto-Resume on Stop (`OpenAiCompatibleClient.kt`, `AnthropicMessagesClient.kt`, `AgentGraphEngine.kt`, `MainViewModel.kt`):**
+  - Wired immediate `call.cancel()` on coroutine cancellation so tapping **Stop** aborts cloud streams immediately instead of hanging up to 120s.
+  - Added `GraphRunStatus.STOPPED` and `AgentGraphEngine.markThreadStopped` to preserve partial streamed prose/thinking (`*(stopped)*`) and prevent reopening a stopped thread from auto-restarting it.
+- **HITL Resume Model Override Preservation (`AgentGraphEngine.kt`, `AgentModels.kt`):**
+  - Persisted `activeLlmConfigOverride` on `AgentGraphState` so resuming after HITL approval keeps the turn's `@model` chip or Plan/Act role-routed model.
+- **Browser Page-Load Race Condition & Multi-Line JS Escaping (`BrowserController.kt`):**
+  - `browser_open` now awaits `onPageFinished` (with safe timeout) so immediate `browser_read_page` reads the loaded DOM, and `clickElement`/`fillInput` encode arguments with `JsonPrimitive` literals so quotes/newlines never break injected JS.
+
 ## [1.4.3] - 2026-12-26
 
 ### Added

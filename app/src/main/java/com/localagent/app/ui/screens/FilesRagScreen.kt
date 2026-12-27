@@ -22,6 +22,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.localagent.app.ui.MainUiState
 import com.localagent.app.ui.MainViewModel
+import com.localagent.app.ui.designsystem.StudioCard
 import com.localagent.app.ui.theme.LocalAgentColors
 
 @Composable
@@ -50,45 +51,43 @@ fun FilesRagScreen(state: MainUiState, vm: MainViewModel) {
 
         // Permissions Card
         item {
-            Card(colors = CardDefaults.cardColors(containerColor = cs.surface), modifier = Modifier.fillMaxWidth().border(0.75.dp, ext.hairline, RoundedCornerShape(14.dp))) {
-                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Storage Permissions", style = MaterialTheme.typography.titleMedium, color = cs.primary)
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(
-                            onClick = { safLauncher.launch(null) },
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Icon(Icons.Default.CreateNewFolder, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("Grant SAF Folder", fontSize = 12.sp)
-                        }
-                        OutlinedButton(onClick = { showCreateFile = true }, shape = RoundedCornerShape(12.dp), modifier = Modifier.weight(1f)) {
-                            Icon(Icons.AutoMirrored.Filled.NoteAdd, contentDescription = null, tint = ext.success, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("New File", color = ext.success, fontSize = 12.sp)
-                        }
+            StudioCard {
+                Text("Storage Permissions", style = MaterialTheme.typography.titleMedium, color = cs.primary)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = { safLauncher.launch(null) },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.CreateNewFolder, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Grant SAF Folder", fontSize = 12.sp)
                     }
-                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("All Files Access (Optional)", fontSize = 13.sp, color = cs.onSurface, fontWeight = FontWeight.Medium)
-                            Text(
+                    OutlinedButton(onClick = { showCreateFile = true }, shape = RoundedCornerShape(12.dp), modifier = Modifier.weight(1f)) {
+                        Icon(Icons.AutoMirrored.Filled.NoteAdd, contentDescription = null, tint = ext.success, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("New File", color = ext.success, fontSize = 12.sp)
+                    }
+                }
+                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("All Files Access (Optional)", fontSize = 13.sp, color = cs.onSurface, fontWeight = FontWeight.Medium)
+                        Text(
                                 if (state.allFilesPermissionGranted) "OS permission granted" else "Not granted — tap switch to open Settings",
                                 fontSize = 11.sp,
                                 color = if (state.allFilesPermissionGranted) ext.success else ext.warning
                             )
                         }
-                        Switch(
-                            checked = state.policy.allFilesAccessEnabled && state.allFilesPermissionGranted,
-                            onCheckedChange = { enabled ->
-                                if (enabled && !state.allFilesPermissionGranted) {
-                                    vm.openAllFilesSettings(ctx)
-                                } else {
-                                    vm.updatePolicy { it.copy(allFilesAccessEnabled = enabled) }
-                                }
+                    Switch(
+                        checked = state.policy.allFilesAccessEnabled && state.allFilesPermissionGranted,
+                        onCheckedChange = { enabled ->
+                            if (enabled && !state.allFilesPermissionGranted) {
+                                vm.openAllFilesSettings(ctx)
+                            } else {
+                                vm.updatePolicy { it.copy(allFilesAccessEnabled = enabled) }
                             }
-                        )
-                    }
+                        }
+                    )
                 }
             }
         }

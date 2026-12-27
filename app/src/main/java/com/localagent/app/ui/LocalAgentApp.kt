@@ -1,5 +1,6 @@
 package com.localagent.app.ui
 
+import androidx.compose.animation.Crossfade
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -20,6 +21,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -29,6 +32,8 @@ import com.localagent.app.BuildConfig
 import com.localagent.app.core.model.ChatRole
 import com.localagent.app.core.model.GraphRunStatus
 import com.localagent.app.core.model.ModelProviderType
+import com.localagent.app.ui.designsystem.StudioMotion
+import com.localagent.app.ui.designsystem.StudioPulsingDot
 import com.localagent.app.ui.screens.*
 import com.localagent.app.ui.theme.LocalAgentColors
 import com.localagent.app.ui.theme.LocalAgentTheme
@@ -63,6 +68,7 @@ fun LocalAgentApp(vm: MainViewModel = viewModel()) {
     LocalAgentTheme(preference = state.themePreference) {
         val cs = MaterialTheme.colorScheme
         val ext = LocalAgentColors
+        val haptics = LocalHapticFeedback.current
 
         val activeModelLabel = when (state.llmConfig.providerType) {
             ModelProviderType.LOCAL_GGUF -> state.llmConfig.modelName.ifBlank { "On-Device GGUF" }
@@ -334,27 +340,39 @@ fun LocalAgentApp(vm: MainViewModel = viewModel()) {
                             }
                             val nextPref = when (state.themePreference) {
                                 ThemePreference.SYSTEM -> ThemePreference.DARK
-                                ThemePreference.DARK -> ThemePreference.LIGHT
+                                ThemePreference.DARK -> ThemePreference.OLED
+                                ThemePreference.OLED -> ThemePreference.LIGHT
                                 ThemePreference.LIGHT -> ThemePreference.SYSTEM
                             }
                             Surface(
                                 color = cs.surfaceVariant,
                                 shape = RoundedCornerShape(10.dp),
-                                modifier = Modifier.clickable { vm.setThemePreference(nextPref) }
+                                modifier = Modifier.clickable {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    vm.setThemePreference(nextPref)
+                                }
                             ) {
                                 Row(
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp),
-                                    verticalAlignment = Alignment.CenterVertically
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 7.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
                                 ) {
                                     Icon(
                                         when (state.themePreference) {
                                             ThemePreference.SYSTEM -> Icons.Default.BrightnessAuto
                                             ThemePreference.DARK -> Icons.Default.DarkMode
+                                            ThemePreference.OLED -> Icons.Default.Contrast
                                             ThemePreference.LIGHT -> Icons.Default.LightMode
                                         },
                                         contentDescription = "Cycle theme",
                                         tint = cs.onSurface,
-                                        modifier = Modifier.size(16.dp)
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                    Text(
+                                        state.themePreference.label,
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = cs.onSurfaceVariant
                                     )
                                 }
                             }
@@ -402,7 +420,11 @@ fun LocalAgentApp(vm: MainViewModel = viewModel()) {
                                             state.activeNodeLabel == "FAILED" -> ext.danger
                                             else -> ext.success
                                         }
-                                        Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(dotColor))
+                                        if (state.isRunning) {
+                                            StudioPulsingDot(color = dotColor, size = 6.dp)
+                                        } else {
+                                            Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(dotColor))
+                                        }
                                         Text(
                                             "${state.policy.executionStyle.label} · ${state.activeNodeLabel}",
                                             fontSize = 11.sp,
@@ -438,7 +460,10 @@ fun LocalAgentApp(vm: MainViewModel = viewModel()) {
                                         }
                                     }
                                 }
-                                IconButton(onClick = { vm.newThread() }) {
+                                IconButton(onClick = {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    vm.newThread()
+                                }) {
                                     Icon(Icons.Default.EditNote, contentDescription = "New Chat", tint = cs.onSurfaceVariant)
                                 }
                                 Box {
@@ -528,8 +553,13 @@ fun LocalAgentApp(vm: MainViewModel = viewModel()) {
                     }
                 }
             ) { padding ->
-                Box(modifier = Modifier.fillMaxSize().padding(padding)) {
-                    when (activeTab) {
+                Crossfade(
+                    targetState = activeTab,
+                    animationSpec = StudioMotion.standardTween(),
+                    label = "studio_tab_crossfade",
+                    modifier = Modifier.fillMaxSize().padding(padding)
+                ) { tab ->
+                    when (tab) {
                         AppTab.CHAT -> ChatScreen(state, vm, onNavigateTab = { activeTab = it })
                         AppTab.MODELS -> ModelsScreen(state, vm)
                         AppTab.LAB -> ControlLabScreen(state, vm)

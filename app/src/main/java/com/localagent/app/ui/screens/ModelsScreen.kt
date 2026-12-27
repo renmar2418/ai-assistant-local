@@ -33,6 +33,7 @@ import com.localagent.app.core.llm.SavedCloudProfile
 import com.localagent.app.core.model.ModelProviderType
 import com.localagent.app.ui.MainUiState
 import com.localagent.app.ui.MainViewModel
+import com.localagent.app.ui.designsystem.StudioBadge
 import com.localagent.app.ui.theme.LocalAgentColors
 
 @Composable
@@ -94,18 +95,11 @@ fun ModelsScreen(state: MainUiState, vm: MainViewModel) {
         ) {
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                 Text("Models", style = MaterialTheme.typography.titleLarge, color = cs.onBackground, modifier = Modifier.weight(1f))
-                Surface(
-                    color = (if (state.nativeBackendCompiled) ext.success else ext.warning).copy(alpha = 0.14f),
-                    shape = RoundedCornerShape(12.dp)
-                ) {
-                    Text(
-                        if (state.nativeBackendCompiled) "llama.cpp READY" else "BRIDGE READY",
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = if (state.nativeBackendCompiled) ext.success else ext.warning,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                    )
-                }
+                StudioBadge(
+                    label = if (state.nativeBackendCompiled) "llama.cpp READY" else "BRIDGE READY",
+                    color = if (state.nativeBackendCompiled) ext.success else ext.warning,
+                    leadingDot = true
+                )
             }
             Text(
                 "RAM: ${"%.1f".format(availGb)} GB free / ${"%.1f".format(totalGb)} GB total · Active: ${state.llmConfig.providerType.label}",

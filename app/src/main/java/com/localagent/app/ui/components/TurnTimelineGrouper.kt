@@ -56,6 +56,8 @@ object TurnTimelineGrouper {
         fun flushActivity(followedBySuccessfulReply: Boolean) {
             if (pendingActivity.isEmpty()) return
             val steps = pendingActivity.toList()
+            pendingActivity.clear()
+            if (steps.none { it.role == ChatRole.TOOL || it.thinking.isNotBlank() }) return
             val toolSteps = steps.filter { it.role == ChatRole.TOOL }
             val totalMs = steps.sumOf { it.durationMs }
             val lastPerf = steps.lastOrNull { it.perfSummary.isNotBlank() }?.perfSummary.orEmpty()
@@ -83,7 +85,6 @@ object TurnTimelineGrouper {
                     latestPlan = latestPlan
                 )
             )
-            pendingActivity.clear()
         }
 
         for (i in visible.indices) {
