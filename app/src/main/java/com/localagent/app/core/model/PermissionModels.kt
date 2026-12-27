@@ -5,29 +5,29 @@ import kotlinx.serialization.Serializable
 @Serializable
 enum class PermissionMode(val label: String, val shortDescription: String) {
     SANDBOXED(
-        label = "Sandboxed",
-        shortDescription = "Least privilege. Read-only auto; writes, terminal & browser actions need approval."
+        label = "Request Review",
+        shortDescription = "Least privilege. Read-only actions run automatically; edits, commands, and web writes ask first."
     ),
     BALANCED(
         label = "Balanced",
-        shortDescription = "Auto-allows safe local reads/writes & utility commands; guards deletes, shell mutations & risky compositions."
+        shortDescription = "Allows safe workspace edits and read-only utilities; asks before shell mutations, web writes, or deletes."
     ),
     UNRESTRICTED(
-        label = "Unrestricted",
-        shortDescription = "Power mode. Enabled tools execute directly with full trace logging & recursion limits."
+        label = "Full Access",
+        shortDescription = "Runs enabled tools without approval prompts. Activity logs and safety step limits stay active."
     )
 }
 
 @Serializable
-enum class ToolCategory(val label: String) {
-    FILES("Files"),
-    TERMINAL("Terminal"),
-    BROWSER("Browser"),
-    GITHUB("GitHub"),
-    MCP("MCP"),
-    RAG("RAG"),
-    ANDROID("Android"),
-    HARNESS("Harness")
+enum class ToolCategory(val label: String, val description: String = "") {
+    FILES("Files", "Read, create, edit, and search files in your workspace and granted folders."),
+    TERMINAL("Terminal", "Run shell commands and local scripts inside the workspace."),
+    BROWSER("Browser & Web", "Search the web, open pages, and interact with websites."),
+    GITHUB("GitHub", "Read repositories, issues, and pull requests using your GitHub settings."),
+    MCP("Connected Tools (MCP)", "Use local notes/tasks and external MCP tool servers."),
+    RAG("Knowledge Base", "Search and index your local documents for grounded answers."),
+    ANDROID("Device Actions", "Use Android clipboard, intents, and share integrations."),
+    HARNESS("Agent Controls", "Planning checklists, skills, memory, and clarification prompts.")
 }
 
 @Serializable
@@ -90,6 +90,8 @@ data class PermissionPolicy(
     val preCompletionVerifyEnabled: Boolean = true,
     val progressiveCloudTools: Boolean = false,
     val allowedToolNames: Set<String> = emptySet(),
+    val toolAllowlistEnforced: Boolean = false,
     val ownerActorId: String = "local-owner",
-    val planGateActive: Boolean = false
+    val planGateActive: Boolean = false,
+    val readOnlySkillActive: Boolean = false
 )

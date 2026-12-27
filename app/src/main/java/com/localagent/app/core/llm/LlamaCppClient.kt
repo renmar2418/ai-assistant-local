@@ -243,6 +243,11 @@ class LlamaCppClient : LlmClient {
         val knownNames = request.tools.map { it.name }.toSet()
         val (withoutThink, thinking) = StreamTagParser.stripThinkingTags(raw)
         val (cleanText, calls) = ToolSchemaParser.extractToolCalls(withoutThink, knownNames)
+        val loadedFileName = LlamaCppBridge.loadedPath().substringAfterLast('/').takeIf { it.isNotBlank() }
+        val runtimeInfo = ModelRuntimeInfo.fromConfig(
+            config = request.config.copy(providerType = ModelProviderType.LOCAL_GGUF),
+            reportedModel = loadedFileName
+        )
         return LlmResponse(
             content = cleanText,
             thinking = thinking,
@@ -256,7 +261,8 @@ class LlamaCppClient : LlmClient {
             tokensPerSec = perf.tokensPerSec,
             kvMode = perf.kvMode,
             latencyMs = System.currentTimeMillis() - startMs,
-            providerName = providerName
+            providerName = providerName,
+            runtimeInfo = runtimeInfo
         )
     }
 

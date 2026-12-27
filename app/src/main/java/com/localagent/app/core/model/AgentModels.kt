@@ -1,6 +1,7 @@
 package com.localagent.app.core.model
 
 import com.localagent.app.core.llm.LlmConfig
+import com.localagent.app.core.llm.ModelRuntimeInfo
 import kotlinx.serialization.Serializable
 
 /**
@@ -95,6 +96,7 @@ data class ChatMessage(
     val diffPreview: String? = null,
     val planSnapshot: ExecutionPlan? = null,
     val modelLabel: String = "",
+    val runtimeInfo: ModelRuntimeInfo? = null,
     val attachedChips: List<String> = emptyList(),
     val attachments: List<MediaAttachment> = emptyList(),
     val modelVariants: List<ModelComparisonVariant> = emptyList(),
@@ -288,6 +290,8 @@ data class AgentGraphState(
     val activeLlmConfigOverride: LlmConfig? = null,
     val activeSpecialistRole: String? = null,
     val pendingTeamSession: PendingTeamSession? = null,
+    val activeLoadedSkills: List<String> = emptyList(),
+    val lastRuntimeInfo: ModelRuntimeInfo? = null,
     val updatedAtMs: Long = System.currentTimeMillis()
 )
 

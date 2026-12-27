@@ -131,7 +131,7 @@ class FileAccessManager(
         val allowFullStorage = allFilesEnabled && isAllFilesAccessGranted()
         val workspaceCanonical = workspaceDir.canonicalFile
 
-        val candidate = if (File(trimmed).isAbsolute) {
+        val candidate = if (File(trimmed).isAbsolute || trimmed.startsWith("/")) {
             File(trimmed).canonicalFile
         } else {
             File(workspaceCanonical, trimmed).canonicalFile

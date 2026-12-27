@@ -128,9 +128,20 @@ fun createHarnessMetaTools(
                 if (skill.isRuntimeAction) {
                     return ToolResult(true, "Skill '/${skill.command}' is a UI/runtime action (${skill.description}).")
                 }
+                val scopeNotes = buildList {
+                    if (skill.readOnly) add("read-only mode enforced (mutating edits require approval)")
+                    if (skill.allowedTools.isNotEmpty()) add("allowed tools: ${skill.allowedTools.sorted().joinToString(", ")}")
+                }.joinToString("; ")
+                val scopeHeader = if (scopeNotes.isNotBlank()) "\n[SKILL SCOPE: $scopeNotes]" else ""
                 return ToolResult(
                     success = true,
-                    output = "[LOADED SKILL: /${skill.command} — ${skill.title} (${skill.filePath})]\n${skill.instructions}"
+                    output = "[LOADED SKILL: /${skill.command} — ${skill.title} (${skill.filePath})]$scopeHeader\n${skill.instructions}",
+                    loadedSkill = LoadedSkillScope(
+                        command = skill.command,
+                        title = skill.title,
+                        readOnly = skill.readOnly,
+                        allowedTools = skill.allowedTools
+                    )
                 )
             }
         },

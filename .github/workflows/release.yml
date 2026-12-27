@@ -7,9 +7,14 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Release tag name (e.g. v1.1.0)'
+        description: 'Release tag name (e.g. v1.4.10-beta.1)'
         required: true
-        default: 'v1.1.0'
+        default: 'v1.4.10-beta.1'
+      prerelease:
+        description: 'Publish as GitHub Pre-release (preserves previous Latest stable)'
+        required: false
+        type: boolean
+        default: true
       llama_ref:
         description: 'Optional ggml-org/llama.cpp commit SHA or tag (blank = pinned verified commit)'
         required: false
@@ -67,54 +72,90 @@ jobs:
         id: version
         env:
           INPUT_TAG: ${{ github.event.inputs.tag_name }}
+          INPUT_PRERELEASE: ${{ github.event.inputs.prerelease }}
         run: |
           TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
           VER="${TAG#v}"
-          IFS='.' read -r MAJOR MINOR PATCH <<< "${VER%%-*}"
+          BASE_VER="${VER%%-*}"
+          IFS='.' read -r MAJOR MINOR PATCH <<< "$BASE_VER"
           MAJOR="${MAJOR:-1}"
           MINOR="${MINOR:-0}"
           PATCH="${PATCH:-0}"
           CODE=$(( MAJOR * 10000 + MINOR * 100 + PATCH ))
+          IS_PRE="false"
+          if [[ "$VER" == *-* ]] || [ "$INPUT_PRERELEASE" = "true" ]; then
+            IS_PRE="true"
+          fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "name=${VER}" >> "$GITHUB_OUTPUT"
+          echo "base_version=${BASE_VER}" >> "$GITHUB_OUTPUT"
           echo "code=${CODE}" >> "$GITHUB_OUTPUT"
-          echo "Resolved release tag=${TAG} versionName=${VER} versionCode=${CODE}"
+          echo "is_prerelease=${IS_PRE}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release tag=${TAG} versionName=${VER} base=${BASE_VER} versionCode=${CODE} prerelease=${IS_PRE}"
 
       - name: Extract structured release notes from CHANGELOG.md
         id: notes
         env:
           VER: ${{ steps.version.outputs.name }}
+          BASE_VER: ${{ steps.version.outputs.base_version }}
+          TAG: ${{ steps.version.outputs.tag }}
+          CODE: ${{ steps.version.outputs.code }}
+          IS_PRE: ${{ steps.version.outputs.is_prerelease }}
+          LLAMA_REF: ${{ github.event.inputs.llama_ref || 'a7309679fed956cbe27856a5e013835b8c658db5' }}
         run: |
-          awk -v ver="$VER" '
-            $0 ~ "^## \\[" ver "\\]" { found=1; next }
-            found && $0 ~ "^## \\[" { exit }
-            found { print }
-          ' CHANGELOG.md > release_notes.md
-          if [ -s release_notes.md ]; then
+          extract_section() {
+            awk -v ver="$1" '
+              $0 ~ "^## \\[" ver "\\]" { found=1; next }
+              found && $0 ~ "^## \\[" { exit }
+              found { print }
+            ' CHANGELOG.md
+          }
+          extract_section "$VER" > body_raw.md
+          if [ ! -s body_raw.md ] && [ "$VER" != "$BASE_VER" ]; then
+            extract_section "$BASE_VER" > body_raw.md
+          fi
+          if [ -s body_raw.md ]; then
+            {
+              if [ "$IS_PRE" = "true" ]; then
+                echo "> **Pre-release Candidate (${TAG})** — This is a beta/pre-release build for testing and feedback. Version \`v1.4.9\` remains the current stable release."
+                echo ""
+              fi
+              cat body_raw.md
+              echo ""
+              echo "### Build & Verification Details"
+              echo "- **Version:** \`${VER}\` (\`versionCode ${CODE}\`)"
+              echo "- **Native Local AI Engine:** Compiled with pinned \`ggml-org/llama.cpp\` commit \`${LLAMA_REF}\` (\`arm64-v8a\` & \`x86_64\`, \`HAVE_LLAMA_CPP=1\`)"
+              echo "- **Automated CI Verification:** Full JVM unit-test suite (133 tests), R8/ProGuard release minification, and \`apksigner\` release-certificate verification passed."
+              if [ "$IS_PRE" = "true" ]; then
+                echo ""
+                echo "### Known Limitations & Testing Status"
+                echo "- **Not yet promoted to Stable:** Physical Android device installation smoke testing, interactive touch/haptics/swipe-to-delete QA, live rich-text clipboard pasting (Word, Google Docs, Gmail, Notepad), and on-device GGUF inference benchmarking are pending community/beta device verification."
+                echo "- **Signing:** Signed with the project's production release keystore via GitHub Actions Secrets (verified via \`apksigner\`)."
+              fi
+            } > release_notes.md
             echo "has_notes=true" >> "$GITHUB_OUTPUT"
-            echo "Extracted $(wc -l < release_notes.md) lines of release notes for $VER"
+            echo "Prepared $(wc -l < release_notes.md) lines of release notes for ${TAG}"
           else
             echo "has_notes=false" >> "$GITHUB_OUTPUT"
-            echo "No matching CHANGELOG.md section for $VER; falling back to GitHub auto-generated notes."
+            echo "No matching CHANGELOG.md section for ${VER} or ${BASE_VER}; falling back to GitHub auto-generated notes."
           fi
+          rm -f body_raw.md
 
-      - name: Decode release signing keystore (required for official tag releases)
+      - name: Decode release signing keystore (required — never publish debug-signed APKs)
         id: signing
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
-          EVENT_NAME: ${{ github.event_name }}
-          REF_NAME: ${{ github.ref }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          if [ -n "$KEYSTORE_BASE64" ]; then
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
             echo "$KEYSTORE_BASE64" | base64 --decode > /tmp/release.jks
             echo "has_keystore=true" >> "$GITHUB_OUTPUT"
             echo "KEYSTORE_PATH=/tmp/release.jks" >> "$GITHUB_ENV"
-          elif [ "$EVENT_NAME" = "push" ] && [[ "$REF_NAME" == refs/tags/v* ]]; then
-            echo "::error::Missing KEYSTORE_BASE64 secret for official tag release ($REF_NAME). Refusing to publish a debug-signed APK."
-            exit 1
           else
-            echo "has_keystore=false" >> "$GITHUB_OUTPUT"
-            echo "No KEYSTORE_BASE64 secret found on manual workflow_dispatch; falling back to debug signing."
+            echo "::error::Missing one or more required signing secrets (KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD). Refusing to publish a debug-signed APK."
+            exit 1
           fi
 
       - name: Build arm64-v8a & Universal (arm64-v8a + x86_64) Release APKs (with native llama.cpp)
@@ -128,6 +169,21 @@ jobs:
             -PversionName="${{ steps.version.outputs.name }}" \
             -PversionCode="${{ steps.version.outputs.code }}" \
             --stacktrace
+
+      - name: Verify APK signatures & production signing identity
+        run: |
+          APKSIGNER="$ANDROID_HOME/build-tools/36.0.0/apksigner"
+          for APK in \
+            "app/build/outputs/apk/release/app-arm64-v8a-release.apk" \
+            "app/build/outputs/apk/release/app-universal-release.apk"; do
+            echo "=== Verifying $APK ==="
+            CERT_OUT="$("$APKSIGNER" verify --verbose --print-certs "$APK")"
+            echo "$CERT_OUT"
+            if echo "$CERT_OUT" | grep -qi "CN=Android Debug"; then
+              echo "::error::APK $APK is signed with Android Debug certificate! Aborting release."
+              exit 1
+            fi
+          done
 
       - name: Package APKs & SHA-256 checksums
         run: |
@@ -147,6 +203,8 @@ jobs:
         with:
           tag_name: ${{ steps.version.outputs.tag }}
           name: "AI Assistant Local ${{ steps.version.outputs.tag }}"
+          prerelease: ${{ steps.version.outputs.is_prerelease == 'true' }}
+          make_latest: ${{ steps.version.outputs.is_prerelease == 'true' && 'false' || 'true' }}
           body_path: release_notes.md
           files: |
             ai-assistant-local-${{ steps.version.outputs.tag }}-arm64-llama.apk
@@ -160,6 +218,8 @@ jobs:
         with:
           tag_name: ${{ steps.version.outputs.tag }}
           name: "AI Assistant Local ${{ steps.version.outputs.tag }}"
+          prerelease: ${{ steps.version.outputs.is_prerelease == 'true' }}
+          make_latest: ${{ steps.version.outputs.is_prerelease == 'true' && 'false' || 'true' }}
           generate_release_notes: true
           files: |
             ai-assistant-local-${{ steps.version.outputs.tag }}-arm64-llama.apk

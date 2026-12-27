@@ -41,6 +41,7 @@ fun MultiModelComparisonCard(
     message: ChatMessage,
     onSelectVariant: (Int) -> Unit,
     onCopy: (String) -> Unit,
+    onCopyCode: ((String) -> Unit)? = null,
     onOpenUrl: ((String) -> Unit)? = null,
     onExpandCode: ((CodeArtifactPreview) -> Unit)? = null,
     isSpeaking: Boolean = false,
@@ -176,7 +177,8 @@ fun MultiModelComparisonCard(
             } else {
                 MarkdownRenderer(
                     markdown = current.content,
-                    onCopy = onCopy,
+                    onCopy = onCopyCode ?: onCopy,
+                    onCopyTable = onCopy,
                     onOpenUrl = onOpenUrl,
                     onExpandCode = onExpandCode
                 )

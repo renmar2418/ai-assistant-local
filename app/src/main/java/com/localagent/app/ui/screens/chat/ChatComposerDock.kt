@@ -59,10 +59,6 @@ fun StudioComposerDock(
     onRemoveModel: (SelectableModelTarget) -> Unit,
     onRemovePin: (ComposerContextPin) -> Unit,
     onRemoveAttachment: (MediaAttachment) -> Unit = {},
-    showSlashPalette: Boolean,
-    showMentionPalette: Boolean,
-    onToggleSlashPalette: () -> Unit,
-    onToggleMentionPalette: () -> Unit,
     permissionMode: PermissionMode,
     executionStyle: ExecutionStyle = ExecutionStyle.AUTO,
     onSelectExecutionStyle: (ExecutionStyle) -> Unit = {},
@@ -173,15 +169,15 @@ fun StudioComposerDock(
                     )
                 )
 
-                // Rebalanced bottom action row (gives Model pill spacious flexible width on 360dp phones)
+                // Streamlined Antigravity-inspired bottom row: [+] | [Model ▾] | [Permission ▾] | [Mic] | [Send]
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 2.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    // [+] Command Dock & Tools trigger
+                    // [+] Unified Action & Attachment Menu
                     Surface(
                         color = cs.surfaceVariant.copy(alpha = 0.85f),
                         shape = CircleShape,
@@ -193,52 +189,46 @@ fun StudioComposerDock(
                             }
                     ) {
                         Box(contentAlignment = Alignment.Center) {
-                            Icon(Icons.Default.Add, contentDescription = "Tools and attachments", tint = cs.onSurface, modifier = Modifier.size(19.dp))
+                            Icon(Icons.Default.Add, contentDescription = "Add attachments and actions", tint = cs.onSurface, modifier = Modifier.size(20.dp))
                         }
                     }
 
-                    // [/] Skills trigger
+                    // Spacious [✦ Model ▾] selector
                     Surface(
-                        color = if (showSlashPalette) cs.primaryContainer else cs.surfaceVariant.copy(alpha = 0.85f),
-                        shape = CircleShape,
+                        color = cs.surfaceVariant.copy(alpha = 0.85f),
+                        shape = RoundedCornerShape(StudioRadii.pill),
                         modifier = Modifier
-                            .size(36.dp)
-                            .clickable { onToggleSlashPalette() }
+                            .weight(1f)
+                            .height(36.dp)
+                            .border(StudioBorders.hairline, ext.hairline, RoundedCornerShape(StudioRadii.pill))
+                            .clickable {
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onOpenModelSheet()
+                            }
                     ) {
-                        Box(contentAlignment = Alignment.Center) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = cs.primary, modifier = Modifier.size(13.dp))
                             Text(
-                                "/",
-                                fontFamily = FontFamily.Monospace,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 14.sp,
-                                color = if (showSlashPalette) cs.primary else cs.onSurface
+                                activeModelShort,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = cs.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false)
                             )
+                            Icon(Icons.Default.KeyboardArrowDown, contentDescription = null, tint = cs.onSurfaceVariant, modifier = Modifier.size(14.dp))
                         }
                     }
 
-                    // [@] Models & Context Pin trigger
-                    Surface(
-                        color = if (showMentionPalette) cs.primaryContainer else cs.surfaceVariant.copy(alpha = 0.85f),
-                        shape = CircleShape,
-                        modifier = Modifier
-                            .size(36.dp)
-                            .clickable { onToggleMentionPalette() }
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Text(
-                                "@",
-                                fontFamily = FontFamily.Monospace,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 13.5.sp,
-                                color = if (showMentionPalette) cs.primary else cs.onSurface
-                            )
-                        }
-                    }
-
-                    // Compact [Mode] Permission pill
+                    // Compact [🛡 Permission ▾] pill (consistent with Settings -> Permissions)
                     val shortModeLabel = when (permissionMode) {
-                        PermissionMode.SANDBOXED -> "Safe"
-                        PermissionMode.BALANCED -> "Bal"
+                        PermissionMode.SANDBOXED -> "Review"
+                        PermissionMode.BALANCED -> "Balanced"
                         PermissionMode.UNRESTRICTED -> "Full"
                     }
                     Surface(
@@ -247,12 +237,15 @@ fun StudioComposerDock(
                         modifier = Modifier
                             .height(36.dp)
                             .border(StudioBorders.hairline, modeAccent.copy(alpha = 0.4f), RoundedCornerShape(StudioRadii.pill))
-                            .clickable { onOpenModeSheet() }
+                            .clickable {
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onOpenModeSheet()
+                            }
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 8.dp),
+                            modifier = Modifier.padding(horizontal = 9.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(3.dp)
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
                             Icon(
                                 when (permissionMode) {
@@ -266,37 +259,10 @@ fun StudioComposerDock(
                             )
                             Text(
                                 shortModeLabel,
-                                fontSize = 10.5.sp,
+                                fontSize = 11.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 color = modeAccent,
                                 maxLines = 1
-                            )
-                        }
-                    }
-
-                    // Spacious [Model] Roster pill (takes remaining width without getting crushed)
-                    Surface(
-                        color = cs.surfaceVariant.copy(alpha = 0.85f),
-                        shape = RoundedCornerShape(StudioRadii.pill),
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(36.dp)
-                            .border(StudioBorders.hairline, ext.hairline, RoundedCornerShape(StudioRadii.pill))
-                            .clickable { onOpenModelSheet() }
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 9.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = cs.primary, modifier = Modifier.size(12.dp))
-                            Text(
-                                activeModelShort,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = cs.onSurface,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
                             )
                         }
                     }

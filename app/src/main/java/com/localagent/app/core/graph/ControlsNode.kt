@@ -50,7 +50,24 @@ class ControlsNode(
 
         // 1) Per-tool toggle check
         if (!policy.toggles.isEnabled(def.category)) {
-            return ControlsDecision.Deny("Tool category '${def.category.label}' is toggled OFF in chatbox permissions.")
+            return ControlsDecision.Deny(
+                "${def.category.label} access is turned off in Settings -> Permissions. Enable it to allow '${def.name}'."
+            )
+        }
+
+        // 1a) Active skill tool allowlist enforcement (fail-closed backend defense-in-depth).
+        // Only strictly read-only meta-navigation tools (update_plan, ask_user, use_skill) are exempt;
+        // mutating harness tools (memory_save, memory_forget) and delegate_subagent MUST obey the allowlist.
+        val allowlistActive = policy.toolAllowlistEnforced || policy.allowedToolNames.isNotEmpty()
+        if (allowlistActive &&
+            def.name !in READ_ONLY_META_TOOLS &&
+            def.name !in policy.allowedToolNames
+        ) {
+            val scopeDesc = if (policy.allowedToolNames.isEmpty()) "none (conflicting skill restrictions)"
+            else policy.allowedToolNames.sorted().joinToString(", ")
+            return ControlsDecision.Deny(
+                "Active skill restricts tool access to [$scopeDesc]; '${def.name}' is outside scope."
+            )
         }
 
         // 1b) Deterministic Lifecycle Hooks (`.harness/hooks.json` PreToolUse — runs outside LLM discretion)
@@ -137,14 +154,19 @@ class ControlsNode(
             )
         }
 
-        // 5b) Antigravity / Claude Plan Mode Gate: allow read-only exploration & planning, gate mutations until Proceed
+        // 5b) Plan Mode & Read-Only Skill Gate: allow read-only exploration & planning, gate mutations
         val isMutating = def.riskLevel in setOf(
             ToolRiskLevel.WRITE_LOCAL,
             ToolRiskLevel.EXECUTE_COMMAND,
             ToolRiskLevel.NETWORK_WRITE,
             ToolRiskLevel.DESTRUCTIVE
         )
-        if (policy.planGateActive && isMutating) {
+        if ((policy.planGateActive || policy.readOnlySkillActive) && isMutating) {
+            val gateReason = if (policy.readOnlySkillActive && !policy.planGateActive) {
+                "Active read-only skill requires explicit approval before running mutating tool '${def.name}'."
+            } else {
+                "Plan Mode (/plan) active — review the plan and tap 'Proceed with Plan' or approve this edit."
+            }
             return ControlsDecision.RequireApproval(
                 PendingApproval(
                     approvalId = "apr-${UUID.randomUUID().toString().take(8)}",
@@ -152,7 +174,7 @@ class ControlsNode(
                     toolCall = toolCall.copy(idempotencyKey = idemKey),
                     category = def.category,
                     riskLevel = def.riskLevel,
-                    reason = "Plan Mode (/plan) active — review the plan and tap 'Proceed with Plan' or approve this edit.",
+                    reason = gateReason,
                     lethalTrifectaFlagged = trifecta.flagged,
                     whoMayResume = policy.ownerActorId,
                     diffPreview = diffPreview
@@ -247,10 +269,10 @@ class ControlsNode(
 
     private fun evaluateSandboxed(def: ToolDefinition): String? = when (def.riskLevel) {
         ToolRiskLevel.READ_ONLY, ToolRiskLevel.NETWORK_READ -> null
-        ToolRiskLevel.WRITE_LOCAL -> "Sandboxed mode requires approval to write local data via '${def.name}'."
-        ToolRiskLevel.EXECUTE_COMMAND -> "Sandboxed mode requires approval to run terminal command via '${def.name}'."
-        ToolRiskLevel.NETWORK_WRITE -> "Sandboxed mode requires approval for outbound/interactive web action '${def.name}'."
-        ToolRiskLevel.DESTRUCTIVE -> "Sandboxed mode requires approval for destructive operation '${def.name}'."
+        ToolRiskLevel.WRITE_LOCAL -> "Request Review mode asks before modifying local files or data using '${def.name}'."
+        ToolRiskLevel.EXECUTE_COMMAND -> "Request Review mode asks before running commands with '${def.name}'."
+        ToolRiskLevel.NETWORK_WRITE -> "Request Review mode asks before sending data or interacting with external sites via '${def.name}'."
+        ToolRiskLevel.DESTRUCTIVE -> "Request Review mode asks before performing a destructive action with '${def.name}'."
     }
 
     private fun detectProtectedHarnessTarget(toolCall: ToolCallRequest, policy: PermissionPolicy): String? {
@@ -295,14 +317,16 @@ class ControlsNode(
                     json.parseToJsonElement(argsJson).jsonObject["command"]?.jsonPrimitive?.contentOrNull.orEmpty()
                 }.getOrDefault("")
                 if (TerminalSessionManager.isSafeUtilityCommand(cmd)) null
-                else "Balanced mode requires approval for shell command: '$cmd'."
+                else "Balanced mode asks before running shell command '$cmd' because it may modify system or workspace state."
             }
         }
-        ToolRiskLevel.NETWORK_WRITE -> "Balanced mode requires approval for interactive web/remote write '${def.name}'."
-        ToolRiskLevel.DESTRUCTIVE -> "Balanced mode requires approval for destructive action '${def.name}'."
+        ToolRiskLevel.NETWORK_WRITE -> "Balanced mode asks before sending external requests or interacting with websites via '${def.name}'."
+        ToolRiskLevel.DESTRUCTIVE -> "Balanced mode asks before performing a destructive action with '${def.name}'."
     }
 
     companion object {
+        val READ_ONLY_META_TOOLS: Set<String> = setOf("update_plan", "ask_user", "use_skill")
+
         internal fun normalizePath(raw: String): String {
             val unified = raw.trim().replace('\\', '/')
             val segments = ArrayDeque<String>()

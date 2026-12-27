@@ -70,6 +70,7 @@ fun ChatScreen(
     state: MainUiState,
     vm: MainViewModel,
     onNavigateTab: (AppTab) -> Unit = {},
+    onOpenPermissionsSettings: () -> Unit = {},
     openFileSnapshotsToken: Int = 0
 ) {
     val cs = MaterialTheme.colorScheme
@@ -88,9 +89,11 @@ fun ChatScreen(
     val composerModels = draft.models
     val composerPins = draft.pins
 
-    val copyToClipboard: (String) -> Unit = { text ->
-        val cm = ctx.getSystemService(ClipboardManager::class.java)
-        cm?.setPrimaryClip(ClipData.newPlainText("AI Assistant Local", text))
+    val copyFormattedToClipboard: (String) -> Unit = { markdown ->
+        ClipboardFormatter.copyFormattedMarkdown(ctx, "AI Assistant Local", markdown)
+    }
+    val copyCodeToClipboard: (String) -> Unit = { rawCode ->
+        ClipboardFormatter.copyRawCode(ctx, "Code Snippet", rawCode)
     }
 
     var planExpanded by remember { mutableStateOf(false) }
@@ -231,6 +234,13 @@ fun ChatScreen(
             vm.rewindToMessage(msgId, restoreFiles = false) { removed ->
                 if (prefillEdit) vm.updateDraftText(removed)
             }
+        }
+    }
+
+    val selectFolderLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri != null) {
+            vm.addSafFolder(uri)
+            Toast.makeText(ctx, "Folder authorized for this workspace", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -577,7 +587,7 @@ fun ChatScreen(
                                             fontSize = 11.5.sp,
                                             color = cs.onSurfaceVariant,
                                             modifier = Modifier.clickable {
-                                                copyToClipboard(msg.content)
+                                                copyFormattedToClipboard(msg.content)
                                                 expandedUserMsgId = null
                                             }
                                         )
@@ -627,7 +637,7 @@ fun ChatScreen(
                         is TimelineEntry.ActivityGroup -> {
                             TurnActivityGroupCard(
                                 group = entry,
-                                onCopy = copyToClipboard,
+                                onCopy = copyCodeToClipboard,
                                 onExpandCode = { activeCodeArtifact = it },
                                 onOpenOverlay = openOverlay
                             )
@@ -639,7 +649,8 @@ fun ChatScreen(
                                 MultiModelComparisonCard(
                                     message = msg,
                                     onSelectVariant = { idx -> vm.selectComparisonVariant(msg.id, idx) },
-                                    onCopy = copyToClipboard,
+                                    onCopy = copyFormattedToClipboard,
+                                    onCopyCode = copyCodeToClipboard,
                                     onOpenUrl = { url -> openOverlay(InChatOverlayTool.BROWSER, url) },
                                     onExpandCode = { activeCodeArtifact = it },
                                     isSpeaking = speakingMessageId == msg.id,
@@ -665,7 +676,8 @@ fun ChatScreen(
                                             isSpeaking = speakingMessageId == msg.id,
                                             isBookmarked = msg.id in bookmarkedSet,
                                             sources = entry.sources,
-                                            onCopy = copyToClipboard,
+                                            onCopy = copyFormattedToClipboard,
+                                            onCopyCode = copyCodeToClipboard,
                                             onOpenUrl = { url -> openOverlay(InChatOverlayTool.BROWSER, url) },
                                             onExpandCode = { activeCodeArtifact = it },
                                             onToggleSpeak = if (tts != null) {
@@ -757,7 +769,7 @@ fun ChatScreen(
                     item {
                         SmartApprovalCard(
                             approval = approval,
-                            onCopy = copyToClipboard,
+                            onCopy = copyCodeToClipboard,
                             onExpandCode = { activeCodeArtifact = it },
                             onApprove = { editedArgs, allowForSession ->
                                 vm.submitApproval(
@@ -865,16 +877,6 @@ fun ChatScreen(
             onRemoveModel = { m -> vm.setDraftModels(draft.models.filterNot { it.targetId == m.targetId }) },
             onRemovePin = { p -> vm.setDraftPins(draft.pins.filterNot { it.id == p.id }) },
             onRemoveAttachment = { att -> vm.removeDraftAttachment(att.id) },
-            showSlashPalette = showSlashPaletteManual,
-            showMentionPalette = showMentionPaletteManual,
-            onToggleSlashPalette = {
-                showMentionPaletteManual = false
-                showSlashPaletteManual = !showSlashPaletteManual
-            },
-            onToggleMentionPalette = {
-                showSlashPaletteManual = false
-                showMentionPaletteManual = !showMentionPaletteManual
-            },
             permissionMode = state.policy.mode,
             executionStyle = state.policy.executionStyle,
             onSelectExecutionStyle = { vm.setExecutionStyle(it) },
@@ -919,7 +921,7 @@ fun ChatScreen(
     activeCodeArtifact?.let { artifact ->
         CodeArtifactReaderSheet(
             artifact = artifact,
-            onCopy = copyToClipboard,
+            onCopy = copyCodeToClipboard,
             onSaveToWorkspace = { path, body -> vm.saveWorkspaceSnippet(path, body) },
             onDismiss = { activeCodeArtifact = null }
         )
@@ -939,8 +941,18 @@ fun ChatScreen(
                         .onFailure { Toast.makeText(ctx, "Camera unavailable on this device.", Toast.LENGTH_SHORT).show() }
                 }
             },
+            onSelectFolder = { selectFolderLauncher.launch(null) },
+            onOpenMentions = {
+                showSlashPaletteManual = false
+                showMentionPaletteManual = true
+            },
+            onOpenSkills = {
+                showMentionPaletteManual = false
+                showSlashPaletteManual = true
+            },
             onOpenOverlay = { openOverlay(it, null) },
             onNavigateTab = onNavigateTab,
+            onOpenPermissionsSettings = onOpenPermissionsSettings,
             onDismiss = { showPlusSheet = false }
         )
     }
@@ -949,6 +961,7 @@ fun ChatScreen(
         PermissionModeSheet(
             currentMode = state.policy.mode,
             onSelectMode = { vm.setPermissionMode(it) },
+            onOpenSettingsPermissions = onOpenPermissionsSettings,
             onDismiss = { showModeSheet = false }
         )
     }

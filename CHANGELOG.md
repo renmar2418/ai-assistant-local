@@ -4,6 +4,18 @@ All notable changes to **AI Assistant Local** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and uses [Semantic Versioning](https://semver.org/).
 
+## [1.4.10] - 2026-12-27
+
+### Added
+- **Consumer Settings & Permissions (`SettingsScreen.kt`):** Replaced the top-level Lab tab with a categorized **Settings** screen (Permissions, Appearance, Connected Tools & MCP, Backup & Storage, Updates & GitHub) and moved MCP tool testing, Safety & Reliability Evals, and Activity Traces into a collapsible **Advanced & Diagnostics** section.
+- **Structured Rich + Plain Clipboard (`ClipboardFormatter.kt`, `MarkdownRenderer.kt`):** Copies both cleanly spaced plain text and semantic HTML (`ClipData.newHtmlText`) for paragraphs, headings, nested lists, tables, blockquotes, and code blocks, and consolidates selectable prose blocks so drag-selection preserves paragraph breaks.
+- **Reversible Swipe-to-Delete & Undo (`MainViewModel.kt`, `LocalAgentApp.kt`, `FilesRagScreen.kt`, `SettingsScreen.kt`, `MainActivity.kt`):** Added Gmail-style swipe-to-delete, long-press actions, and an ID-scoped 6-second Undo snackbar for conversations, notes, tasks, and RAG documents, with durable background flush on `onStop()`.
+- **Secret-Free Model Runtime Awareness (`LlmClient.kt`, `OpenAiCompatibleClient.kt`, `AnthropicMessagesClient.kt`, `FailoverLlmClient.kt`, `LlamaCppClient.kt`, `StudioTelemetrySheet.kt`):** Tracks configured vs. API-reported model IDs, failover responders, sanitized endpoint hosts, and honest capability flags across prompts, UI telemetry, and traces without exposing credentials.
+
+### Fixed
+- **Permission Persistence & Backend Enforcement (`ProfileSettingsRepository.kt`, `ControlsNode.kt`, `AgentGraphEngine.kt`, `FileAccessManager.kt`):** Persisted permission modes, tool toggles, and storage preferences across restarts; synced updated policies on checkpoint resume; enforced fail-closed skill `allowed-tools` and `read-only` boundaries (including mutating harness tools and disjoint allowlist intersections); hardened leading-`/` absolute path checks.
+- **Streamlined Chat Composer & Plus Menu (`ChatComposerDock.kt`, `ChatSheetsAndDialogs.kt`, `MultiModelComparisonCard.kt`):** Simplified the composer bar to `+`, Model, Permission, Mic, and Send; reorganized the `+` menu using Hick's Law and Progressive Disclosure; fixed raw code-block copying inside multi-model comparison cards.
+
 ## [1.4.9] - 2026-12-27
 
 ### Fixed

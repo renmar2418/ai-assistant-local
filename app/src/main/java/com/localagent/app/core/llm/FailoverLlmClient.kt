@@ -39,7 +39,11 @@ class FailoverLlmClient(
             val isBackup = candidate.id != "primary" || idx > 0
             val start = System.currentTimeMillis()
             try {
-                val resp = candidate.client.generate(request.copy(config = candidate.config))
+                val rawResp = candidate.client.generate(request.copy(config = candidate.config))
+                val resp = rawResp.copy(
+                    runtimeInfo = (rawResp.runtimeInfo ?: ModelRuntimeInfo.fromConfig(candidate.config))
+                        .copy(failoverActive = isBackup)
+                )
                 healthTracker?.recordSuccess(
                     profileKey = healthKey,
                     latencyMs = System.currentTimeMillis() - start,
@@ -67,7 +71,11 @@ class FailoverLlmClient(
                     delay(waitMs)
                     val retryStart = System.currentTimeMillis()
                     try {
-                        val retryResp = candidate.client.generate(request.copy(config = candidate.config))
+                        val rawRetry = candidate.client.generate(request.copy(config = candidate.config))
+                        val retryResp = rawRetry.copy(
+                            runtimeInfo = (rawRetry.runtimeInfo ?: ModelRuntimeInfo.fromConfig(candidate.config))
+                                .copy(failoverActive = isBackup)
+                        )
                         healthTracker?.recordSuccess(
                             profileKey = healthKey,
                             latencyMs = System.currentTimeMillis() - retryStart,
@@ -114,10 +122,15 @@ class FailoverLlmClient(
                     if (chunk.delta.isNotEmpty() || chunk.thinkingDelta.isNotEmpty() || chunk.toolCallDraftName != null) {
                         emittedAnyVisible = true
                     }
-                    chunk.finalResponse?.let { fr ->
+                    val patchedChunk = chunk.finalResponse?.let { fr ->
                         totalTokens = fr.promptTokens + fr.completionTokens
-                    }
-                    emit(chunk)
+                        val patchedResp = fr.copy(
+                            runtimeInfo = (fr.runtimeInfo ?: ModelRuntimeInfo.fromConfig(candidate.config))
+                                .copy(failoverActive = isBackup)
+                        )
+                        chunk.copy(finalResponse = patchedResp)
+                    } ?: chunk
+                    emit(patchedChunk)
                 }
                 healthTracker?.recordSuccess(healthKey, System.currentTimeMillis() - start, totalTokens)
                 return@flow
@@ -145,10 +158,15 @@ class FailoverLlmClient(
                                 retryNoticeEmitted = true
                                 onFailoverNotice("Failover -> ${candidate.label} (${shortReason(err)})")
                             }
-                            chunk.finalResponse?.let { fr ->
+                            val patchedChunk = chunk.finalResponse?.let { fr ->
                                 retryTokens = fr.promptTokens + fr.completionTokens
-                            }
-                            emit(chunk)
+                                val patchedResp = fr.copy(
+                                    runtimeInfo = (fr.runtimeInfo ?: ModelRuntimeInfo.fromConfig(candidate.config))
+                                        .copy(failoverActive = isBackup)
+                                )
+                                chunk.copy(finalResponse = patchedResp)
+                            } ?: chunk
+                            emit(patchedChunk)
                         }
                         healthTracker?.recordSuccess(healthKey, System.currentTimeMillis() - retryStart, retryTokens)
                         return@flow

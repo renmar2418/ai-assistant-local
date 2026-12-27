@@ -102,6 +102,9 @@ class AppContainer(val context: Context) {
     fun getThemePreference(): ThemePreference = profileSettings.getThemePreference()
     fun saveThemePreference(pref: ThemePreference) = profileSettings.saveThemePreference(pref)
 
+    fun loadPermissionPolicy(): com.localagent.app.core.model.PermissionPolicy = profileSettings.loadPermissionPolicy()
+    fun savePermissionPolicy(policy: com.localagent.app.core.model.PermissionPolicy) = profileSettings.savePermissionPolicy(policy)
+
     fun getActivePersonaId(): String = profileSettings.getActivePersonaId()
     fun saveActivePersonaId(personaId: String) = profileSettings.saveActivePersonaId(personaId)
 

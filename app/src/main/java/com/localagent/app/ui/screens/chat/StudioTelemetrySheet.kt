@@ -77,6 +77,56 @@ fun StudioTelemetrySheet(
                 contentPadding = PaddingValues(vertical = StudioSpacing.md),
                 verticalArrangement = Arrangement.spacedBy(StudioSpacing.md)
             ) {
+                // Active Model Runtime Identity Card (Configured vs Last Turn Responder, Host, Capabilities)
+                item {
+                    val configuredRuntime = com.localagent.app.core.llm.ModelRuntimeInfo.fromConfig(state.llmConfig)
+                    val lastMsgRuntime = state.messages.lastOrNull { it.runtimeInfo != null }?.runtimeInfo
+                    val lastMatchesConfigured = lastMsgRuntime != null &&
+                        lastMsgRuntime.providerId == configuredRuntime.providerId &&
+                        lastMsgRuntime.configuredModel.equals(configuredRuntime.configuredModel, ignoreCase = true)
+                    val displayRuntime = if (lastMatchesConfigured) lastMsgRuntime!! else configuredRuntime
+
+                    StudioCard {
+                        StudioSectionHeader(
+                            title = "Active Model Runtime",
+                            trailing = {
+                                StudioBadge(
+                                    label = if (displayRuntime.isLocal) "Local" else "Cloud",
+                                    color = if (displayRuntime.isLocal) ext.success else cs.primary,
+                                    leadingDot = true
+                                )
+                            }
+                        )
+                        RuntimeInfoRow("Provider", displayRuntime.providerDisplayName.ifBlank { "Unavailable" })
+                        RuntimeInfoRow("Configured Model", displayRuntime.configuredModel.ifBlank { "Unavailable" })
+                        RuntimeInfoRow(
+                            "API-Reported Model",
+                            displayRuntime.reportedModel ?: "Not reported yet"
+                        )
+                        if (lastMsgRuntime != null && !lastMatchesConfigured) {
+                            RuntimeInfoRow(
+                                "Last Turn Responder",
+                                "${lastMsgRuntime.providerDisplayName} · ${lastMsgRuntime.effectiveModelId()}" +
+                                    if (lastMsgRuntime.failoverActive) " (failover)" else ""
+                            )
+                        }
+                        if (displayRuntime.endpointHost.isNotBlank()) {
+                            RuntimeInfoRow("Endpoint Host", displayRuntime.endpointHost)
+                        }
+                        val caps = buildList {
+                            if (displayRuntime.supportsToolCalling) add("Tools")
+                            when (displayRuntime.supportsVision) {
+                                true -> add("Vision")
+                                false -> add("Text-only")
+                                null -> add("Vision unverified")
+                            }
+                            if (displayRuntime.contextLength > 0) add("${displayRuntime.contextLength} ctx")
+                            if (displayRuntime.failoverActive) add("Failover active")
+                        }.joinToString(" · ")
+                        RuntimeInfoRow("Capabilities", caps)
+                    }
+                }
+
                 // Context Window Breakdown Card
                 item {
                     StudioCard {
@@ -244,6 +294,25 @@ fun StudioTelemetrySheet(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun RuntimeInfoRow(label: String, value: String) {
+    val cs = MaterialTheme.colorScheme
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Text(label, fontSize = 11.5.sp, color = cs.onSurfaceVariant, modifier = Modifier.weight(0.44f))
+        Text(
+            value,
+            fontFamily = FontFamily.Monospace,
+            fontSize = 11.5.sp,
+            color = cs.onSurface,
+            modifier = Modifier.weight(0.56f)
+        )
     }
 }
 

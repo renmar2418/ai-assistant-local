@@ -222,20 +222,22 @@ fun FilesRagScreen(state: MainUiState, vm: MainViewModel) {
             state.ragDocs.filter { it.collection.equals(state.selectedRagCollection, ignoreCase = true) }
         }
         items(visibleRagDocs, key = { it.docId }) { doc ->
-            Surface(
-                color = cs.surface,
-                shape = RoundedCornerShape(StudioRadii.md),
-                modifier = Modifier.fillMaxWidth().border(StudioBorders.hairline, ext.hairline, RoundedCornerShape(StudioRadii.md))
-            ) {
-                Row(modifier = Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.AutoMirrored.Filled.MenuBook, contentDescription = null, tint = cs.tertiary, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(StudioSpacing.sm))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(doc.title, fontSize = 13.sp, color = cs.onSurface)
-                        Text("[${doc.collection}] · ${doc.chunkCount} chunks · ${doc.sourceUri}", fontSize = 11.sp, color = cs.onSurfaceVariant, maxLines = 1)
-                    }
-                    IconButton(onClick = { vm.deleteRagDoc(doc.docId) }) {
-                        Icon(Icons.Default.Delete, contentDescription = "Delete", tint = ext.danger, modifier = Modifier.size(18.dp))
+            SwipeDeleteItemContainer(onDelete = { vm.deleteRagDoc(doc.docId) }) {
+                Surface(
+                    color = cs.surface,
+                    shape = RoundedCornerShape(StudioRadii.md),
+                    modifier = Modifier.fillMaxWidth().border(StudioBorders.hairline, ext.hairline, RoundedCornerShape(StudioRadii.md))
+                ) {
+                    Row(modifier = Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.AutoMirrored.Filled.MenuBook, contentDescription = null, tint = cs.tertiary, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(StudioSpacing.sm))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(doc.title, fontSize = 13.sp, color = cs.onSurface)
+                            Text("[${doc.collection}] · ${doc.chunkCount} chunks · ${doc.sourceUri}", fontSize = 11.sp, color = cs.onSurfaceVariant, maxLines = 1)
+                        }
+                        IconButton(onClick = { vm.deleteRagDoc(doc.docId) }) {
+                            Icon(Icons.Default.Delete, contentDescription = "Delete", tint = ext.danger, modifier = Modifier.size(18.dp))
+                        }
                     }
                 }
             }

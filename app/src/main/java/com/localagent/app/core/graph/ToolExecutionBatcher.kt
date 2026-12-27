@@ -6,6 +6,7 @@ import com.localagent.app.core.guardrails.HookValidationIssue
 import com.localagent.app.core.llm.TokenBudgetManager
 import com.localagent.app.core.llm.ToolSchemaParser
 import com.localagent.app.core.model.*
+import com.localagent.app.core.tools.LoadedSkillScope
 import com.localagent.app.core.tools.ToolExecutionContext
 import com.localagent.app.core.tools.ToolRegistry
 import kotlinx.coroutines.CancellationException
@@ -22,6 +23,7 @@ data class ExecutedToolOutcome(
     val diagnosticHint: String?,
     val updatedPlan: ExecutionPlan?,
     val askedQuestion: PendingUserQuestion?,
+    val loadedSkill: LoadedSkillScope? = null,
     val result: ToolCallResult,
     val injectionWarning: String?,
     val postValidationIssues: List<HookValidationIssue>,
@@ -52,6 +54,7 @@ class ToolExecutionBatcher(
         var rawUnframed = ""
         var inlinePlan: ExecutionPlan? = null
         var askedQuestion: PendingUserQuestion? = null
+        var loadedSkill: LoadedSkillScope? = null
         var diagnosticHint: String? = null
 
         val result = if (tool == null) {
@@ -65,6 +68,7 @@ class ToolExecutionBatcher(
             }
             inlinePlan = res.updatedPlan
             askedQuestion = res.askedQuestion
+            loadedSkill = res.loadedSkill
             diagnosticHint = res.diagnosticHint
             rawUnframed = res.output
 
@@ -147,6 +151,7 @@ class ToolExecutionBatcher(
             diagnosticHint = diagnosticHint,
             updatedPlan = inlinePlan,
             askedQuestion = askedQuestion,
+            loadedSkill = loadedSkill,
             result = result,
             injectionWarning = injectionWarning,
             postValidationIssues = postValidationIssues,

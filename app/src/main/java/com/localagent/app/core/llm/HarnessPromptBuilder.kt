@@ -64,7 +64,7 @@ object HarnessPromptBuilder {
         val staticCore = buildStaticBehavioralCore(specialistRole, compact)
         val personaBlock = personaPrompt.trim().take(if (compact) 320 else 900)
         val agentsInstructions = loadAgentsInstructions(workspaceDir, maxChars = if (compact) 450 else 1600)
-        val envBlock = buildEnvironmentSnapshot(state.policy, workspaceDir, compact)
+        val envBlock = buildEnvironmentSnapshot(state.policy, workspaceDir, compact, config)
         val progressiveIndex = if (!compact && workspaceDir != null) {
             listOf(
                 SkillEngine(workspaceDir).buildCompactSkillIndex(),
@@ -128,8 +128,10 @@ object HarnessPromptBuilder {
                - Reserve `github_*` tools STRICTLY for software repositories, issues, PRs, and source code.
                - Never repeat the same search tool more than twice if it returns empty results — pivot to `web_search` / `deep_research` or call `ask_user`.
                - For workspace code/files, batch `file_list`, `file_glob`, `file_search`, and line-ranged `file_read` in parallel before surgical `file_edit`.
-            3. Vague Instructions, Memory & Multi-Step Planning:
+            3. Vague Instructions, Skills, Memory & Multi-Step Planning:
                - If a prompt is ambiguous (e.g., 2-3 words with multiple interpretations) or destructive, call `ask_user` with crisp options (putting a `(Recommended)` option first) instead of guessing.
+               - Skills discipline: Load a skill with `use_skill(command)` ONLY when its actual purpose clearly fits the request (never on loose keyword matches). Always read the complete instructions before applying them, respect any read-only or tool-scope restrictions, and never claim a skill was applied if it was not loaded and followed.
+               - Model honesty: Rely strictly on the Runtime Model block below for your provider/model/capabilities. Never invent model IDs, endpoints, or unverified capabilities, and never output API keys or tokens.
                - For 3+ step tasks, call `update_plan` to track progress inline and mark steps `COMPLETED` as you finish them.
                - Use `memory_search` / `memory_save` / `memory_forget` to manage durable workspace preferences in `.harness/memory.md`.
                - When the user asks to customize agent behavior or skills, inspect/edit `AGENTS.md`, `.harness/memory.md`, or `.harness/skills/*.md`.
@@ -145,7 +147,8 @@ object HarnessPromptBuilder {
     fun buildEnvironmentSnapshot(
         policy: PermissionPolicy,
         workspaceDir: File?,
-        compact: Boolean
+        compact: Boolean,
+        config: LlmConfig? = null
     ): String {
         val dateStr = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
         val wsPath = workspaceDir?.absolutePath ?: "(virtual workspace)"
@@ -160,9 +163,26 @@ object HarnessPromptBuilder {
             .filter { policy.toggles.isEnabled(it) }
             .joinToString(",") { it.label }
 
+        val runtime = config?.let { ModelRuntimeInfo.fromConfig(it) }
+
         return buildString {
             appendLine("Environment:")
             appendLine("- Date: $dateStr | Mode: ${policy.mode.label} | Enabled: $enabledCats")
+            if (runtime != null) {
+                val hostKind = if (runtime.isLocal) "Local" else "Cloud"
+                val endpointPart = runtime.endpointHost.takeIf { it.isNotBlank() }?.let { " | Endpoint: $it" }.orEmpty()
+                val caps = buildList {
+                    if (runtime.supportsToolCalling) add("tools")
+                    when (runtime.supportsVision) {
+                        true -> add("vision")
+                        false -> add("text-only")
+                        null -> add("vision:unverified")
+                    }
+                    if (runtime.contextLength > 0) add("ctx:${runtime.contextLength}")
+                }.joinToString(", ")
+                val modelText = runtime.configuredModel.ifBlank { "unavailable" }
+                appendLine("- Runtime Model ($hostKind): Provider=${runtime.providerDisplayName} | Configured=$modelText$endpointPart | Capabilities=[$caps]")
+            }
             appendLine("- Workspace: $wsPath")
             if (topEntries.isNotBlank()) {
                 append("- Top-level files: $topEntries")

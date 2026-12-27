@@ -93,8 +93,9 @@ fun SlashCommandPalette(
 }
 
 /**
- * Thumb-Zone Command Dock Sheet (`+`):
- * Live workspace overlays, Models & Lab quick navigation, Attach File, Execution Style, Team mode, and Tool Toggles.
+ * Antigravity-inspired Plus (`+`) Menu:
+ * Applies Hick's Law & Progressive Disclosure — essential actions first in a clean scannable list,
+ * with advanced composer options tucked cleanly under "More options".
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -104,13 +105,18 @@ fun ToolsAndContextSheet(
     onAttachFile: () -> Unit,
     onAttachPhoto: () -> Unit = {},
     onTakePhoto: () -> Unit = {},
+    onSelectFolder: () -> Unit = {},
+    onOpenMentions: () -> Unit = {},
+    onOpenSkills: () -> Unit = {},
     onOpenOverlay: (InChatOverlayTool) -> Unit,
     onNavigateTab: (AppTab) -> Unit,
+    onOpenPermissionsSettings: () -> Unit = {},
     onDismiss: () -> Unit
 ) {
     val cs = MaterialTheme.colorScheme
     val ext = LocalAgentColors
     val haptics = LocalHapticFeedback.current
+    var showMoreOptions by remember { mutableStateOf(false) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -123,9 +129,9 @@ fun ToolsAndContextSheet(
                 .navigationBarsPadding()
         ) {
             StudioSheetHeader(
-                title = "Tools & Context",
-                subtitle = "Live Studio overlays, response style & permissions",
-                icon = Icons.Default.Tune,
+                title = "Add to Chat",
+                subtitle = "Attach context, open tools, or run actions",
+                icon = Icons.Default.AddCircleOutline,
                 onDismiss = onDismiss
             )
 
@@ -133,15 +139,29 @@ fun ToolsAndContextSheet(
                 modifier = Modifier
                     .fillMaxWidth()
                     .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 18.dp, vertical = 14.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
+                // Primary essential actions (clean, low cognitive load)
+                PlusMenuActionRow(
+                    icon = Icons.Default.AttachFile,
+                    label = "Attach File",
+                    subtitle = "Add a document to the workspace",
+                    onClick = {
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onDismiss()
+                        onAttachFile()
+                    }
+                )
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     FilledTonalButton(
                         onClick = {
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             onDismiss()
                             onAttachPhoto()
                         },
@@ -149,11 +169,12 @@ fun ToolsAndContextSheet(
                         modifier = Modifier.weight(1f)
                     ) {
                         Icon(Icons.Default.PhotoLibrary, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(5.dp))
-                        Text("Photo", fontSize = 12.sp)
+                        Spacer(Modifier.width(6.dp))
+                        Text("Photo", fontSize = 12.5.sp)
                     }
                     FilledTonalButton(
                         onClick = {
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             onDismiss()
                             onTakePhoto()
                         },
@@ -161,177 +182,199 @@ fun ToolsAndContextSheet(
                         modifier = Modifier.weight(1f)
                     ) {
                         Icon(Icons.Default.PhotoCamera, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(5.dp))
-                        Text("Camera", fontSize = 12.sp)
-                    }
-                    FilledTonalButton(
-                        onClick = {
-                            onDismiss()
-                            onAttachFile()
-                        },
-                        shape = RoundedCornerShape(StudioRadii.md),
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Icon(Icons.Default.AttachFile, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(5.dp))
-                        Text("File", fontSize = 12.sp)
+                        Spacer(Modifier.width(6.dp))
+                        Text("Camera", fontSize = 12.5.sp)
                     }
                 }
+                PlusMenuActionRow(
+                    icon = Icons.Default.CreateNewFolder,
+                    label = "Select Folder",
+                    subtitle = "Grant access to a folder on your device",
+                    onClick = {
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onDismiss()
+                        onSelectFolder()
+                    }
+                )
+                PlusMenuActionRow(
+                    icon = Icons.Default.AlternateEmail,
+                    label = "@Mention",
+                    subtitle = "Reference files, models, or knowledge docs",
+                    onClick = {
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onDismiss()
+                        onOpenMentions()
+                    }
+                )
+                PlusMenuActionRow(
+                    icon = Icons.Default.AutoAwesome,
+                    label = "Actions & Skills (/)",
+                    subtitle = "Run /plan, /grill-me, /research, or /review",
+                    onClick = {
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onDismiss()
+                        onOpenSkills()
+                    }
+                )
+
+                HorizontalDivider(
+                    color = ext.hairline,
+                    thickness = StudioBorders.hairline,
+                    modifier = Modifier.padding(vertical = 6.dp)
+                )
+
+                // Built-in Workspace Overlays
+                PlusMenuActionRow(
+                    icon = Icons.Default.Public,
+                    label = "Browser",
+                    subtitle = "Open the live in-chat web browser",
+                    onClick = {
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onDismiss()
+                        onOpenOverlay(InChatOverlayTool.BROWSER)
+                    }
+                )
+                PlusMenuActionRow(
+                    icon = Icons.Default.Folder,
+                    label = "Workspace Files & Knowledge",
+                    subtitle = "Browse files and indexed RAG documents",
+                    onClick = {
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onDismiss()
+                        onOpenOverlay(InChatOverlayTool.FILES)
+                    }
+                )
+                PlusMenuActionRow(
+                    icon = Icons.Default.Terminal,
+                    label = "Terminal",
+                    subtitle = "Open the on-device workspace terminal",
+                    onClick = {
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onDismiss()
+                        onOpenOverlay(InChatOverlayTool.TERMINAL)
+                    }
+                )
+
+                HorizontalDivider(
+                    color = ext.hairline,
+                    thickness = StudioBorders.hairline,
+                    modifier = Modifier.padding(vertical = 6.dp)
+                )
+
+                // Progressive Disclosure: Advanced Composer Controls
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    OutlinedButton(
-                        onClick = {
-                            onDismiss()
-                            onNavigateTab(AppTab.MODELS)
-                        },
-                        shape = RoundedCornerShape(StudioRadii.md),
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Icon(Icons.Default.Memory, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(5.dp))
-                        Text("Models", fontSize = 12.sp)
-                    }
-                    OutlinedButton(
-                        onClick = {
-                            onDismiss()
-                            onNavigateTab(AppTab.LAB)
-                        },
-                        shape = RoundedCornerShape(StudioRadii.md),
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Icon(Icons.Default.Science, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("Lab", fontSize = 12.sp)
-                    }
-                }
-
-                Text("Open Live Tool Overlay", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = cs.onSurfaceVariant)
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilledTonalButton(
-                        onClick = {
-                            onDismiss()
-                            onOpenOverlay(InChatOverlayTool.BROWSER)
-                        },
-                        shape = RoundedCornerShape(StudioRadii.md),
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Icon(Icons.Default.Public, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(5.dp))
-                        Text("Browser", fontSize = 12.sp)
-                    }
-                    FilledTonalButton(
-                        onClick = {
-                            onDismiss()
-                            onOpenOverlay(InChatOverlayTool.TERMINAL)
-                        },
-                        shape = RoundedCornerShape(StudioRadii.md),
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Icon(Icons.Default.Terminal, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(5.dp))
-                        Text("CLI", fontSize = 12.sp)
-                    }
-                    FilledTonalButton(
-                        onClick = {
-                            onDismiss()
-                            onOpenOverlay(InChatOverlayTool.FILES)
-                        },
-                        shape = RoundedCornerShape(StudioRadii.md),
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Icon(Icons.Default.Folder, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(5.dp))
-                        Text("Files", fontSize = 12.sp)
-                    }
-                }
-
-                HorizontalDivider(color = ext.hairline, thickness = StudioBorders.hairline)
-
-                StudioSectionHeader("Response Mode")
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    ExecutionStyle.entries.forEach { st ->
-                        FilterChip(
-                            selected = state.policy.executionStyle == st,
-                            onClick = { vm.setExecutionStyle(st) },
-                            label = { Text(st.label, fontSize = 12.sp) },
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-                }
-                Text(state.policy.executionStyle.description, fontSize = 11.5.sp, color = cs.onSurfaceVariant)
-
-                Row(
-                    modifier = Modifier.fillMaxWidth().clickable { vm.toggleSmartContext() }.padding(vertical = 2.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { showMoreOptions = !showMoreOptions }
+                        .padding(horizontal = 10.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    Icon(Icons.Default.Tune, contentDescription = null, tint = cs.onSurfaceVariant, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(12.dp))
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("Smart Auto Context", fontSize = 13.5.sp, color = cs.onSurface)
-                        Text("Semantic tool routing & top-3 relevant RAG docs", fontSize = 11.sp, color = cs.onSurfaceVariant)
-                    }
-                    Switch(checked = state.policy.smartContextEnabled, onCheckedChange = { vm.toggleSmartContext() })
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth().clickable { vm.togglePromptCache() }.padding(vertical = 2.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("KV Prompt Cache", fontSize = 13.5.sp, color = cs.onSurface)
-                        Text("Reuse pinned system & prompt prefix across turns", fontSize = 11.sp, color = cs.onSurfaceVariant)
-                    }
-                    Switch(checked = state.policy.promptCacheEnabled, onCheckedChange = { vm.togglePromptCache() })
-                }
-
-                HorizontalDivider(color = ext.hairline, thickness = StudioBorders.hairline)
-
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    AgentMode.entries.forEach { m ->
-                        val selected = state.agentMode == m
-                        FilterChip(
-                            selected = selected,
-                            onClick = {
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                vm.setAgentMode(m)
-                            },
-                            label = { Text(if (m == AgentMode.SINGLE) "Single Agent" else "Multi-Agent Team", fontSize = 12.sp) },
-                            leadingIcon = {
-                                Icon(
-                                    if (m == AgentMode.SINGLE) Icons.Default.Person else Icons.Default.Groups,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                            },
-                            modifier = Modifier.weight(1f)
+                        Text("More options", fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = cs.onSurface)
+                        Text(
+                            "${state.policy.executionStyle.label} style · ${if (state.agentMode == AgentMode.SINGLE) "Single agent" else "Multi-agent team"}",
+                            fontSize = 11.5.sp,
+                            color = cs.onSurfaceVariant
                         )
                     }
+                    Icon(
+                        if (showMoreOptions) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                        contentDescription = null,
+                        tint = cs.onSurfaceVariant
+                    )
                 }
 
-                HorizontalDivider(color = ext.hairline, thickness = StudioBorders.hairline)
-                StudioSectionHeader("Enabled Tool Categories")
-
-                listOf(
-                    ToolCategory.FILES,
-                    ToolCategory.TERMINAL,
-                    ToolCategory.BROWSER,
-                    ToolCategory.GITHUB,
-                    ToolCategory.MCP,
-                    ToolCategory.ANDROID,
-                    ToolCategory.HARNESS
-                ).forEach { cat ->
-                    val enabled = state.policy.toggles.isEnabled(cat)
-                    Row(
+                AnimatedVisibility(visible = showMoreOptions) {
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable { vm.toggleToolCategory(cat) }
-                            .padding(vertical = 1.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                            .padding(horizontal = 10.dp, vertical = 4.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Text(cat.label, fontSize = 13.5.sp, color = cs.onSurface, modifier = Modifier.weight(1f))
-                        Switch(checked = enabled, onCheckedChange = { vm.toggleToolCategory(cat) })
+                        StudioSectionHeader("Response Style")
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            ExecutionStyle.entries.forEach { st ->
+                                FilterChip(
+                                    selected = state.policy.executionStyle == st,
+                                    onClick = { vm.setExecutionStyle(st) },
+                                    label = { Text(st.label, fontSize = 12.sp) },
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+                        Text(state.policy.executionStyle.description, fontSize = 11.sp, color = cs.onSurfaceVariant)
+
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            AgentMode.entries.forEach { m ->
+                                FilterChip(
+                                    selected = state.agentMode == m,
+                                    onClick = {
+                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        vm.setAgentMode(m)
+                                    },
+                                    label = { Text(if (m == AgentMode.SINGLE) "Single Agent" else "Team Mode", fontSize = 12.sp) },
+                                    leadingIcon = {
+                                        Icon(
+                                            if (m == AgentMode.SINGLE) Icons.Default.Person else Icons.Default.Groups,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                    },
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth().clickable { vm.toggleSmartContext() }.padding(vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Smart Context", fontSize = 13.sp, color = cs.onSurface)
+                                Text("Attach relevant knowledge base excerpts automatically", fontSize = 11.sp, color = cs.onSurfaceVariant)
+                            }
+                            Switch(checked = state.policy.smartContextEnabled, onCheckedChange = { vm.toggleSmartContext() })
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth().clickable { vm.togglePromptCache() }.padding(vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Prompt Cache", fontSize = 13.sp, color = cs.onSurface)
+                                Text("Reuse system prompt prefix for faster follow-ups", fontSize = 11.sp, color = cs.onSurfaceVariant)
+                            }
+                            Switch(checked = state.policy.promptCacheEnabled, onCheckedChange = { vm.togglePromptCache() })
+                        }
+
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(
+                                onClick = {
+                                    onDismiss()
+                                    onOpenPermissionsSettings()
+                                },
+                                shape = RoundedCornerShape(StudioRadii.md),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(Icons.Default.Shield, contentDescription = null, modifier = Modifier.size(15.dp))
+                                Spacer(Modifier.width(5.dp))
+                                Text("Permissions", fontSize = 12.sp)
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    onDismiss()
+                                    onNavigateTab(AppTab.SETTINGS)
+                                },
+                                shape = RoundedCornerShape(StudioRadii.md),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(Icons.Default.Settings, contentDescription = null, modifier = Modifier.size(15.dp))
+                                Spacer(Modifier.width(5.dp))
+                                Text("Settings", fontSize = 12.sp)
+                            }
+                        }
                     }
                 }
                 Spacer(Modifier.height(10.dp))
@@ -340,11 +383,37 @@ fun ToolsAndContextSheet(
     }
 }
 
+@Composable
+private fun PlusMenuActionRow(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    subtitle: String,
+    onClick: () -> Unit
+) {
+    val cs = MaterialTheme.colorScheme
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Icon(icon, contentDescription = null, tint = cs.primary, modifier = Modifier.size(20.dp))
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+            Text(label, fontSize = 14.sp, fontWeight = FontWeight.Medium, color = cs.onSurface)
+            Text(subtitle, fontSize = 11.5.sp, color = cs.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        Icon(Icons.Default.ChevronRight, contentDescription = null, tint = cs.onSurfaceVariant.copy(alpha = 0.6f), modifier = Modifier.size(17.dp))
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun PermissionModeSheet(
     currentMode: PermissionMode,
     onSelectMode: (PermissionMode) -> Unit,
+    onOpenSettingsPermissions: (() -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
     val cs = MaterialTheme.colorScheme
@@ -362,8 +431,8 @@ fun PermissionModeSheet(
                 .navigationBarsPadding()
         ) {
             StudioSheetHeader(
-                title = "Permission Mode",
-                subtitle = "Control least-privilege approval boundaries",
+                title = "Local Permissions",
+                subtitle = "Controls what the assistant can run without asking",
                 icon = Icons.Default.Shield,
                 onDismiss = onDismiss
             )
@@ -381,7 +450,7 @@ fun PermissionModeSheet(
                         PermissionMode.UNRESTRICTED -> ext.danger
                     }
                     Surface(
-                        color = if (selected) accent.copy(alpha = 0.12f) else cs.surfaceVariant.copy(alpha = 0.5f),
+                        color = if (selected) accent.copy(alpha = 0.12f) else cs.surfaceVariant.copy(alpha = 0.45f),
                         shape = RoundedCornerShape(StudioRadii.md),
                         modifier = Modifier
                             .fillMaxWidth()
@@ -403,15 +472,31 @@ fun PermissionModeSheet(
                                 tint = accent
                             )
                             Spacer(Modifier.width(12.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(mode.label, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = cs.onSurface)
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text(mode.label, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = cs.onSurface)
+                                    if (selected) {
+                                        StudioBadge(label = "Saved in Settings", color = accent)
+                                    }
+                                }
                                 Text(mode.shortDescription, fontSize = 12.sp, color = cs.onSurfaceVariant)
                             }
-                            if (selected) Icon(Icons.Default.CheckCircle, contentDescription = null, tint = accent)
+                            if (selected) Icon(Icons.Default.Check, contentDescription = "Selected", tint = accent)
                         }
                     }
                 }
-                Spacer(Modifier.height(10.dp))
+                if (onOpenSettingsPermissions != null) {
+                    TextButton(
+                        onClick = {
+                            onDismiss()
+                            onOpenSettingsPermissions()
+                        },
+                        modifier = Modifier.align(Alignment.End)
+                    ) {
+                        Text("Manage tool & folder permissions in Settings →", fontSize = 12.sp, color = cs.primary)
+                    }
+                }
+                Spacer(Modifier.height(6.dp))
             }
         }
     }

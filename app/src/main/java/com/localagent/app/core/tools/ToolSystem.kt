@@ -18,6 +18,13 @@ data class ToolExecutionContext(
     val policy: PermissionPolicy
 )
 
+data class LoadedSkillScope(
+    val command: String,
+    val title: String,
+    val readOnly: Boolean = false,
+    val allowedTools: Set<String> = emptySet()
+)
+
 data class ToolResult(
     val success: Boolean,
     val output: String,
@@ -27,7 +34,8 @@ data class ToolResult(
     val diffPreview: String? = null,
     val diagnosticHint: String? = null,
     val updatedPlan: com.localagent.app.core.model.ExecutionPlan? = null,
-    val askedQuestion: com.localagent.app.core.model.PendingUserQuestion? = null
+    val askedQuestion: com.localagent.app.core.model.PendingUserQuestion? = null,
+    val loadedSkill: LoadedSkillScope? = null
 )
 
 interface AgentTool {

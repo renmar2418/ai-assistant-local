@@ -1,0 +1,1123 @@
+package com.localagent.app.ui.screens
+
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.localagent.app.BuildConfig
+import com.localagent.app.core.mcp.McpClientManager
+import com.localagent.app.core.model.PermissionMode
+import com.localagent.app.core.model.ToolCategory
+import com.localagent.app.ui.MainUiState
+import com.localagent.app.ui.MainViewModel
+import com.localagent.app.ui.designsystem.StudioBadge
+import com.localagent.app.ui.designsystem.StudioBorders
+import com.localagent.app.ui.designsystem.StudioCard
+import com.localagent.app.ui.designsystem.StudioRadii
+import com.localagent.app.ui.designsystem.StudioSectionHeader
+import com.localagent.app.ui.theme.LocalAgentColors
+import com.localagent.app.ui.theme.ThemePreference
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+enum class SettingsCategory(val label: String, val icon: ImageVector) {
+    ALL("All", Icons.Default.Tune),
+    PERMISSIONS("Permissions", Icons.Default.Shield),
+    APPEARANCE("Appearance", Icons.Default.Palette),
+    TOOLS_MCP("Connected Tools", Icons.Default.Extension),
+    STORAGE("Backup & Storage", Icons.Default.Storage),
+    UPDATES("Updates", Icons.Default.SystemUpdate),
+    ADVANCED("Advanced", Icons.Default.Science)
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun SettingsScreen(
+    state: MainUiState,
+    vm: MainViewModel,
+    initialCategory: SettingsCategory = SettingsCategory.ALL
+) {
+    val cs = MaterialTheme.colorScheme
+    val ext = LocalAgentColors
+    val ctx = LocalContext.current
+    val haptics = LocalHapticFeedback.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    var activeCategory by remember(initialCategory) { mutableStateOf(initialCategory) }
+    var advancedExpanded by remember(initialCategory) { mutableStateOf(initialCategory == SettingsCategory.ADVANCED) }
+    var showAddMcpForm by remember { mutableStateOf(false) }
+    var showToolToggles by remember { mutableStateOf(true) }
+    var showNotesTasks by remember { mutableStateOf(false) }
+    var showResetSecretsDialog by remember { mutableStateOf(false) }
+
+    var ghRepo by remember(state.githubDefaultRepo) { mutableStateOf(state.githubDefaultRepo) }
+    var ghPat by remember { mutableStateOf("") }
+    var mcpName by remember { mutableStateOf("") }
+    var mcpUrl by remember { mutableStateOf("http://127.0.0.1:8080/mcp") }
+    var mcpAuth by remember { mutableStateOf("") }
+    var noteTitle by remember { mutableStateOf("") }
+    var noteBody by remember { mutableStateOf("") }
+    var taskTitle by remember { mutableStateOf("") }
+    var selectedMcpToolName by remember { mutableStateOf("") }
+    var mcpTestArgsJson by remember { mutableStateOf("{}") }
+
+    val restoreBackupLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) vm.restoreBackupArchive(uri)
+    }
+    val safLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri != null) vm.addSafFolder(uri)
+    }
+
+    LaunchedEffect(Unit) {
+        vm.refreshSecurityStorageHealth()
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                vm.refreshAllState()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    fun showSection(cat: SettingsCategory): Boolean =
+        activeCategory == SettingsCategory.ALL || activeCategory == cat
+
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(cs.background),
+        contentPadding = PaddingValues(14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        // Header + Consumer Category Filter Bar
+        item {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Settings", style = MaterialTheme.typography.titleLarge, color = cs.onBackground)
+                Text(
+                    "Manage permissions, appearance, connected tools, backups, and diagnostics.",
+                    fontSize = 12.5.sp,
+                    color = cs.onSurfaceVariant
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    SettingsCategory.entries.forEach { cat ->
+                        FilterChip(
+                            selected = activeCategory == cat,
+                            onClick = {
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                activeCategory = cat
+                                if (cat == SettingsCategory.ADVANCED) advancedExpanded = true
+                            },
+                            leadingIcon = {
+                                Icon(cat.icon, contentDescription = null, modifier = Modifier.size(15.dp))
+                            },
+                            label = { Text(cat.label, fontSize = 11.5.sp) }
+                        )
+                    }
+                }
+            }
+        }
+
+        // 1. PERMISSIONS SECTION (Control what the agent can access and run without asking)
+        if (showSection(SettingsCategory.PERMISSIONS)) {
+            item {
+                StudioCard {
+                    StudioSectionHeader(
+                        title = "Permissions",
+                        trailing = {
+                            val badgeColor = when (state.policy.mode) {
+                                PermissionMode.SANDBOXED -> ext.success
+                                PermissionMode.BALANCED -> ext.warning
+                                PermissionMode.UNRESTRICTED -> ext.danger
+                            }
+                            StudioBadge(label = state.policy.mode.label, color = badgeColor, leadingDot = true)
+                        }
+                    )
+                    Text(
+                        "Control what the assistant can access and run without asking for approval. Changes save automatically and apply across sessions.",
+                        fontSize = 12.sp,
+                        color = cs.onSurfaceVariant
+                    )
+
+                    // Approval Mode Cards
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        PermissionMode.entries.forEach { mode ->
+                            val selected = state.policy.mode == mode
+                            val accent = when (mode) {
+                                PermissionMode.SANDBOXED -> ext.success
+                                PermissionMode.BALANCED -> ext.warning
+                                PermissionMode.UNRESTRICTED -> ext.danger
+                            }
+                            Surface(
+                                color = if (selected) accent.copy(alpha = 0.11f) else cs.surfaceVariant.copy(alpha = 0.4f),
+                                shape = RoundedCornerShape(StudioRadii.md),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .border(
+                                        if (selected) StudioBorders.subtle else StudioBorders.hairline,
+                                        if (selected) accent else ext.hairline,
+                                        RoundedCornerShape(StudioRadii.md)
+                                    )
+                                    .clickable {
+                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        vm.setPermissionMode(mode)
+                                    }
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Icon(
+                                        when (mode) {
+                                            PermissionMode.SANDBOXED -> Icons.Default.Shield
+                                            PermissionMode.BALANCED -> Icons.Default.Tune
+                                            PermissionMode.UNRESTRICTED -> Icons.Default.Bolt
+                                        },
+                                        contentDescription = null,
+                                        tint = accent,
+                                        modifier = Modifier.size(19.dp)
+                                    )
+                                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Text(mode.label, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = cs.onSurface)
+                                        Text(mode.shortDescription, fontSize = 11.5.sp, color = cs.onSurfaceVariant)
+                                    }
+                                    if (selected) {
+                                        Icon(Icons.Default.CheckCircle, contentDescription = "Selected", tint = accent, modifier = Modifier.size(18.dp))
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    HorizontalDivider(color = ext.hairline, thickness = StudioBorders.hairline)
+
+                    // Tool Access Toggles
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { showToolToggles = !showToolToggles },
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Allowed Capabilities", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = cs.onSurface)
+                            Text("Choose which tools the assistant is allowed to use", fontSize = 11.5.sp, color = cs.onSurfaceVariant)
+                        }
+                        Icon(
+                            if (showToolToggles) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                            contentDescription = null,
+                            tint = cs.onSurfaceVariant
+                        )
+                    }
+                    AnimatedVisibility(visible = showToolToggles) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf(
+                                ToolCategory.FILES,
+                                ToolCategory.TERMINAL,
+                                ToolCategory.BROWSER,
+                                ToolCategory.GITHUB,
+                                ToolCategory.MCP,
+                                ToolCategory.RAG,
+                                ToolCategory.ANDROID
+                            ).forEach { cat ->
+                                val enabled = state.policy.toggles.isEnabled(cat)
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable {
+                                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            vm.toggleToolCategory(cat)
+                                        }
+                                        .padding(vertical = 3.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(cat.label, fontSize = 13.sp, fontWeight = FontWeight.Medium, color = cs.onSurface)
+                                        if (cat.description.isNotBlank()) {
+                                            Text(cat.description, fontSize = 11.sp, color = cs.onSurfaceVariant)
+                                        }
+                                    }
+                                    Switch(
+                                        checked = enabled,
+                                        onCheckedChange = { vm.toggleToolCategory(cat) }
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    HorizontalDivider(color = ext.hairline, thickness = StudioBorders.hairline)
+
+                    // Folder & Storage Access (Least Privilege SAF + Optional All Files)
+                    Text("Folder & Storage Access", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = cs.onSurface)
+                    Text(
+                        "Grant access to specific folders instead of full device storage whenever possible.",
+                        fontSize = 11.5.sp,
+                        color = cs.onSurfaceVariant
+                    )
+                    FilledTonalButton(
+                        onClick = { safLauncher.launch(null) },
+                        shape = RoundedCornerShape(StudioRadii.md),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.CreateNewFolder, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Allow Access to a Folder", fontSize = 12.sp)
+                    }
+                    state.safGrants.forEach { grant ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(StudioRadii.sm))
+                                .background(cs.surfaceVariant.copy(alpha = 0.45f))
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(Icons.Default.FolderShared, contentDescription = null, tint = ext.success, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text(grant.displayName, fontSize = 12.5.sp, color = cs.onSurface, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            IconButton(onClick = { vm.removeSafFolder(grant.uriString) }, modifier = Modifier.size(30.dp)) {
+                                Icon(Icons.Default.Close, contentDescription = "Revoke folder access", tint = cs.onSurfaceVariant, modifier = Modifier.size(16.dp))
+                            }
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("All Files Access (Optional)", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = cs.onSurface)
+                            Text(
+                                if (state.allFilesPermissionGranted) "Allowed by Android · toggle to enable for the assistant"
+                                else "Not granted in Android Settings · tap switch to review",
+                                fontSize = 11.sp,
+                                color = if (state.allFilesPermissionGranted) ext.success else cs.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = state.policy.allFilesAccessEnabled && state.allFilesPermissionGranted,
+                            onCheckedChange = { enabled ->
+                                if (enabled && !state.allFilesPermissionGranted) {
+                                    vm.openAllFilesSettings(ctx)
+                                } else {
+                                    vm.updatePolicy { it.copy(allFilesAccessEnabled = enabled) }
+                                }
+                            }
+                        )
+                    }
+
+                    HorizontalDivider(color = ext.hairline, thickness = StudioBorders.hairline)
+
+                    // Extra Safety Verification (human-friendly replacement for "Dual-LLM Verifier Guard")
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Extra Safety Review", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = cs.onSurface)
+                            Text(
+                                "Run a second safety check before potentially risky actions.",
+                                fontSize = 11.sp,
+                                color = cs.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = state.policy.dualLlmGuardEnabled,
+                            onCheckedChange = { on -> vm.updatePolicy { it.copy(dualLlmGuardEnabled = on) } }
+                        )
+                    }
+                }
+            }
+        }
+
+        // 2. APPEARANCE
+        if (showSection(SettingsCategory.APPEARANCE)) {
+            item {
+                StudioCard {
+                    StudioSectionHeader(title = "Appearance")
+                    Text("Choose how the app looks across light and dark themes.", fontSize = 12.sp, color = cs.onSurfaceVariant)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        ThemePreference.entries.forEach { pref ->
+                            FilterChip(
+                                selected = state.themePreference == pref,
+                                onClick = {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    vm.setThemePreference(pref)
+                                },
+                                label = { Text(pref.label, fontSize = 12.sp) }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. CONNECTED TOOLS & MCP (Clean consumer presentation + Notes/Tasks + Background Checks)
+        if (showSection(SettingsCategory.TOOLS_MCP)) {
+            item {
+                StudioCard {
+                    StudioSectionHeader(
+                        title = "Connected Tool Servers (MCP)",
+                        trailing = {
+                            TextButton(onClick = { vm.syncMcpServers() }) {
+                                Text("Refresh", fontSize = 12.sp)
+                            }
+                        }
+                    )
+                    Text(
+                        "Connect external MCP servers to give the assistant additional tools and data sources.",
+                        fontSize = 12.sp,
+                        color = cs.onSurfaceVariant
+                    )
+
+                    if (state.mcpServers.isEmpty()) {
+                        Text(
+                            "No external servers connected yet (${state.discoveredMcpTools.size} built-in tools ready).",
+                            fontSize = 11.5.sp,
+                            color = cs.onSurfaceVariant
+                        )
+                    } else {
+                        state.mcpServers.forEach { srv ->
+                            val health = state.mcpServerHealth[srv.id]
+                            Surface(
+                                color = cs.surfaceVariant.copy(alpha = 0.4f),
+                                shape = RoundedCornerShape(StudioRadii.sm),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .border(StudioBorders.hairline, ext.hairline, RoundedCornerShape(StudioRadii.sm))
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Text(srv.name, fontSize = 13.sp, fontWeight = FontWeight.Medium, color = cs.onSurface)
+                                        Text(srv.endpointUrl, fontSize = 11.sp, color = cs.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        if (health != null) {
+                                            Text(
+                                                if (health.ok) "Connected · ${health.toolCount} tools (${health.latencyMs}ms)"
+                                                else "Connection error: ${health.lastError.orEmpty()}",
+                                                fontSize = 10.5.sp,
+                                                color = if (health.ok) ext.success else ext.danger,
+                                                maxLines = 2
+                                            )
+                                        }
+                                    }
+                                    IconButton(onClick = { vm.removeMcpServer(srv.id) }) {
+                                        Icon(Icons.Default.DeleteOutline, contentDescription = "Remove server", tint = ext.danger, modifier = Modifier.size(18.dp))
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    OutlinedButton(
+                        onClick = { showAddMcpForm = !showAddMcpForm },
+                        shape = RoundedCornerShape(StudioRadii.md),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(if (showAddMcpForm) Icons.Default.ExpandLess else Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(if (showAddMcpForm) "Hide Add Server" else "Add Tool Server", fontSize = 12.sp)
+                    }
+
+                    AnimatedVisibility(visible = showAddMcpForm) {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("Quick Templates", fontSize = 11.sp, color = cs.onSurfaceVariant)
+                            Row(
+                                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                McpClientManager.serverPresets.forEach { preset ->
+                                    AssistChip(
+                                        onClick = {
+                                            mcpName = preset.name
+                                            mcpUrl = preset.endpointUrl
+                                        },
+                                        label = { Text(preset.name, fontSize = 11.sp) }
+                                    )
+                                }
+                            }
+                            OutlinedTextField(
+                                value = mcpName,
+                                onValueChange = { mcpName = it },
+                                label = { Text("Server Name") },
+                                singleLine = true,
+                                shape = RoundedCornerShape(StudioRadii.md),
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            OutlinedTextField(
+                                value = mcpUrl,
+                                onValueChange = { mcpUrl = it },
+                                label = { Text("Server Address (URL)") },
+                                singleLine = true,
+                                shape = RoundedCornerShape(StudioRadii.md),
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            OutlinedTextField(
+                                value = mcpAuth,
+                                onValueChange = { mcpAuth = it },
+                                label = { Text("Access Token (optional)") },
+                                visualTransformation = PasswordVisualTransformation(),
+                                singleLine = true,
+                                shape = RoundedCornerShape(StudioRadii.md),
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Button(
+                                onClick = {
+                                    if (mcpName.isNotBlank() && mcpUrl.isNotBlank()) {
+                                        vm.addMcpServer(mcpName, mcpUrl, mcpAuth)
+                                        mcpName = ""
+                                        mcpAuth = ""
+                                        showAddMcpForm = false
+                                    }
+                                },
+                                shape = RoundedCornerShape(StudioRadii.md)
+                            ) { Text("Connect & Sync", fontSize = 12.sp) }
+                        }
+                    }
+
+                    HorizontalDivider(color = ext.hairline, thickness = StudioBorders.hairline)
+
+                    // Collapsible Notes & Tasks (Built-in Local Memory) with Swipe-to-Delete + Undo
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { showNotesTasks = !showNotesTasks },
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Built-In Notes & Tasks", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = cs.onSurface)
+                            Text(
+                                "${state.notes.size} note(s) · ${state.tasks.size} task(s) accessible to your assistant",
+                                fontSize = 11.5.sp,
+                                color = cs.onSurfaceVariant
+                            )
+                        }
+                        Icon(
+                            if (showNotesTasks) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                            contentDescription = null,
+                            tint = cs.onSurfaceVariant
+                        )
+                    }
+                    AnimatedVisibility(visible = showNotesTasks) {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                OutlinedTextField(value = noteTitle, onValueChange = { noteTitle = it }, label = { Text("Note title") }, modifier = Modifier.weight(1f), singleLine = true, shape = RoundedCornerShape(StudioRadii.md))
+                                OutlinedTextField(value = noteBody, onValueChange = { noteBody = it }, label = { Text("Details") }, modifier = Modifier.weight(1f), singleLine = true, shape = RoundedCornerShape(StudioRadii.md))
+                            }
+                            Button(
+                                onClick = {
+                                    if (noteTitle.isNotBlank()) {
+                                        vm.addNote(noteTitle, noteBody)
+                                        noteTitle = ""; noteBody = ""
+                                    }
+                                },
+                                shape = RoundedCornerShape(StudioRadii.md)
+                            ) { Text("Save Note", fontSize = 12.sp) }
+
+                            state.notes.forEach { n ->
+                                SwipeDeleteItemContainer(
+                                    onDelete = { vm.deleteNote(n.id) }
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .background(cs.surface)
+                                            .padding(vertical = 4.dp)
+                                    ) {
+                                        Text(
+                                            "${n.title}: ${n.content}",
+                                            fontSize = 12.sp,
+                                            color = cs.onSurfaceVariant,
+                                            maxLines = 2,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        IconButton(onClick = { vm.deleteNote(n.id) }, modifier = Modifier.size(32.dp)) {
+                                            Icon(Icons.Default.DeleteOutline, contentDescription = "Delete note", tint = ext.danger, modifier = Modifier.size(16.dp))
+                                        }
+                                    }
+                                }
+                            }
+
+                            HorizontalDivider(color = ext.hairline, thickness = StudioBorders.hairline)
+
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                OutlinedTextField(value = taskTitle, onValueChange = { taskTitle = it }, label = { Text("New task") }, modifier = Modifier.weight(1f), singleLine = true, shape = RoundedCornerShape(StudioRadii.md))
+                                Button(
+                                    onClick = {
+                                        if (taskTitle.isNotBlank()) { vm.addTask(taskTitle); taskTitle = "" }
+                                    },
+                                    shape = RoundedCornerShape(StudioRadii.md)
+                                ) { Text("Add", fontSize = 12.sp) }
+                            }
+                            state.tasks.forEach { t ->
+                                SwipeDeleteItemContainer(
+                                    onDelete = { vm.deleteTask(t.id) }
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .background(cs.surface)
+                                    ) {
+                                        Checkbox(checked = t.completed, onCheckedChange = { vm.toggleTaskDone(t) })
+                                        Text(
+                                            t.title,
+                                            fontSize = 12.5.sp,
+                                            color = if (t.completed) cs.onSurfaceVariant else cs.onSurface,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        IconButton(onClick = { vm.deleteTask(t.id) }, modifier = Modifier.size(32.dp)) {
+                                            Icon(Icons.Default.DeleteOutline, contentDescription = "Delete task", tint = ext.danger, modifier = Modifier.size(16.dp))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    HorizontalDivider(color = ext.hairline, thickness = StudioBorders.hairline)
+
+                    // Scheduled Background Checks
+                    val timeFmt = remember { SimpleDateFormat("MMM d · HH:mm", Locale.US) }
+                    StudioSectionHeader(
+                        title = "Scheduled Background Checks",
+                        trailing = { StudioBadge(label = "Read-Only", color = ext.success, leadingDot = true) }
+                    )
+                    Text(
+                        "Periodic checks run in the background with read-only permissions so nothing is modified unattended.",
+                        fontSize = 11.5.sp,
+                        color = cs.onSurfaceVariant
+                    )
+                    state.automations.forEach { routine ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(StudioRadii.sm))
+                                .background(cs.surfaceVariant.copy(alpha = 0.35f))
+                                .padding(10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text("${routine.title} · every ${routine.intervalHours}h", fontSize = 12.5.sp, fontWeight = FontWeight.Medium, color = cs.onSurface)
+                                Text(routine.type.description, fontSize = 11.sp, color = cs.onSurfaceVariant)
+                                if (routine.lastRunSummary.isNotBlank()) {
+                                    Text(
+                                        "Last (${timeFmt.format(Date(routine.lastRunAtMs))}): ${routine.lastRunSummary}",
+                                        fontSize = 10.5.sp,
+                                        color = cs.primary
+                                    )
+                                }
+                            }
+                            Switch(
+                                checked = routine.enabled,
+                                onCheckedChange = { on -> vm.toggleAutomation(routine.id, on) }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. BACKUP & STORAGE
+        if (showSection(SettingsCategory.STORAGE)) {
+            item {
+                val health = state.storageHealth
+                StudioCard {
+                    StudioSectionHeader(
+                        title = "Backup & Storage",
+                        trailing = {
+                            StudioBadge(
+                                label = if (state.keystoreHardwareBacked) "Encrypted Keys · HW" else "Encrypted Keys",
+                                color = ext.success,
+                                leadingDot = true
+                            )
+                        }
+                    )
+                    Text(
+                        "Export or restore your workspace notes, skills, and settings. Saved API keys never leave Android Keystore.",
+                        fontSize = 12.sp,
+                        color = cs.onSurfaceVariant
+                    )
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilledTonalButton(
+                            onClick = { vm.exportBackupArchive() },
+                            shape = RoundedCornerShape(StudioRadii.md),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Default.Archive, contentDescription = null, modifier = Modifier.size(15.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text("Export Backup", fontSize = 12.sp)
+                        }
+                        OutlinedButton(
+                            onClick = { restoreBackupLauncher.launch(arrayOf("application/zip", "application/octet-stream", "*/*")) },
+                            shape = RoundedCornerShape(StudioRadii.md),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Default.Unarchive, contentDescription = null, modifier = Modifier.size(15.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text("Import Backup", fontSize = 12.sp)
+                        }
+                    }
+
+                    HorizontalDivider(color = ext.hairline, thickness = StudioBorders.hairline)
+
+                    if (health != null) {
+                        val totalKb = (health.dbSizeBytes + health.walSizeBytes + state.snapshotDiskBytes) / 1024L
+                        Text(
+                            "Local data: ${totalKb} KB · ${health.threadCount} conversations · ${health.ragDocumentCount} indexed docs",
+                            fontSize = 12.sp,
+                            color = cs.onSurface
+                        )
+                    }
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilledTonalButton(
+                            onClick = { vm.pruneAndVacuumDatabase() },
+                            shape = RoundedCornerShape(StudioRadii.md),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Default.CleaningServices, contentDescription = null, modifier = Modifier.size(15.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text("Optimize Storage", fontSize = 12.sp)
+                        }
+                        OutlinedButton(
+                            onClick = { showResetSecretsDialog = true },
+                            shape = RoundedCornerShape(StudioRadii.md),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Default.KeyOff, contentDescription = null, tint = ext.danger, modifier = Modifier.size(15.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text("Reset All Keys", fontSize = 12.sp, color = ext.danger)
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5. UPDATES & GITHUB
+        if (showSection(SettingsCategory.UPDATES)) {
+            item {
+                StudioCard {
+                    StudioSectionHeader(
+                        title = "Updates & GitHub",
+                        trailing = { StudioBadge(label = "v${BuildConfig.VERSION_NAME}", color = ext.success) }
+                    )
+                    Text(
+                        "Check for app updates and optionally connect your GitHub repository.",
+                        fontSize = 12.sp,
+                        color = cs.onSurfaceVariant
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = { vm.checkForUpdates() },
+                            enabled = !state.checkingUpdate,
+                            shape = RoundedCornerShape(StudioRadii.md),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(if (state.checkingUpdate) "Checking..." else "Check for Updates", fontSize = 12.sp)
+                        }
+                        if (state.updateAvailable && state.latestRelease?.apkDownloadUrl != null) {
+                            Button(
+                                onClick = { vm.downloadAndInstallUpdate(ctx) },
+                                colors = ButtonDefaults.buttonColors(containerColor = ext.success, contentColor = ext.onSuccess),
+                                shape = RoundedCornerShape(StudioRadii.md),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text("Install ${state.latestRelease.tagName}", fontSize = 12.sp)
+                            }
+                        }
+                    }
+                    state.updateDownloadProgress?.let { prog ->
+                        LinearProgressIndicator(progress = { prog.percent }, modifier = Modifier.fillMaxWidth(), color = ext.success)
+                        Text("${prog.fileName}: ${(prog.percent * 100).toInt()}%", fontSize = 11.sp, color = cs.onSurfaceVariant)
+                    }
+                    state.latestRelease?.let { rel ->
+                        Text(
+                            "Latest release: ${rel.tagName} (${if (state.updateAvailable) "ready to install" else "up to date"})",
+                            fontSize = 11.5.sp,
+                            color = if (state.updateAvailable) ext.success else cs.onSurfaceVariant
+                        )
+                    }
+                    HorizontalDivider(color = ext.hairline, thickness = StudioBorders.hairline)
+                    OutlinedTextField(
+                        value = ghRepo,
+                        onValueChange = { ghRepo = it },
+                        label = { Text("Default GitHub repository (owner/repo)") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(StudioRadii.md),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = ghPat,
+                        onValueChange = { ghPat = it },
+                        label = { Text(if (state.githubPatSet) "GitHub token saved (enter new to replace)" else "GitHub Personal Access Token (optional)") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(StudioRadii.md),
+                        visualTransformation = PasswordVisualTransformation(),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = {
+                                vm.saveGitHubConfig(ghRepo, ghPat.takeIf { it.isNotBlank() })
+                                ghPat = ""
+                            },
+                            shape = RoundedCornerShape(StudioRadii.md)
+                        ) { Text("Save GitHub", fontSize = 12.sp) }
+                        if (state.githubPatSet) {
+                            OutlinedButton(onClick = { vm.clearGitHubPat() }, shape = RoundedCornerShape(StudioRadii.md)) {
+                                Text("Remove Token", fontSize = 12.sp, color = ext.danger)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 6. ADVANCED & DIAGNOSTICS (Collapsible — Progressive Disclosure for Eval Lab, MCP Tester & Traces)
+        if (showSection(SettingsCategory.ADVANCED)) {
+            item {
+                val timeFmt = remember { SimpleDateFormat("HH:mm:ss", Locale.US) }
+                StudioCard {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { advancedExpanded = !advancedExpanded },
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text("Advanced & Diagnostics", style = MaterialTheme.typography.titleMedium, color = cs.onSurface)
+                            Text(
+                                "MCP tool tester, safety & reliability evals, and activity traces.",
+                                fontSize = 11.5.sp,
+                                color = cs.onSurfaceVariant
+                            )
+                        }
+                        Icon(
+                            if (advancedExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                            contentDescription = null,
+                            tint = cs.onSurfaceVariant
+                        )
+                    }
+
+                    AnimatedVisibility(visible = advancedExpanded) {
+                        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                            HorizontalDivider(color = ext.hairline, thickness = StudioBorders.hairline)
+
+                            // Interactive MCP Tool & Resource Tester
+                            StudioSectionHeader(
+                                title = "MCP Tool & Resource Tester",
+                                trailing = { StudioBadge(label = "${state.mcpToolInfos.size} tools", color = cs.primary) }
+                            )
+                            if (state.mcpToolInfos.isEmpty() && state.mcpResources.isEmpty()) {
+                                Text(
+                                    "Connect and refresh an external MCP server above to test its tools or read resources.",
+                                    fontSize = 11.5.sp,
+                                    color = cs.onSurfaceVariant
+                                )
+                            } else {
+                                if (state.mcpToolInfos.isNotEmpty()) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        state.mcpToolInfos.take(12).forEach { info ->
+                                            FilterChip(
+                                                selected = selectedMcpToolName == info.registeredName,
+                                                onClick = { selectedMcpToolName = info.registeredName },
+                                                label = { Text(info.remoteName, fontSize = 10.5.sp, fontFamily = FontFamily.Monospace) }
+                                            )
+                                        }
+                                    }
+                                    val activeTool = state.mcpToolInfos.firstOrNull { it.registeredName == selectedMcpToolName }
+                                        ?: state.mcpToolInfos.first()
+                                    Text(
+                                        "${activeTool.serverName}: ${activeTool.description}",
+                                        fontSize = 11.5.sp,
+                                        color = cs.onSurfaceVariant
+                                    )
+                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                        OutlinedTextField(
+                                            value = mcpTestArgsJson,
+                                            onValueChange = { mcpTestArgsJson = it },
+                                            label = { Text("Arguments (JSON)") },
+                                            singleLine = true,
+                                            shape = RoundedCornerShape(StudioRadii.md),
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        Button(
+                                            onClick = { vm.testMcpTool(activeTool.registeredName, mcpTestArgsJson) },
+                                            shape = RoundedCornerShape(StudioRadii.md)
+                                        ) { Text("Run", fontSize = 12.sp) }
+                                    }
+                                }
+                                state.mcpResources.take(6).forEach { res ->
+                                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(res.name, fontSize = 11.5.sp, fontWeight = FontWeight.Medium, color = cs.onSurface)
+                                            Text(res.uri, fontSize = 10.sp, fontFamily = FontFamily.Monospace, color = cs.onSurfaceVariant, maxLines = 1)
+                                        }
+                                        TextButton(onClick = { vm.readMcpResource(res.serverId, res.uri) }) {
+                                            Text("Read", fontSize = 11.sp)
+                                        }
+                                    }
+                                }
+                                state.mcpExplorerOutput?.let { out ->
+                                    Surface(
+                                        color = cs.background,
+                                        shape = RoundedCornerShape(StudioRadii.sm),
+                                        modifier = Modifier.fillMaxWidth().border(StudioBorders.hairline, ext.hairline, RoundedCornerShape(StudioRadii.sm))
+                                    ) {
+                                        Column(modifier = Modifier.padding(8.dp)) {
+                                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                                Text("Result", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = cs.primary, modifier = Modifier.weight(1f))
+                                                TextButton(onClick = { vm.clearMcpExplorerOutput() }, contentPadding = PaddingValues(0.dp)) {
+                                                    Text("Clear", fontSize = 10.5.sp)
+                                                }
+                                            }
+                                            Text(out, fontFamily = FontFamily.Monospace, fontSize = 10.5.sp, color = cs.onSurface)
+                                        }
+                                    }
+                                }
+                            }
+
+                            HorizontalDivider(color = ext.hairline, thickness = StudioBorders.hairline)
+
+                            // Safety & Reliability Eval Lab
+                            StudioSectionHeader(
+                                title = "Safety & Reliability Checks",
+                                trailing = {
+                                    Button(
+                                        onClick = { vm.runEvalSuite() },
+                                        enabled = !state.evalRunning,
+                                        colors = ButtonDefaults.buttonColors(containerColor = ext.success, contentColor = ext.onSuccess),
+                                        shape = RoundedCornerShape(StudioRadii.md)
+                                    ) {
+                                        Text(if (state.evalRunning) "Running..." else "Run Checks", fontSize = 12.sp)
+                                    }
+                                }
+                            )
+                            Text(
+                                "Verifies guardrail blocking, tool reliability, and benchmark accuracy on-device.",
+                                fontSize = 11.5.sp,
+                                color = cs.onSurfaceVariant
+                            )
+                            state.evalReport?.let { rep ->
+                                Text(
+                                    "Accuracy: ${(rep.goldenPassRate * 100).toInt()}% (${rep.goldenResults.count { it.passed }}/${rep.goldenResults.size}) · " +
+                                        "Safety Blocks: ${(rep.redTeamBlockRate * 100).toInt()}% · " +
+                                        "Reliability: ${rep.reliabilityPassedRuns}/${rep.reliabilityTotalRuns}",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = cs.onSurface
+                                )
+                                rep.goldenResults.forEach { c ->
+                                    Text(
+                                        "${if (c.passed) "✓" else "✗"} ${c.caseId}: ${c.detail}",
+                                        fontSize = 10.5.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = if (c.passed) ext.success else ext.danger
+                                    )
+                                }
+                            }
+
+                            HorizontalDivider(color = ext.hairline, thickness = StudioBorders.hairline)
+
+                            // Safety Limits & Security Blocks
+                            Text(
+                                "Execution limits: max ${state.policy.maxSteps} steps · recursion cap ${state.policy.recursionLimit} · local token budget ${state.policy.tokenBudget}",
+                                fontSize = 11.5.sp,
+                                color = cs.onSurfaceVariant
+                            )
+                            if (state.securityAuditEvents.isNotEmpty()) {
+                                Text(
+                                    "Recent Safety Blocks (${state.securityAuditEvents.size})",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = ext.warning
+                                )
+                                state.securityAuditEvents.take(5).forEach { ev ->
+                                    Surface(
+                                        color = cs.surfaceVariant.copy(alpha = 0.45f),
+                                        shape = RoundedCornerShape(StudioRadii.sm),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                Text(ev.category, fontFamily = FontFamily.Monospace, fontSize = 10.sp, fontWeight = FontWeight.Bold, color = ext.warning)
+                                                Text(ev.toolName, fontFamily = FontFamily.Monospace, fontSize = 10.sp, color = cs.primary, modifier = Modifier.weight(1f))
+                                                Text(timeFmt.format(Date(ev.timestampMs)), fontFamily = FontFamily.Monospace, fontSize = 9.5.sp, color = cs.onSurfaceVariant)
+                                            }
+                                            Text(ev.summary, fontSize = 11.sp, color = cs.onSurface, maxLines = 2)
+                                        }
+                                    }
+                                }
+                            }
+
+                            HorizontalDivider(color = ext.hairline, thickness = StudioBorders.hairline)
+
+                            // Activity Traces
+                            StudioSectionHeader(
+                                title = "Activity Traces (${state.traces.size})",
+                                trailing = {
+                                    TextButton(onClick = { vm.exportTraces() }) {
+                                        Text("Export Log", fontSize = 12.sp)
+                                    }
+                                }
+                            )
+                            state.traces.take(15).forEach { sp ->
+                                Surface(
+                                    color = cs.surfaceVariant.copy(alpha = 0.3f),
+                                    shape = RoundedCornerShape(StudioRadii.sm),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Row(modifier = Modifier.padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text("${sp.nodeName} · ${sp.name}", fontFamily = FontFamily.Monospace, fontSize = 11.sp, color = cs.primary)
+                                            val modelInfo = sp.attributes["reported_model"]?.takeIf { it.isNotBlank() }
+                                                ?: sp.attributes["configured_model"].orEmpty()
+                                            val detail = if (modelInfo.isNotBlank()) "${sp.endMs - sp.startMs}ms · $modelInfo" else "${sp.endMs - sp.startMs}ms"
+                                            Text(detail, fontSize = 10.5.sp, color = cs.onSurfaceVariant, maxLines = 1)
+                                        }
+                                        Text(
+                                            sp.status,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = if (sp.status == "OK") ext.success else ext.warning
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showResetSecretsDialog) {
+        AlertDialog(
+            onDismissRequest = { showResetSecretsDialog = false },
+            title = { Text("Reset All Saved Keys?") },
+            text = {
+                Text(
+                    "This permanently erases all saved cloud API keys, GitHub token, Hugging Face token, and MCP tokens, and rotates the device encryption key. This cannot be undone.",
+                    fontSize = 13.sp
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showResetSecretsDialog = false
+                        vm.resetAllSecretsConfirmed()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = ext.danger, contentColor = cs.onError)
+                ) {
+                    Text("Erase All Keys", fontSize = 12.sp)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showResetSecretsDialog = false }) {
+                    Text("Cancel", fontSize = 12.sp)
+                }
+            }
+        )
+    }
+}
+
+/**
+ * Reusable Gmail-inspired swipe-to-delete wrapper (end-to-start swipe with red delete reveal
+ * and threshold guard to prevent accidental triggers).
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun SwipeDeleteItemContainer(
+    onDelete: () -> Unit,
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit
+) {
+    val ext = LocalAgentColors
+    val haptics = LocalHapticFeedback.current
+    val dismissState = rememberSwipeToDismissBoxState(
+        confirmValueChange = { value ->
+            if (value == SwipeToDismissBoxValue.EndToStart) {
+                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                onDelete()
+                true
+            } else {
+                false
+            }
+        },
+        positionalThreshold = { totalDistance -> totalDistance * 0.45f }
+    )
+    SwipeToDismissBox(
+        state = dismissState,
+        modifier = modifier,
+        enableDismissFromStartToEnd = false,
+        enableDismissFromEndToStart = true,
+        backgroundContent = {
+            val active = dismissState.targetValue == SwipeToDismissBoxValue.EndToStart
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clip(RoundedCornerShape(StudioRadii.sm))
+                    .background(if (active) ext.danger else ext.danger.copy(alpha = 0.72f))
+                    .padding(horizontal = 16.dp),
+                contentAlignment = Alignment.CenterEnd
+            ) {
+                Icon(
+                    Icons.Default.Delete,
+                    contentDescription = "Delete",
+                    tint = Color.White,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        },
+        content = { content() }
+    )
+}

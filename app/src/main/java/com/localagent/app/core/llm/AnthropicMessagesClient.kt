@@ -258,6 +258,7 @@ class AnthropicMessagesClient(
                     val toolAccum = LinkedHashMap<Int, ToolUseAccum>()
                     var promptTokens = 0
                     var completionTokens = 0
+                    var reportedModel: String? = null
 
                     val reader = BufferedReader(InputStreamReader(resp.body!!.byteStream(), Charsets.UTF_8))
                     var line: String?
@@ -277,7 +278,11 @@ class AnthropicMessagesClient(
                                 throw IllegalStateException("Anthropic API error ($errType): $msg")
                             }
                             "message_start" -> {
-                                root["message"]?.jsonObject?.get("usage")?.jsonObject?.get("input_tokens")?.jsonPrimitive?.intOrNull?.let {
+                                val msgObj = root["message"]?.jsonObject
+                                msgObj?.get("model")?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotBlank() }?.let {
+                                    reportedModel = it
+                                }
+                                msgObj?.get("usage")?.jsonObject?.get("input_tokens")?.jsonPrimitive?.intOrNull?.let {
                                     promptTokens = it
                                 }
                             }
@@ -349,6 +354,10 @@ class AnthropicMessagesClient(
                     val elapsed = (System.currentTimeMillis() - start).coerceAtLeast(1L)
                     val outToks = if (completionTokens > 0) completionTokens else TokenBudgetManager.estimateTokens(textBuf.toString() + thinkBuf.toString())
                     val tps = if (outToks > 0) outToks * 1000.0 / elapsed else 0.0
+                    val runtimeInfo = ModelRuntimeInfo.fromConfig(
+                        config = cfg.copy(activeCloudPresetId = "anthropic"),
+                        reportedModel = reportedModel
+                    )
 
                     send(
                         LlmStreamChunk(
@@ -361,7 +370,8 @@ class AnthropicMessagesClient(
                                 completionTokens = outToks,
                                 tokensPerSec = tps,
                                 latencyMs = elapsed,
-                                providerName = "anthropic (${cfg.modelName})"
+                                providerName = "anthropic (${runtimeInfo.effectiveModelId()})",
+                                runtimeInfo = runtimeInfo
                             )
                         )
                     )
@@ -412,6 +422,11 @@ class AnthropicMessagesClient(
         }
 
         val usage = root["usage"]?.jsonObject
+        val reportedModel = root["model"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotBlank() }
+        val runtimeInfo = ModelRuntimeInfo.fromConfig(
+            config = request.config.copy(activeCloudPresetId = "anthropic"),
+            reportedModel = reportedModel
+        )
         val inTok = usage?.get("input_tokens")?.jsonPrimitive?.intOrNull ?: TokenBudgetManager.estimateTokens(request.messages)
         val outTok = usage?.get("output_tokens")?.jsonPrimitive?.intOrNull ?: TokenBudgetManager.estimateTokens(textParts.joinToString(""))
         return LlmResponse(
@@ -421,7 +436,8 @@ class AnthropicMessagesClient(
             promptTokens = inTok,
             completionTokens = outTok,
             latencyMs = System.currentTimeMillis() - start,
-            providerName = "anthropic ($modelName)"
+            providerName = "anthropic (${runtimeInfo.effectiveModelId()})",
+            runtimeInfo = runtimeInfo
         )
     }
 

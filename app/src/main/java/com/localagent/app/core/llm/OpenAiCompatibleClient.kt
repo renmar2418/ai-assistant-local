@@ -273,6 +273,7 @@ class OpenAiCompatibleClient(
                     val toolAccum = LinkedHashMap<Int, ToolCallAccumulator>()
                     var promptTokens = 0
                     var completionTokens = 0
+                    var reportedModel: String? = null
 
                     val reader = BufferedReader(InputStreamReader(resp.body!!.byteStream(), Charsets.UTF_8))
                     var line: String?
@@ -284,6 +285,9 @@ class OpenAiCompatibleClient(
                         if (payload == "[DONE]") break
 
                         val root = runCatching { json.parseToJsonElement(payload).jsonObject }.getOrNull() ?: continue
+                        root["model"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotBlank() }?.let {
+                            reportedModel = it
+                        }
                         root["error"]?.let { errElem ->
                             val errObj = runCatching { errElem.jsonObject }.getOrNull()
                             val code = errObj?.get("code")?.jsonPrimitive?.contentOrNull ?: "500"
@@ -372,6 +376,11 @@ class OpenAiCompatibleClient(
                     val compToks = if (completionTokens > 0) completionTokens else TokenBudgetManager.estimateTokens(rawText + combinedThink)
                     val tps = if (compToks > 0) compToks * 1000.0 / elapsed else 0.0
                     val modeTag = if (forceXmlTools) " xml-tools" else ""
+                    val runtimeInfo = ModelRuntimeInfo.fromConfig(
+                        config = cfg.copy(baseUrl = normalizedBase),
+                        reportedModel = reportedModel,
+                        supportsToolCalling = !forceXmlTools
+                    )
 
                     send(
                         LlmStreamChunk(
@@ -384,7 +393,8 @@ class OpenAiCompatibleClient(
                                 completionTokens = compToks,
                                 tokensPerSec = tps,
                                 latencyMs = elapsed,
-                                providerName = "openai-compat (${cfg.modelName}$modeTag)"
+                                providerName = "${runtimeInfo.providerId} (${runtimeInfo.effectiveModelId()}$modeTag)",
+                                runtimeInfo = runtimeInfo
                             )
                         )
                     )
@@ -459,6 +469,11 @@ class OpenAiCompatibleClient(
         }
 
         val usage = root["usage"]?.jsonObject
+        val reportedModel = root["model"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotBlank() }
+        val runtimeInfo = ModelRuntimeInfo.fromConfig(
+            config = request.config,
+            reportedModel = reportedModel
+        )
         return LlmResponse(
             content = cleanContent,
             thinking = combinedThink,
@@ -466,7 +481,8 @@ class OpenAiCompatibleClient(
             promptTokens = usage?.get("prompt_tokens")?.jsonPrimitive?.intOrNull ?: TokenBudgetManager.estimateTokens(compacted),
             completionTokens = usage?.get("completion_tokens")?.jsonPrimitive?.intOrNull ?: TokenBudgetManager.estimateTokens(rawContent),
             latencyMs = System.currentTimeMillis() - start,
-            providerName = "openai-compat (${request.config.modelName})"
+            providerName = "${runtimeInfo.providerId} (${runtimeInfo.effectiveModelId()})",
+            runtimeInfo = runtimeInfo
         )
     }
 

@@ -329,6 +329,7 @@ fun EditorialAssistantMessage(
     isBookmarked: Boolean = false,
     sources: List<SourceCitation> = emptyList(),
     onCopy: (String) -> Unit,
+    onCopyCode: ((String) -> Unit)? = null,
     onOpenUrl: ((String) -> Unit)? = null,
     onExpandCode: ((CodeArtifactPreview) -> Unit)? = null,
     onToggleSpeak: (() -> Unit)? = null,
@@ -389,6 +390,10 @@ fun EditorialAssistantMessage(
         MarkdownRenderer(
             markdown = content,
             onCopy = {
+                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                (onCopyCode ?: onCopy)(it)
+            },
+            onCopyTable = {
                 haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                 onCopy(it)
             },

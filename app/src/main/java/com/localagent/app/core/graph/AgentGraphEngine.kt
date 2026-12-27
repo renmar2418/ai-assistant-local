@@ -8,6 +8,7 @@ import com.localagent.app.core.llm.HarnessPromptBuilder
 import com.localagent.app.core.llm.LlmClient
 import com.localagent.app.core.llm.LlmConfig
 import com.localagent.app.core.llm.LlmRequest
+import com.localagent.app.core.llm.ModelRuntimeInfo
 import com.localagent.app.core.llm.TokenBudgetManager
 import com.localagent.app.core.llm.ToolSchemaParser
 import com.localagent.app.core.model.*
@@ -375,11 +376,32 @@ class AgentGraphEngine(
     fun resumeRun(
         threadId: String,
         approvalDecision: ApprovalDecision? = null,
-        actorId: String = "local-owner"
+        actorId: String = "local-owner",
+        currentPolicyOverride: PermissionPolicy? = null
     ): Flow<GraphStreamEvent> = flow {
         val latest = checkpointStore.getLatestCheckpoint(threadId)
             ?: throw IllegalStateException("No checkpoint found for thread '$threadId'")
         var state = latest.state
+        if (currentPolicyOverride != null) {
+            // Sync user's latest permission mode / toggles / storage settings while preserving active plan/skill gates (fail-closed)
+            val stateEnforced = state.policy.toolAllowlistEnforced || state.policy.allowedToolNames.isNotEmpty()
+            val overrideEnforced = currentPolicyOverride.toolAllowlistEnforced || currentPolicyOverride.allowedToolNames.isNotEmpty()
+            val mergedAllowed = when {
+                stateEnforced && overrideEnforced ->
+                    state.policy.allowedToolNames.intersect(currentPolicyOverride.allowedToolNames)
+                stateEnforced -> state.policy.allowedToolNames
+                overrideEnforced -> currentPolicyOverride.allowedToolNames
+                else -> emptySet()
+            }
+            state = state.copy(
+                policy = currentPolicyOverride.copy(
+                    planGateActive = state.policy.planGateActive || currentPolicyOverride.planGateActive,
+                    readOnlySkillActive = state.policy.readOnlySkillActive || currentPolicyOverride.readOnlySkillActive,
+                    allowedToolNames = mergedAllowed,
+                    toolAllowlistEnforced = stateEnforced || overrideEnforced
+                )
+            )
+        }
 
         if (approvalDecision != null) {
             val pending = state.pendingApproval
@@ -650,6 +672,13 @@ class AgentGraphEngine(
                         if (resp.cachedTokens > 0) add("cache ${resp.cachedTokens}t")
                     }.joinToString(" · ")
 
+                    val resolvedRuntime = resp.runtimeInfo ?: ModelRuntimeInfo.fromConfig(llmConfig)
+                    val resolvedModelLabel = if (resolvedRuntime.failoverActive || resolvedRuntime.hasReportedMismatch()) {
+                        resolvedRuntime.displayLabel()
+                    } else {
+                        resolvedRuntime.displayLabel().ifBlank { activeModelDisplay }
+                    }
+
                     val assistantMsg = ChatMessage(
                         id = "msg-${UUID.randomUUID().toString().take(8)}",
                         role = ChatRole.ASSISTANT,
@@ -659,7 +688,8 @@ class AgentGraphEngine(
                         thinking = resp.thinking,
                         perfSummary = perfSummary,
                         durationMs = elapsedMs,
-                        modelLabel = activeModelDisplay
+                        modelLabel = resolvedModelLabel,
+                        runtimeInfo = resolvedRuntime
                     )
                     emit(GraphStreamEvent.AssistantMessage(assistantMsg))
 
@@ -667,6 +697,13 @@ class AgentGraphEngine(
                         state, "agent_llm", GraphNodeName.AGENT, spanStart, "OK",
                         mapOf(
                             "provider" to resp.providerName,
+                            "provider_id" to resolvedRuntime.providerId,
+                            "configured_model" to resolvedRuntime.configuredModel,
+                            "reported_model" to (resolvedRuntime.reportedModel ?: ""),
+                            "endpoint_host" to resolvedRuntime.endpointHost,
+                            "is_local" to resolvedRuntime.isLocal.toString(),
+                            "failover_active" to resolvedRuntime.failoverActive.toString(),
+                            "loaded_skills" to state.activeLoadedSkills.joinToString(","),
                             "prompt_tokens" to resp.promptTokens.toString(),
                             "completion_tokens" to resp.completionTokens.toString(),
                             "cached_tokens" to resp.cachedTokens.toString(),
@@ -690,6 +727,7 @@ class AgentGraphEngine(
                             pendingToolCalls = resp.toolCalls,
                             stepCount = state.stepCount + 1,
                             runTokensUsed = nextRunTokens,
+                            lastRuntimeInfo = resolvedRuntime,
                             currentNode = GraphNodeName.CONTROLS,
                             updatedAtMs = System.currentTimeMillis()
                         )
@@ -713,6 +751,7 @@ class AgentGraphEngine(
                             state = state.copy(
                                 messages = state.messages + assistantMsg + gateMsg,
                                 runTokensUsed = nextRunTokens,
+                                lastRuntimeInfo = resolvedRuntime,
                                 completionVerifyRetries = state.completionVerifyRetries + 1,
                                 currentNode = GraphNodeName.AGENT,
                                 updatedAtMs = System.currentTimeMillis()
@@ -738,6 +777,7 @@ class AgentGraphEngine(
                             plan = completedPlan,
                             finalAnswer = resp.content,
                             runTokensUsed = nextRunTokens,
+                            lastRuntimeInfo = resolvedRuntime,
                             status = GraphRunStatus.COMPLETED,
                             currentNode = GraphNodeName.END,
                             updatedAtMs = System.currentTimeMillis()
@@ -903,7 +943,30 @@ class AgentGraphEngine(
                         val remaining = state.pendingToolCalls.drop(parallelBatch.size)
                         val allFailed = batchOutcomes.all { !it.result.success }
                         val childSnaps = drainChildFileSnapshots(state.threadId, turnUserMsgId)
+                        val loadedBatchSkills = batchOutcomes.mapNotNull { it.loadedSkill }
+                        var updatedBatchPolicy = state.policy
+                        val nextBatchSkillNames = state.activeLoadedSkills.toMutableList()
+                        for (sk in loadedBatchSkills) {
+                            if (sk.command !in nextBatchSkillNames) nextBatchSkillNames.add(sk.command)
+                            if (sk.readOnly) {
+                                updatedBatchPolicy = updatedBatchPolicy.copy(readOnlySkillActive = true)
+                            }
+                            if (sk.allowedTools.isNotEmpty()) {
+                                val alreadyEnforced = updatedBatchPolicy.toolAllowlistEnforced || updatedBatchPolicy.allowedToolNames.isNotEmpty()
+                                val narrowed = if (!alreadyEnforced) {
+                                    sk.allowedTools
+                                } else {
+                                    updatedBatchPolicy.allowedToolNames.intersect(sk.allowedTools)
+                                }
+                                updatedBatchPolicy = updatedBatchPolicy.copy(
+                                    allowedToolNames = narrowed,
+                                    toolAllowlistEnforced = true
+                                )
+                            }
+                        }
                         state = state.copy(
+                            policy = updatedBatchPolicy,
+                            activeLoadedSkills = nextBatchSkillNames,
                             pendingToolCalls = remaining,
                             messages = newMessages,
                             lastToolResults = batchOutcomes.map { it.result },
@@ -975,7 +1038,31 @@ class AgentGraphEngine(
                     }
 
                     val signature = "${call.name}:${call.argumentsJson.trim()}"
+                    val loadedSkill = outcome.loadedSkill
+                    var nextSinglePolicy = state.policy
+                    val nextSingleSkills = if (loadedSkill != null && loadedSkill.command !in state.activeLoadedSkills) {
+                        state.activeLoadedSkills + loadedSkill.command
+                    } else state.activeLoadedSkills
+                    if (loadedSkill != null) {
+                        if (loadedSkill.readOnly) {
+                            nextSinglePolicy = nextSinglePolicy.copy(readOnlySkillActive = true)
+                        }
+                        if (loadedSkill.allowedTools.isNotEmpty()) {
+                            val alreadyEnforced = nextSinglePolicy.toolAllowlistEnforced || nextSinglePolicy.allowedToolNames.isNotEmpty()
+                            val narrowed = if (!alreadyEnforced) {
+                                loadedSkill.allowedTools
+                            } else {
+                                nextSinglePolicy.allowedToolNames.intersect(loadedSkill.allowedTools)
+                            }
+                            nextSinglePolicy = nextSinglePolicy.copy(
+                                allowedToolNames = narrowed,
+                                toolAllowlistEnforced = true
+                            )
+                        }
+                    }
                     state = state.copy(
+                        policy = nextSinglePolicy,
+                        activeLoadedSkills = nextSingleSkills,
                         plan = inlinePlanUpdate ?: state.plan,
                         pendingQuestion = askedQuestion,
                         pendingToolCalls = if (askedQuestion != null) emptyList() else remaining,
@@ -1129,9 +1216,10 @@ class AgentGraphEngine(
         toolRegistry.listDefinitions(policy).filter { def ->
             val roleOk = specialistRole == null || def.category in specialistRole.categories || def.category == ToolCategory.HARNESS
             val depthOk = subagentDepth < MAX_SUBAGENT_DEPTH || def.name != "delegate_subagent"
-            val allowlistOk = policy.allowedToolNames.isEmpty() ||
+            val allowlistActive = policy.toolAllowlistEnforced || policy.allowedToolNames.isNotEmpty()
+            val allowlistOk = !allowlistActive ||
                 def.name in policy.allowedToolNames ||
-                def.category == ToolCategory.HARNESS
+                def.name in ControlsNode.READ_ONLY_META_TOOLS
             roleOk && depthOk && allowlistOk
         }
 

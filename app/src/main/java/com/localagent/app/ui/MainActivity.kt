@@ -74,6 +74,12 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStop() {
+        super.onStop()
+        // Durably commit any pending soft-delete when backgrounded so OS process kill never resurrects deleted items
+        mainViewModel.commitPendingDeleteNow()
+    }
+
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         if (level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||

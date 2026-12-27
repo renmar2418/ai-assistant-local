@@ -52,17 +52,25 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import com.localagent.app.ui.components.ClipboardFormatter
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 data class ToolActivityItem(
     val id: String,
     val toolName: String,
     val status: String,
     val preview: String
+)
+
+data class UndoableDeleteBanner(
+    val id: String,
+    val message: String
 )
 
 data class MainUiState(
@@ -163,8 +171,18 @@ data class MainUiState(
     val mcpResources: List<McpDiscoveredResource> = emptyList(),
     val mcpExplorerOutput: String? = null,
     val automations: List<ScheduledAutomationConfig> = emptyList(),
+    val pendingUndo: UndoableDeleteBanner? = null,
     val statusBanner: String? = null
 )
+
+private sealed class DeferredDeleteTask {
+    abstract val id: String
+    abstract val label: String
+    data class Thread(override val id: String, override val label: String, val threadId: String, val wasActive: Boolean) : DeferredDeleteTask()
+    data class Note(override val id: String, override val label: String, val noteId: String) : DeferredDeleteTask()
+    data class Task(override val id: String, override val label: String, val taskId: String) : DeferredDeleteTask()
+    data class RagDoc(override val id: String, override val label: String, val docId: String) : DeferredDeleteTask()
+}
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     val container = AppContainer(application.applicationContext)
@@ -186,13 +204,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var runJob: Job? = null
     private var downloadJob: Job? = null
     private var refreshJob: Job? = null
+    private var undoCommitJob: Job? = null
+    @Volatile
+    private var pendingDeleteTask: DeferredDeleteTask? = null
+    private val pendingHiddenThreadIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    private val pendingHiddenNoteIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    private val pendingHiddenTaskIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    private val pendingHiddenRagDocIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
     private var lastDownloadSpec: List<String>? = null
     private var runStartMs: Long = 0L
 
     init {
+        val persistedPolicy = container.loadPermissionPolicy()
         _uiState.update {
             it.copy(
                 llmConfig = container.currentLlmConfig,
+                policy = persistedPolicy,
                 cpuTopology = container.cpuTopology
             )
         }
@@ -215,6 +242,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     override fun onCleared() {
+        flushPendingDeleteBlocking()
         AgentRuntimeService.onStopRequested = null
         container.onFailoverNotice = null
         super.onCleared()
@@ -257,24 +285,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     workspaceEntries = snap.workspaceEntries,
                     safGrants = snap.safGrants,
                     allFilesPermissionGranted = snap.allFilesPermissionGranted,
-                    ragDocs = snap.ragDocs,
+                    ragDocs = snap.ragDocs.filterNot { d -> d.docId in pendingHiddenRagDocIds },
                     ragCollections = snap.ragCollections,
                     automations = snap.automations,
-                    notes = snap.notes,
-                    tasks = snap.tasks,
+                    notes = snap.notes.filterNot { n -> n.id in pendingHiddenNoteIds },
+                    tasks = snap.tasks.filterNot { t -> t.id in pendingHiddenTaskIds },
                     mcpServers = snap.mcpServers,
                     traces = snap.traces,
                     githubDefaultRepo = snap.githubDefaultRepo,
                     githubPatSet = snap.githubPatSet,
                     hfTokenSet = snap.hfTokenSet,
                     themePreference = snap.themePreference,
-                    resumableThreads = snap.resumableThreads,
+                    resumableThreads = snap.resumableThreads.filterNot { r -> r.threadId in pendingHiddenThreadIds },
                     threadMetadata = snap.threadMetadata,
                     availableSkills = snap.availableSkills,
                     availablePersonas = snap.availablePersonas,
                     activePersonaId = snap.activePersonaId,
                     customAgents = snap.customAgents,
-                    allThreads = snap.allThreads,
+                    allThreads = snap.allThreads.filterNot { t -> t.threadId in pendingHiddenThreadIds },
                     bookmarks = snap.bookmarks,
                     securityAuditEvents = snap.securityAuditEvents,
                     threadSnapshots = snap.threadSnapshots,
@@ -402,13 +430,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(pendingShortcutAction = null) }
     }
 
-    // --- Chatbox Permission Controls ---
+    // --- Chatbox & Settings Permission Controls (Persisted across sessions) ---
     fun setPermissionMode(mode: PermissionMode) {
-        _uiState.update { it.copy(policy = it.policy.copy(mode = mode)) }
+        var nextPolicy: PermissionPolicy? = null
+        _uiState.update {
+            val updated = it.policy.copy(mode = mode)
+            nextPolicy = updated
+            it.copy(policy = updated)
+        }
+        nextPolicy?.let { container.savePermissionPolicy(it) }
     }
 
     fun toggleToolCategory(category: ToolCategory) {
-        _uiState.update { it.copy(policy = it.policy.copy(toggles = it.policy.toggles.toggle(category))) }
+        var nextPolicy: PermissionPolicy? = null
+        _uiState.update {
+            val updated = it.policy.copy(toggles = it.policy.toggles.toggle(category))
+            nextPolicy = updated
+            it.copy(policy = updated)
+        }
+        nextPolicy?.let { container.savePermissionPolicy(it) }
     }
 
     fun setAgentMode(mode: AgentMode) {
@@ -416,22 +456,39 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setExecutionStyle(style: ExecutionStyle) {
-        _uiState.update { it.copy(policy = it.policy.copy(executionStyle = style)) }
+        var nextPolicy: PermissionPolicy? = null
+        _uiState.update {
+            val updated = it.policy.copy(executionStyle = style)
+            nextPolicy = updated
+            it.copy(policy = updated)
+        }
+        nextPolicy?.let { container.savePermissionPolicy(it) }
     }
 
     fun toggleSmartContext() {
-        _uiState.update { it.copy(policy = it.policy.copy(smartContextEnabled = !it.policy.smartContextEnabled)) }
+        var nextPolicy: PermissionPolicy? = null
+        _uiState.update {
+            val updated = it.policy.copy(smartContextEnabled = !it.policy.smartContextEnabled)
+            nextPolicy = updated
+            it.copy(policy = updated)
+        }
+        nextPolicy?.let { container.savePermissionPolicy(it) }
     }
 
     fun togglePromptCache() {
+        var nextPolicy: PermissionPolicy? = null
         _uiState.update {
             val next = !it.policy.promptCacheEnabled
-            container.currentLlmConfig = container.currentLlmConfig.copy(promptCacheEnabled = next)
+            val updatedPolicy = it.policy.copy(promptCacheEnabled = next)
+            nextPolicy = updatedPolicy
+            val updatedLlm = container.currentLlmConfig.copy(promptCacheEnabled = next)
+            container.persistLlmConfig(updatedLlm)
             it.copy(
-                policy = it.policy.copy(promptCacheEnabled = next),
+                policy = updatedPolicy,
                 llmConfig = it.llmConfig.copy(promptCacheEnabled = next)
             )
         }
+        nextPolicy?.let { container.savePermissionPolicy(it) }
     }
 
     fun setLoraScale(scale: Float) {
@@ -469,7 +526,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun updatePolicy(transform: (PermissionPolicy) -> PermissionPolicy) {
-        _uiState.update { it.copy(policy = transform(it.policy)) }
+        var nextPolicy: PermissionPolicy? = null
+        _uiState.update {
+            val updated = transform(it.policy)
+            nextPolicy = updated
+            it.copy(policy = updated)
+        }
+        nextPolicy?.let { container.savePermissionPolicy(it) }
         refreshAllState()
     }
 
@@ -631,8 +694,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val skillAllowedTools = resolvedSkills?.allowedTools.orEmpty()
         val skillModelHint = resolvedSkills?.preferredModel?.takeIf { it.isNotBlank() }
         val turnPolicy = s.policy.copy(
-            planGateActive = isPlanMode || isReadOnlySkill,
-            allowedToolNames = skillAllowedTools
+            planGateActive = isPlanMode,
+            readOnlySkillActive = isReadOnlySkill,
+            allowedToolNames = skillAllowedTools,
+            toolAllowlistEnforced = skillAllowedTools.isNotEmpty()
         )
 
         // Resolve target LLM config: 1 @model override > Skill model hint / Role Router (Plan vs Act) > Active Model
@@ -1072,18 +1137,138 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun deleteThread(threadId: String) {
+    fun deleteThread(threadId: String, displayTitle: String = "") {
+        val label = displayTitle.takeIf { it.isNotBlank() }
+            ?: _uiState.value.threadMetadata[threadId]?.customTitle?.takeIf { it.isNotBlank() }
+            ?: _uiState.value.allThreads.firstOrNull { it.threadId == threadId }?.state?.userPrompt?.take(36)
+            ?: "conversation"
         val isCurrent = _uiState.value.threadId == threadId
+        queueDeferredDelete(
+            DeferredDeleteTask.Thread(
+                id = "undo-${UUID.randomUUID().toString().take(8)}",
+                label = "Deleted \"$label\"",
+                threadId = threadId,
+                wasActive = isCurrent
+            )
+        )
+    }
+
+    private fun queueDeferredDelete(task: DeferredDeleteTask) {
+        // Commit any previous pending delete before queuing the new one so nothing is lost
+        commitPendingDeleteNow()
+        pendingDeleteTask = task
+        when (task) {
+            is DeferredDeleteTask.Thread -> {
+                pendingHiddenThreadIds.add(task.threadId)
+                _uiState.update {
+                    it.copy(
+                        allThreads = it.allThreads.filterNot { cp -> cp.threadId == task.threadId },
+                        resumableThreads = it.resumableThreads.filterNot { cp -> cp.threadId == task.threadId },
+                        pendingUndo = UndoableDeleteBanner(task.id, task.label)
+                    )
+                }
+                if (task.wasActive) newThread()
+            }
+            is DeferredDeleteTask.Note -> {
+                pendingHiddenNoteIds.add(task.noteId)
+                _uiState.update {
+                    it.copy(
+                        notes = it.notes.filterNot { n -> n.id == task.noteId },
+                        pendingUndo = UndoableDeleteBanner(task.id, task.label)
+                    )
+                }
+            }
+            is DeferredDeleteTask.Task -> {
+                pendingHiddenTaskIds.add(task.taskId)
+                _uiState.update {
+                    it.copy(
+                        tasks = it.tasks.filterNot { t -> t.id == task.taskId },
+                        pendingUndo = UndoableDeleteBanner(task.id, task.label)
+                    )
+                }
+            }
+            is DeferredDeleteTask.RagDoc -> {
+                pendingHiddenRagDocIds.add(task.docId)
+                _uiState.update {
+                    it.copy(
+                        ragDocs = it.ragDocs.filterNot { d -> d.docId == task.docId },
+                        pendingUndo = UndoableDeleteBanner(task.id, task.label)
+                    )
+                }
+            }
+        }
+        undoCommitJob?.cancel()
+        undoCommitJob = viewModelScope.launch {
+            delay(6_000L)
+            commitPendingDeleteNow(expectedUndoId = task.id)
+        }
+    }
+
+    fun undoPendingDelete(expectedUndoId: String? = null) {
+        val task = pendingDeleteTask ?: return
+        if (expectedUndoId != null && task.id != expectedUndoId) return
+        undoCommitJob?.cancel()
+        undoCommitJob = null
+        pendingDeleteTask = null
+        when (task) {
+            is DeferredDeleteTask.Thread -> pendingHiddenThreadIds.remove(task.threadId)
+            is DeferredDeleteTask.Note -> pendingHiddenNoteIds.remove(task.noteId)
+            is DeferredDeleteTask.Task -> pendingHiddenTaskIds.remove(task.taskId)
+            is DeferredDeleteTask.RagDoc -> pendingHiddenRagDocIds.remove(task.docId)
+        }
+        _uiState.update { it.copy(pendingUndo = null) }
+        refreshAllState()
+        if (task is DeferredDeleteTask.Thread && task.wasActive) {
+            viewModelScope.launch {
+                val restored = withContext(Dispatchers.IO) {
+                    container.checkpointStore.getLatestCheckpoint(task.threadId)
+                }
+                if (restored != null) openThread(restored)
+            }
+        }
+    }
+
+    fun commitPendingDeleteNow(expectedUndoId: String? = null) {
+        val task = pendingDeleteTask ?: return
+        if (expectedUndoId != null && task.id != expectedUndoId) return
+        undoCommitJob?.cancel()
+        undoCommitJob = null
+        pendingDeleteTask = null
+        _uiState.update { it.copy(pendingUndo = null) }
         viewModelScope.launch {
-            withContext(Dispatchers.IO) {
-                container.graphEngine.deleteThread(threadId)
-                container.deleteThreadMetadata(threadId)
-            }
-            if (isCurrent) {
-                newThread()
-            }
+            withContext(Dispatchers.IO) { executeDeleteTask(task) }
+            clearHiddenIdFor(task)
             refreshAllState()
-            _uiState.update { it.copy(statusBanner = "Deleted conversation") }
+        }
+    }
+
+    private fun flushPendingDeleteBlocking() {
+        val task = pendingDeleteTask ?: return
+        undoCommitJob?.cancel()
+        undoCommitJob = null
+        pendingDeleteTask = null
+        runCatching { executeDeleteTask(task) }
+        clearHiddenIdFor(task)
+    }
+
+    private fun executeDeleteTask(task: DeferredDeleteTask) {
+        when (task) {
+            is DeferredDeleteTask.Thread -> {
+                container.graphEngine.deleteThread(task.threadId)
+                container.deleteThreadMetadata(task.threadId)
+            }
+            is DeferredDeleteTask.Note -> workspaceLabCoordinator.deleteNote(task.noteId)
+            is DeferredDeleteTask.Task -> workspaceLabCoordinator.deleteTask(task.taskId)
+            is DeferredDeleteTask.RagDoc -> container.ragEngine.deleteDocument(task.docId)
+        }
+    }
+
+    private fun clearHiddenIdFor(task: DeferredDeleteTask) {
+        when (task) {
+            is DeferredDeleteTask.Thread -> pendingHiddenThreadIds.remove(task.threadId)
+            is DeferredDeleteTask.Note -> pendingHiddenNoteIds.remove(task.noteId)
+            is DeferredDeleteTask.Task -> pendingHiddenTaskIds.remove(task.taskId)
+            is DeferredDeleteTask.RagDoc -> pendingHiddenRagDocIds.remove(task.docId)
         }
     }
 
@@ -1102,9 +1287,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun copyThreadAsMarkdown(threadId: String = _uiState.value.threadId) {
         val md = exportThreadMarkdown(threadId)
-        val cm = getApplication<Application>().getSystemService(android.content.ClipboardManager::class.java)
-        cm?.setPrimaryClip(android.content.ClipData.newPlainText("Chat Transcript", md))
-        _uiState.update { it.copy(statusBanner = "Copied full conversation as Markdown") }
+        ClipboardFormatter.copyFormattedMarkdown(getApplication(), "Chat Transcript", md)
+        _uiState.update { it.copy(statusBanner = "Copied formatted conversation to clipboard") }
     }
 
     fun shareThreadAsMarkdown(threadId: String = _uiState.value.threadId) {
@@ -1271,7 +1455,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     actorId = s.policy.ownerActorId
                 )
             } else {
-                container.graphEngine.resumeRun(pending.threadId, decision, actorId = s.policy.ownerActorId)
+                container.graphEngine.resumeRun(
+                    threadId = pending.threadId,
+                    approvalDecision = decision,
+                    actorId = s.policy.ownerActorId,
+                    currentPolicyOverride = s.policy
+                )
             }
             collectGraphEvents(flow)
         }
@@ -1298,7 +1487,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (st.status == GraphRunStatus.RUNNING) {
                 _streamingState.value = StreamingUiState(isRunning = true, activeNodeLabel = "RESUME")
                 runJob = viewModelScope.launch {
-                    collectGraphEvents(container.graphEngine.resumeRun(hydrated.threadId, null, st.policy.ownerActorId))
+                    collectGraphEvents(
+                        container.graphEngine.resumeRun(
+                            threadId = hydrated.threadId,
+                            approvalDecision = null,
+                            actorId = st.policy.ownerActorId,
+                            currentPolicyOverride = _uiState.value.policy
+                        )
+                    )
                 }
             }
         }
@@ -1595,10 +1791,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun deleteRagDoc(docId: String) {
-        viewModelScope.launch {
-            withContext(Dispatchers.IO) { container.ragEngine.deleteDocument(docId) }
-            refreshAllState()
-        }
+        val title = _uiState.value.ragDocs.firstOrNull { it.docId == docId }?.title?.take(36) ?: "document"
+        queueDeferredDelete(
+            DeferredDeleteTask.RagDoc(
+                id = "undo-${UUID.randomUUID().toString().take(8)}",
+                label = "Removed \"$title\"",
+                docId = docId
+            )
+        )
     }
 
     // --- Models, Free Cloud Hub & Hugging Face ---
@@ -1914,10 +2114,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun deleteNote(id: String) {
-        viewModelScope.launch {
-            withContext(Dispatchers.IO) { workspaceLabCoordinator.deleteNote(id) }
-            refreshAllState()
-        }
+        val title = _uiState.value.notes.firstOrNull { it.id == id }?.title?.take(36) ?: "note"
+        queueDeferredDelete(
+            DeferredDeleteTask.Note(
+                id = "undo-${UUID.randomUUID().toString().take(8)}",
+                label = "Deleted note \"$title\"",
+                noteId = id
+            )
+        )
     }
 
     fun addTask(title: String) {
@@ -1944,10 +2148,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun deleteTask(id: String) {
-        viewModelScope.launch {
-            withContext(Dispatchers.IO) { workspaceLabCoordinator.deleteTask(id) }
-            refreshAllState()
-        }
+        val title = _uiState.value.tasks.firstOrNull { it.id == id }?.title?.take(36) ?: "task"
+        queueDeferredDelete(
+            DeferredDeleteTask.Task(
+                id = "undo-${UUID.randomUUID().toString().take(8)}",
+                label = "Deleted task \"$title\"",
+                taskId = id
+            )
+        )
     }
 
     fun addMcpServer(name: String, url: String, authHeader: String = "") {

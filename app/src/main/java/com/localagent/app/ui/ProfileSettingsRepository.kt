@@ -61,6 +61,32 @@ class ProfileSettingsRepository(
         githubPrefs.edit().putString("theme_pref", pref.name).apply()
     }
 
+    fun loadPermissionPolicy(): PermissionPolicy {
+        val raw = llmPrefs.getString(PREF_KEY_PERMISSION_POLICY, null) ?: return PermissionPolicy()
+        return runCatching {
+            prefsJson.decodeFromString<PermissionPolicy>(raw).copy(
+                planGateActive = false,
+                readOnlySkillActive = false,
+                allowedToolNames = emptySet(),
+                toolAllowlistEnforced = false
+            )
+        }.getOrDefault(PermissionPolicy())
+    }
+
+    fun savePermissionPolicy(policy: PermissionPolicy) {
+        val sanitized = policy.copy(
+            planGateActive = false,
+            readOnlySkillActive = false,
+            allowedToolNames = emptySet(),
+            toolAllowlistEnforced = false
+        )
+        runCatching {
+            llmPrefs.edit()
+                .putString(PREF_KEY_PERMISSION_POLICY, prefsJson.encodeToString(sanitized))
+                .apply()
+        }
+    }
+
     fun getActivePersonaId(): String =
         llmPrefs.getString("active_persona_id", PersonaEngine.DEFAULT_PERSONA_ID)
             ?.takeIf { it.isNotBlank() } ?: PersonaEngine.DEFAULT_PERSONA_ID
@@ -632,6 +658,7 @@ class ProfileSettingsRepository(
         const val SECRET_KEY_GITHUB_PAT = "github_pat"
         const val SECRET_KEY_HF_TOKEN = "hf_token"
         const val SECRET_KEY_ACTIVE_LLM_API_KEY = "active_llm_api_key"
+        const val PREF_KEY_PERMISSION_POLICY = "permission_policy_v1"
         fun cloudProfileSecretKey(profileId: String): String = "cloud_api_key_$profileId"
     }
 }

@@ -149,16 +149,22 @@ class SkillEngine(private val workspaceDir: File) {
     }
 
     /**
-     * Progressive Skill Disclosure: compact ~80-token catalog injected into the system prompt
-     * so the agent knows which playbooks exist and can load full instructions on demand via `use_skill`.
+     * Progressive Skill Disclosure: compact catalog injected into the system prompt
+     * with strict anti-false-positive and read-before-apply instructions.
      */
     fun buildCompactSkillIndex(): String {
         val skills = listSkills().filterNot { it.isRuntimeAction }
         if (skills.isEmpty()) return ""
         return buildString {
-            appendLine("Available Skills (load full instructions on demand via `use_skill(command)` when relevant):")
+            appendLine("Available Skills (strictly on-demand via `use_skill(command)`):")
+            appendLine("- Only load a skill when the user's request genuinely matches its trigger/purpose; do NOT activate skills on loose keyword overlap.")
+            appendLine("- Read the complete skill instructions via `use_skill(command)` BEFORE applying it, follow its scope/restrictions, and NEVER claim a skill was used unless it was actually loaded and followed.")
             skills.take(12).forEach { sk ->
-                appendLine("- `/${sk.command}`: ${sk.description}")
+                val scopeTag = buildList {
+                    if (sk.readOnly) add("read-only")
+                    if (sk.allowedTools.isNotEmpty()) add("tools:${sk.allowedTools.joinToString(",")}")
+                }.takeIf { it.isNotEmpty() }?.joinToString(", ")?.let { " [$it]" }.orEmpty()
+                appendLine("- `/${sk.command}`$scopeTag: ${sk.description}")
             }
         }.trimEnd()
     }

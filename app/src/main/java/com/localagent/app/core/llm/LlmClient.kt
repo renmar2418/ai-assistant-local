@@ -36,6 +36,113 @@ data class LlmRequest(
     val grammar: String? = null
 )
 
+/**
+ * Verified, secret-free runtime identity for an LLM execution.
+ * Distinguishes [configuredModel] from [reportedModel] (as returned by the API, null when unavailable),
+ * never includes API keys, auth headers, or URL query parameters.
+ */
+@kotlinx.serialization.Serializable
+data class ModelRuntimeInfo(
+    val providerId: String = "",
+    val providerDisplayName: String = "",
+    val configuredModel: String = "",
+    val reportedModel: String? = null,
+    val endpointHost: String = "",
+    val isLocal: Boolean = false,
+    val supportsToolCalling: Boolean = true,
+    val supportsVision: Boolean? = null,
+    val contextLength: Int = 0,
+    val failoverActive: Boolean = false
+) {
+    fun effectiveModelId(): String =
+        reportedModel?.takeIf { it.isNotBlank() }
+            ?: configuredModel.takeIf { it.isNotBlank() }
+            ?: "Unavailable"
+
+    fun displayLabel(): String {
+        val model = effectiveModelId()
+        if (model == "Unavailable") return providerDisplayName.ifBlank { "Model unavailable" }
+        return CloudProviderCatalog.formatFriendlyModelName(model)
+    }
+
+    fun hasReportedMismatch(): Boolean {
+        val rep = reportedModel?.trim().orEmpty()
+        val cfg = configuredModel.trim()
+        return rep.isNotEmpty() && cfg.isNotEmpty() && !rep.equals(cfg, ignoreCase = true)
+    }
+
+    companion object {
+        fun sanitizeEndpointHost(rawUrl: String): String {
+            val trimmed = rawUrl.trim()
+            if (trimmed.isEmpty()) return ""
+            return runCatching {
+                val uri = java.net.URI(trimmed)
+                val scheme = uri.scheme?.lowercase().orEmpty()
+                val host = uri.host?.lowercase().orEmpty()
+                if (scheme.isNotBlank() && host.isNotBlank()) {
+                    if (uri.port > 0) "$scheme://$host:${uri.port}" else "$scheme://$host"
+                } else ""
+            }.getOrDefault("")
+        }
+
+        fun fromConfig(
+            config: LlmConfig,
+            reportedModel: String? = null,
+            failoverActive: Boolean = false,
+            supportsToolCalling: Boolean = true,
+            verifiedVision: Boolean? = null
+        ): ModelRuntimeInfo {
+            val normalizedBase = if (config.providerType == ModelProviderType.OPENAI_COMPATIBLE) {
+                OpenAiCompatibleClient.normalizeBaseUrl(config.baseUrl)
+            } else ""
+            val host = sanitizeEndpointHost(normalizedBase)
+            val isAnthropic = config.providerType == ModelProviderType.OPENAI_COMPATIBLE &&
+                AnthropicMessagesClient.isAnthropicTarget(normalizedBase, config.apiKey, config.activeCloudPresetId)
+            val preset = when {
+                isAnthropic -> CloudProviderCatalog.byId("anthropic")
+                config.activeCloudPresetId.isNotBlank() -> CloudProviderCatalog.byId(config.activeCloudPresetId)
+                normalizedBase.isNotBlank() -> CloudProviderCatalog.presets.firstOrNull {
+                    it.id != "custom" && OpenAiCompatibleClient.normalizeBaseUrl(it.baseUrl).equals(normalizedBase, ignoreCase = true)
+                }
+                else -> null
+            }
+            val isLocalHost = when (config.providerType) {
+                ModelProviderType.LOCAL_GGUF, ModelProviderType.MOCK -> true
+                ModelProviderType.OPENAI_COMPATIBLE -> normalizedBase.startsWith("http://", ignoreCase = true) &&
+                    OpenAiCompatibleClient.isAllowedPlaintextHttpHost(normalizedBase)
+            }
+            val providerId = when (config.providerType) {
+                ModelProviderType.LOCAL_GGUF -> "local_gguf"
+                ModelProviderType.MOCK -> "mock"
+                ModelProviderType.OPENAI_COMPATIBLE -> preset?.id ?: if (isLocalHost) "lan_openai" else "custom_cloud"
+            }
+            val providerDisplay = when (config.providerType) {
+                ModelProviderType.LOCAL_GGUF -> "On-Device llama.cpp"
+                ModelProviderType.MOCK -> "Offline Mock"
+                ModelProviderType.OPENAI_COMPATIBLE -> preset?.displayName ?: if (isLocalHost) "Local LAN API" else "Custom Cloud API"
+            }
+            // Never claim vision capability unless verified: on-device GGUF & Mock are known text-only (false);
+            // cloud endpoints remain null (unverified) unless explicitly verified by caller/API.
+            val knownVision: Boolean? = when (config.providerType) {
+                ModelProviderType.LOCAL_GGUF, ModelProviderType.MOCK -> false
+                ModelProviderType.OPENAI_COMPATIBLE -> verifiedVision
+            }
+            return ModelRuntimeInfo(
+                providerId = providerId,
+                providerDisplayName = providerDisplay,
+                configuredModel = config.modelName.trim(),
+                reportedModel = reportedModel?.trim()?.takeIf { it.isNotBlank() },
+                endpointHost = host,
+                isLocal = isLocalHost,
+                supportsToolCalling = supportsToolCalling,
+                supportsVision = knownVision,
+                contextLength = config.contextLength,
+                failoverActive = failoverActive
+            )
+        }
+    }
+}
+
 data class LlmResponse(
     val content: String,
     val toolCalls: List<ToolCallRequest> = emptyList(),
@@ -49,7 +156,8 @@ data class LlmResponse(
     val kvMode: String = "",
     val latencyMs: Long = 0L,
     val providerName: String = "unknown",
-    val thinking: String = ""
+    val thinking: String = "",
+    val runtimeInfo: ModelRuntimeInfo? = null
 )
 
 data class LlmStreamChunk(
