@@ -16,15 +16,21 @@ internal fun parseArgs(argumentsJson: String): Map<String, String> = runCatching
 }.getOrDefault(emptyMap())
 
 /**
- * Lightweight line-based unified diff generator (`--- a/path`, `+++ b/path`, `@@ ... @@`)
+ * True LCS multi-hunk unified diff generator (`--- a/path`, `+++ b/path`, `@@ ... @@`)
  * used both in pre-approval HITL cards and post-edit inline diff cards.
+ * Distant edits produce separate `@@` hunks instead of marking intervening unchanged lines.
  */
 object UnifiedDiffGenerator {
-    fun diff(path: String, before: String, after: String, contextLines: Int = 2, maxDiffLines: Int = 80): String {
+    private enum class OpKind { EQUAL, DELETE, INSERT }
+    private data class DiffOp(val kind: OpKind, val oldIndex: Int, val newIndex: Int, val text: String)
+
+    fun diff(path: String, before: String, after: String, contextLines: Int = 2, maxDiffLines: Int = 120): String {
         if (before == after) return ""
         val oldLines = if (before.isEmpty()) emptyList() else before.lines()
         val newLines = if (after.isEmpty()) emptyList() else after.lines()
+        val ctx = contextLines.coerceAtLeast(0)
 
+        // Trim common prefix & suffix first so large files with localized edits stay O(changed^2)
         var prefix = 0
         while (prefix < oldLines.size && prefix < newLines.size && oldLines[prefix] == newLines[prefix]) {
             prefix++
@@ -36,20 +42,108 @@ object UnifiedDiffGenerator {
             newEnd--
         }
 
-        val ctxStart = (prefix - contextLines).coerceAtLeast(0)
-        val oldCtxEnd = (oldEnd + contextLines).coerceAtMost(oldLines.size)
-        val newCtxEnd = (newEnd + contextLines).coerceAtMost(newLines.size)
+        val midOld = oldLines.subList(prefix, oldEnd)
+        val midNew = newLines.subList(prefix, newEnd)
+
+        val ops = mutableListOf<DiffOp>()
+        for (i in 0 until prefix) {
+            ops.add(DiffOp(OpKind.EQUAL, i, i, oldLines[i]))
+        }
+
+        val cellCount = midOld.size.toLong() * midNew.size.toLong()
+        if (cellCount <= 2_500_000L && midOld.isNotEmpty() && midNew.isNotEmpty()) {
+            // Standard DP LCS on the changed middle region
+            val m = midOld.size
+            val n = midNew.size
+            val dp = Array(m + 1) { IntArray(n + 1) }
+            for (i in m - 1 downTo 0) {
+                val a = midOld[i]
+                val row = dp[i]
+                val nextRow = dp[i + 1]
+                for (j in n - 1 downTo 0) {
+                    row[j] = if (a == midNew[j]) nextRow[j + 1] + 1
+                    else maxOf(nextRow[j], row[j + 1])
+                }
+            }
+            var i = 0
+            var j = 0
+            while (i < m && j < n) {
+                when {
+                    midOld[i] == midNew[j] -> {
+                        ops.add(DiffOp(OpKind.EQUAL, prefix + i, prefix + j, midOld[i]))
+                        i++
+                        j++
+                    }
+                    dp[i + 1][j] >= dp[i][j + 1] -> {
+                        ops.add(DiffOp(OpKind.DELETE, prefix + i, prefix + j, midOld[i]))
+                        i++
+                    }
+                    else -> {
+                        ops.add(DiffOp(OpKind.INSERT, prefix + i, prefix + j, midNew[j]))
+                        j++
+                    }
+                }
+            }
+            while (i < m) {
+                ops.add(DiffOp(OpKind.DELETE, prefix + i, prefix + j, midOld[i]))
+                i++
+            }
+            while (j < n) {
+                ops.add(DiffOp(OpKind.INSERT, prefix + i, prefix + j, midNew[j]))
+                j++
+            }
+        } else {
+            for (i in midOld.indices) {
+                ops.add(DiffOp(OpKind.DELETE, prefix + i, prefix, midOld[i]))
+            }
+            for (j in midNew.indices) {
+                ops.add(DiffOp(OpKind.INSERT, oldEnd, prefix + j, midNew[j]))
+            }
+        }
+
+        val suffixLen = oldLines.size - oldEnd
+        for (k in 0 until suffixLen) {
+            ops.add(DiffOp(OpKind.EQUAL, oldEnd + k, newEnd + k, oldLines[oldEnd + k]))
+        }
+
+        // Group non-EQUAL ops into hunks separated by > 2 * contextLines EQUAL lines
+        val changedIndices = ops.indices.filter { ops[it].kind != OpKind.EQUAL }
+        if (changedIndices.isEmpty()) return ""
+
+        val hunkRanges = mutableListOf<IntRange>()
+        var hunkStart = (changedIndices.first() - ctx).coerceAtLeast(0)
+        var hunkEnd = (changedIndices.first() + ctx).coerceAtMost(ops.lastIndex)
+        for (idx in changedIndices.drop(1)) {
+            val nextStart = (idx - ctx).coerceAtLeast(0)
+            val nextEnd = (idx + ctx).coerceAtMost(ops.lastIndex)
+            if (nextStart <= hunkEnd + 1) {
+                hunkEnd = maxOf(hunkEnd, nextEnd)
+            } else {
+                hunkRanges.add(hunkStart..hunkEnd)
+                hunkStart = nextStart
+                hunkEnd = nextEnd
+            }
+        }
+        hunkRanges.add(hunkStart..hunkEnd)
 
         val out = mutableListOf<String>()
         out.add("--- a/$path")
         out.add("+++ b/$path")
-        out.add("@@ -${ctxStart + 1},${oldCtxEnd - ctxStart} +${ctxStart + 1},${newCtxEnd - ctxStart} @@")
-
-        for (i in ctxStart until prefix) out.add(" ${oldLines[i]}")
-        for (i in prefix until oldEnd) out.add("-${oldLines[i]}")
-        for (i in prefix until newEnd) out.add("+${newLines[i]}")
-        val tailCount = minOf(contextLines, oldLines.size - oldEnd, newLines.size - newEnd)
-        for (i in 0 until tailCount) out.add(" ${oldLines[oldEnd + i]}")
+        for (range in hunkRanges) {
+            val slice = ops.subList(range.first, range.last + 1)
+            val oldStart = (slice.firstOrNull()?.oldIndex ?: 0) + 1
+            val newStart = (slice.firstOrNull()?.newIndex ?: 0) + 1
+            val oldCount = slice.count { it.kind != OpKind.INSERT }
+            val newCount = slice.count { it.kind != OpKind.DELETE }
+            out.add("@@ -$oldStart,$oldCount +$newStart,$newCount @@")
+            for (op in slice) {
+                when (op.kind) {
+                    OpKind.EQUAL -> out.add(" ${op.text}")
+                    OpKind.DELETE -> out.add("-${op.text}")
+                    OpKind.INSERT -> out.add("+${op.text}")
+                }
+            }
+        }
 
         return if (out.size > maxDiffLines) {
             (out.take(maxDiffLines) + "... (+${out.size - maxDiffLines} more diff lines)").joinToString("\n")
@@ -225,17 +319,31 @@ fun createFileTools(fileManager: FileAccessManager): List<AgentTool> = listOf(
     object : AgentTool {
         override val definition = ToolDefinition(
             name = "file_search",
-            description = "Search for text across files in the authorized workspace or SAF (`saf://...`) directory.",
+            description = "Search for literal text or regex across files in the workspace or SAF (`saf://...`). Supports optional glob file filtering, .gitignore/binary skipping, maxDepth, maxHits, and surrounding contextLines.",
             category = ToolCategory.FILES,
             riskLevel = ToolRiskLevel.READ_ONLY,
-            parametersSchemaJson = """{"type":"object","properties":{"query":{"type":"string"},"path":{"type":"string"}},"required":["query"]}"""
+            parametersSchemaJson = """{"type":"object","properties":{"query":{"type":"string"},"path":{"type":"string"},"isRegex":{"type":"boolean"},"glob":{"type":"string","description":"Optional glob filter e.g. '*.kt' or '**/*.md'"},"maxDepth":{"type":"integer"},"maxHits":{"type":"integer"},"contextLines":{"type":"integer"}},"required":["query"]}"""
         )
         override suspend fun execute(argumentsJson: String, context: ToolExecutionContext): ToolResult {
             val args = parseArgs(argumentsJson)
             val query = args["query"].orEmpty()
             val path = args["path"] ?: "."
+            val isRegex = args["isRegex"]?.toBooleanStrictOrNull() == true
+            val glob = args["glob"]?.takeIf { it.isNotBlank() }
+            val maxDepth = args["maxDepth"]?.toIntOrNull()?.coerceIn(1, 16) ?: 6
+            val maxHits = args["maxHits"]?.toIntOrNull()?.coerceIn(1, 120) ?: 40
+            val contextLines = args["contextLines"]?.toIntOrNull()?.coerceIn(0, 5) ?: 0
             if (query.isBlank()) return ToolResult(false, "", "Missing 'query'")
-            return fileManager.searchFiles(path, query, context.policy.allFilesAccessEnabled).fold(
+            return fileManager.searchFiles(
+                path = path,
+                query = query,
+                allFilesEnabled = context.policy.allFilesAccessEnabled,
+                maxDepth = maxDepth,
+                maxMatches = maxHits,
+                isRegex = isRegex,
+                glob = glob,
+                contextLines = contextLines
+            ).fold(
                 onSuccess = { matches ->
                     ToolResult(
                         success = true,

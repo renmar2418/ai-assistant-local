@@ -2,6 +2,7 @@ package com.localagent.app.core.storage
 
 import android.content.ContentValues
 import android.database.sqlite.SQLiteDatabase
+import com.localagent.app.core.llm.LocalEmbedder
 import com.localagent.app.core.model.*
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -52,6 +53,20 @@ class SqliteCheckpointStore(
         try {
             db.insertWithOnConflict("checkpoints", null, cpCv, SQLiteDatabase.CONFLICT_REPLACE)
             db.insertWithOnConflict("thread_summaries", null, summaryCv, SQLiteDatabase.CONFLICT_REPLACE)
+            runCatching {
+                val indexedText = record.state.messages
+                    .filter { it.role != ChatRole.SYSTEM && it.content.isNotBlank() }
+                    .joinToString("\n") { it.content.take(2000) }
+                    .take(40_000)
+                db.execSQL("DELETE FROM chat_messages_fts WHERE thread_id = ?", arrayOf(record.threadId))
+                if (indexedText.isNotBlank()) {
+                    val ftsCv = ContentValues().apply {
+                        put("thread_id", record.threadId)
+                        put("content", indexedText)
+                    }
+                    db.insert("chat_messages_fts", null, ftsCv)
+                }
+            }
             if (maxCheckpointsPerThread > 0) {
                 db.execSQL(
                     """
@@ -219,10 +234,37 @@ class SqliteCheckpointStore(
             db.delete("checkpoints", "thread_id = ?", arrayOf(threadId))
             db.delete("thread_summaries", "thread_id = ?", arrayOf(threadId))
             db.delete("traces", "thread_id = ?", arrayOf(threadId))
+            runCatching { db.execSQL("DELETE FROM chat_messages_fts WHERE thread_id = ?", arrayOf(threadId)) }
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
         }
+    }
+
+    override fun searchThreadIdsByContent(query: String, limit: Int): Set<String> {
+        val terms = LocalEmbedder.tokenizeUnicode(query).distinct().take(8)
+        if (terms.isEmpty()) return emptySet()
+        val matchQuery = terms.joinToString(" OR ") { "\"${it.replace("\"", "")}\"*" }
+        val hits = LinkedHashSet<String>()
+        runCatching {
+            dbHelper.readableDatabase.rawQuery(
+                "SELECT DISTINCT thread_id FROM chat_messages_fts WHERE chat_messages_fts MATCH ? LIMIT ?",
+                arrayOf(matchQuery, limit.toString())
+            ).use { c ->
+                while (c.moveToNext()) hits.add(c.getString(0))
+            }
+        }
+        if (hits.isNotEmpty()) return hits
+        val like = "%${query.trim().lowercase()}%"
+        runCatching {
+            dbHelper.readableDatabase.rawQuery(
+                "SELECT thread_id FROM thread_summaries WHERE LOWER(user_prompt) LIKE ? OR LOWER(last_preview) LIKE ? LIMIT ?",
+                arrayOf(like, like, limit.toString())
+            ).use { c ->
+                while (c.moveToNext()) hits.add(c.getString(0))
+            }
+        }
+        return hits
     }
 
     override fun getStorageHealthStats(): StorageHealthStats = dbHelper.getStorageHealthStats()
@@ -248,6 +290,7 @@ class SqliteRagStore(private val dbHelper: LocalAgentDbHelper) : RagStore {
                 put("mime_type", doc.mimeType)
                 put("chunk_count", chunks.size)
                 put("created_at", doc.createdAtMs)
+                put("collection", doc.collection.ifBlank { "default" })
             }
             db.insertWithOnConflict("rag_documents", null, docCv, SQLiteDatabase.CONFLICT_REPLACE)
 
@@ -257,7 +300,8 @@ class SqliteRagStore(private val dbHelper: LocalAgentDbHelper) : RagStore {
                     put("doc_id", ch.docId)
                     put("chunk_index", ch.chunkIndex)
                     put("content", ch.content)
-                    put("embedding_json", storeJson.encodeToString(ch.embedding))
+                    put("embedding_json", "[]")
+                    put("embedding_blob", LocalEmbedder.encodeEmbeddingBytes(ch.embedding))
                     put("token_count", ch.tokenCount)
                 }
                 db.insertWithOnConflict("rag_chunks", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
@@ -280,7 +324,7 @@ class SqliteRagStore(private val dbHelper: LocalAgentDbHelper) : RagStore {
     override fun listDocuments(): List<RagDocumentRecord> {
         val list = mutableListOf<RagDocumentRecord>()
         dbHelper.readableDatabase.rawQuery(
-            "SELECT doc_id, title, source_uri, mime_type, chunk_count, created_at FROM rag_documents ORDER BY created_at DESC",
+            "SELECT doc_id, title, source_uri, mime_type, chunk_count, created_at, collection FROM rag_documents ORDER BY created_at DESC",
             null
         ).use { c ->
             while (c.moveToNext()) {
@@ -291,7 +335,8 @@ class SqliteRagStore(private val dbHelper: LocalAgentDbHelper) : RagStore {
                         sourceUri = c.getString(2),
                         mimeType = c.getString(3),
                         chunkCount = c.getInt(4),
-                        createdAtMs = c.getLong(5)
+                        createdAtMs = c.getLong(5),
+                        collection = c.getString(6)?.ifBlank { "default" } ?: "default"
                     )
                 )
             }
@@ -322,10 +367,21 @@ class SqliteRagStore(private val dbHelper: LocalAgentDbHelper) : RagStore {
         db.delete("rag_documents", "doc_id = ?", arrayOf(docId))
     }
 
+    private fun decodeChunkEmbedding(blob: ByteArray?, jsonFallback: String?): List<Float> {
+        if (blob != null && blob.isNotEmpty()) {
+            val decoded = LocalEmbedder.decodeEmbeddingBytes(blob)
+            if (decoded.isNotEmpty()) return decoded
+        }
+        if (!jsonFallback.isNullOrBlank() && jsonFallback != "[]") {
+            return runCatching { storeJson.decodeFromString<List<Float>>(jsonFallback) }.getOrDefault(emptyList())
+        }
+        return emptyList()
+    }
+
     override fun getAllChunks(): List<RagChunkRecord> {
         val list = mutableListOf<RagChunkRecord>()
         dbHelper.readableDatabase.rawQuery(
-            "SELECT chunk_id, doc_id, chunk_index, content, embedding_json, token_count FROM rag_chunks",
+            "SELECT chunk_id, doc_id, chunk_index, content, embedding_json, embedding_blob, token_count FROM rag_chunks",
             null
         ).use { c ->
             while (c.moveToNext()) {
@@ -335,8 +391,8 @@ class SqliteRagStore(private val dbHelper: LocalAgentDbHelper) : RagStore {
                         docId = c.getString(1),
                         chunkIndex = c.getInt(2),
                         content = c.getString(3),
-                        embedding = storeJson.decodeFromString(c.getString(4)),
-                        tokenCount = c.getInt(5)
+                        embedding = decodeChunkEmbedding(c.getBlob(5), c.getString(4)),
+                        tokenCount = c.getInt(6)
                     )
                 }.getOrNull()?.let { list.add(it) }
             }
@@ -345,15 +401,15 @@ class SqliteRagStore(private val dbHelper: LocalAgentDbHelper) : RagStore {
     }
 
     override fun searchKeyword(query: String, limit: Int): List<Pair<RagChunkRecord, Double>> {
-        val safeTerms = query.lowercase().split(Regex("\\W+")).filter { it.length >= 2 }
+        val safeTerms = LocalEmbedder.tokenizeUnicode(query).distinct().take(12)
         if (safeTerms.isEmpty()) return emptyList()
-        val matchQuery = safeTerms.joinToString(" OR ") { "\"$it\"*" }
+        val matchQuery = safeTerms.joinToString(" OR ") { "\"${it.replace("\"", "")}\"*" }
 
         try {
             val ftsResults = mutableListOf<Pair<RagChunkRecord, Double>>()
             dbHelper.readableDatabase.rawQuery(
                 """
-                SELECT rc.chunk_id, rc.doc_id, rc.chunk_index, rc.content, rc.embedding_json, rc.token_count,
+                SELECT rc.chunk_id, rc.doc_id, rc.chunk_index, rc.content, rc.embedding_json, rc.embedding_blob, rc.token_count,
                        bm25(rag_chunks_fts) AS rank
                 FROM rag_chunks_fts
                 JOIN rag_chunks rc ON rc.chunk_id = rag_chunks_fts.chunk_id
@@ -369,11 +425,10 @@ class SqliteRagStore(private val dbHelper: LocalAgentDbHelper) : RagStore {
                         docId = c.getString(1),
                         chunkIndex = c.getInt(2),
                         content = c.getString(3),
-                        embedding = storeJson.decodeFromString(c.getString(4)),
-                        tokenCount = c.getInt(5)
+                        embedding = decodeChunkEmbedding(c.getBlob(5), c.getString(4)),
+                        tokenCount = c.getInt(6)
                     )
-                    // bm25() returns lower-is-better negative numbers; invert for score
-                    ftsResults.add(chunk to (-c.getDouble(6) + 1.0))
+                    ftsResults.add(chunk to (-c.getDouble(7) + 1.0))
                 }
             }
             if (ftsResults.isNotEmpty()) return ftsResults
@@ -423,11 +478,30 @@ class SqliteNotesTasksStore(private val dbHelper: LocalAgentDbHelper) : NotesTas
     }
 
     override fun searchNotes(query: String): List<NoteRecord> {
-        val q = query.lowercase()
-        return listNotes().filter {
-            it.title.lowercase().contains(q) || it.content.lowercase().contains(q) ||
-                it.tags.any { t -> t.lowercase().contains(q) }
+        val like = "%${query.trim().lowercase()}%"
+        val list = mutableListOf<NoteRecord>()
+        dbHelper.readableDatabase.rawQuery(
+            """
+            SELECT id, title, content, tags_json, updated_at
+            FROM notes
+            WHERE LOWER(title) LIKE ? OR LOWER(content) LIKE ? OR LOWER(tags_json) LIKE ?
+            ORDER BY updated_at DESC
+            """.trimIndent(),
+            arrayOf(like, like, like)
+        ).use { c ->
+            while (c.moveToNext()) {
+                runCatching {
+                    NoteRecord(
+                        id = c.getString(0),
+                        title = c.getString(1),
+                        content = c.getString(2),
+                        tags = storeJson.decodeFromString(c.getString(3)),
+                        updatedAtMs = c.getLong(4)
+                    )
+                }.getOrNull()?.let { list.add(it) }
+            }
         }
+        return list
     }
 
     override fun deleteNote(id: String) {

@@ -68,6 +68,16 @@ data class ModelComparisonVariant(
 )
 
 @Serializable
+data class MediaAttachment(
+    val id: String,
+    val path: String,
+    val mimeType: String = "image/jpeg",
+    val displayName: String = "",
+    val width: Int = 0,
+    val height: Int = 0
+)
+
+@Serializable
 data class ChatMessage(
     val id: String,
     val role: ChatRole,
@@ -86,6 +96,7 @@ data class ChatMessage(
     val planSnapshot: ExecutionPlan? = null,
     val modelLabel: String = "",
     val attachedChips: List<String> = emptyList(),
+    val attachments: List<MediaAttachment> = emptyList(),
     val modelVariants: List<ModelComparisonVariant> = emptyList(),
     val selectedVariantIndex: Int = 0
 )
@@ -436,7 +447,8 @@ data class RagDocumentRecord(
     val sourceUri: String,
     val mimeType: String,
     val chunkCount: Int,
-    val createdAtMs: Long = System.currentTimeMillis()
+    val createdAtMs: Long = System.currentTimeMillis(),
+    val collection: String = "default"
 )
 
 @Serializable

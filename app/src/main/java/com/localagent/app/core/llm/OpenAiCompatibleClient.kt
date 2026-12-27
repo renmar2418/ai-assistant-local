@@ -4,6 +4,7 @@ import com.localagent.app.core.model.ChatMessage
 import com.localagent.app.core.model.ChatRole
 import com.localagent.app.core.model.ModelProviderType
 import com.localagent.app.core.model.ToolCallRequest
+import com.localagent.app.core.tools.ImageAttachmentHelper
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.awaitCancellation
@@ -88,9 +89,30 @@ class OpenAiCompatibleClient(
                             put("content", combined)
                         }
                     } else {
+                        val imageDataUrls = if (m.role == ChatRole.USER && m.attachments.isNotEmpty()) {
+                            m.attachments.mapNotNull { ImageAttachmentHelper.encodeDataUrl(it) }
+                        } else emptyList()
+
                         addJsonObject {
                             put("role", m.role.name.lowercase())
-                            if (m.role == ChatRole.ASSISTANT && m.toolCalls.isNotEmpty() && m.content.isBlank()) {
+                            if (imageDataUrls.isNotEmpty()) {
+                                putJsonArray("content") {
+                                    if (m.content.isNotBlank()) {
+                                        addJsonObject {
+                                            put("type", "text")
+                                            put("text", m.content)
+                                        }
+                                    }
+                                    for (dataUrl in imageDataUrls) {
+                                        addJsonObject {
+                                            put("type", "image_url")
+                                            putJsonObject("image_url") {
+                                                put("url", dataUrl)
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if (m.role == ChatRole.ASSISTANT && m.toolCalls.isNotEmpty() && m.content.isBlank()) {
                                 put("content", JsonNull)
                             } else {
                                 put("content", m.content)

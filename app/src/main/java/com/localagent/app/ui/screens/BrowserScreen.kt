@@ -1,6 +1,8 @@
 package com.localagent.app.ui.screens
 
 import android.annotation.SuppressLint
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.compose.foundation.background
@@ -22,6 +24,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.localagent.app.core.tools.BrowserBridgeDelegate
+import com.localagent.app.core.tools.ImageAttachmentHelper
 import com.localagent.app.ui.MainViewModel
 import com.localagent.app.ui.designsystem.StudioRadii
 import com.localagent.app.ui.designsystem.StudioSpacing
@@ -109,18 +112,23 @@ fun BrowserScreen(
             LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = cs.primary, trackColor = cs.surface)
         }
 
-        // Action bar
+        // Action bar (Wave 3: 1-Tap Clip Page to RAG + Screenshot to Vision Chat + Ask Agent)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(cs.surfaceVariant.copy(alpha = 0.5f))
                 .padding(horizontal = 10.dp, vertical = StudioSpacing.xs),
-            horizontalArrangement = Arrangement.spacedBy(StudioSpacing.sm)
+            horizontalArrangement = Arrangement.spacedBy(StudioSpacing.xs)
         ) {
             TextButton(onClick = { vm.ingestCurrentBrowserPageToRag() }) {
                 Icon(Icons.Default.LibraryAdd, contentDescription = null, tint = ext.success, modifier = Modifier.size(15.dp))
                 Spacer(Modifier.width(StudioSpacing.xs))
-                Text("Ingest Page to RAG", fontSize = 11.sp, color = ext.success)
+                Text("Clip to RAG", fontSize = 11.sp, color = ext.success)
+            }
+            TextButton(onClick = { vm.captureBrowserScreenshotToDraft() }) {
+                Icon(Icons.Default.PhotoCamera, contentDescription = null, tint = cs.tertiary, modifier = Modifier.size(15.dp))
+                Spacer(Modifier.width(StudioSpacing.xs))
+                Text("Snap", fontSize = 11.sp, color = cs.tertiary)
             }
             TextButton(onClick = { onAskAgentAboutPage("Read the current browser page at ${browserState.currentUrl} and summarize it") }) {
                 Icon(Icons.AutoMirrored.Filled.Chat, contentDescription = null, tint = cs.primary, modifier = Modifier.size(15.dp))
@@ -158,6 +166,24 @@ fun BrowserScreen(
                             }
                         override fun goBack() { post { if (canGoBack()) this@apply.goBack() } }
                         override fun reload() { post { this@apply.reload() } }
+                        override suspend fun captureScreenshot(): ByteArray? =
+                            suspendCancellableCoroutine { cont ->
+                                post {
+                                    val bytes = runCatching {
+                                        val w = width.coerceAtLeast(1)
+                                        val h = height.coerceAtLeast(1)
+                                        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                                        val canvas = Canvas(bmp)
+                                        draw(canvas)
+                                        try {
+                                            ImageAttachmentHelper.compressBitmapToJpegBytes(bmp)
+                                        } finally {
+                                            if (!bmp.isRecycled) bmp.recycle()
+                                        }
+                                    }.getOrNull()
+                                    if (cont.isActive) cont.resume(bytes)
+                                }
+                            }
                     }
                     loadUrl(browserState.currentUrl)
                     webViewRef = this

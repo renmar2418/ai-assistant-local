@@ -243,6 +243,21 @@ fun ChatScreen(
         }
     }
 
+    val attachPhotoLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            vm.attachImageUri(uri)
+        }
+    }
+
+    var pendingCameraUri by remember { mutableStateOf<android.net.Uri?>(null) }
+    val takePhotoLauncher = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { success ->
+        val captured = pendingCameraUri
+        pendingCameraUri = null
+        if (success && captured != null) {
+            vm.onCameraPhotoCaptured(captured)
+        }
+    }
+
     val timeline = remember(state.messages) { TurnTimelineGrouper.group(state.messages) }
     val bookmarkedSet = remember(state.bookmarks, state.threadId) {
         state.bookmarks.filter { it.threadId == state.threadId }.map { it.messageId }.toSet()
@@ -473,7 +488,7 @@ fun ChatScreen(
                                     },
                                 horizontalAlignment = Alignment.End
                             ) {
-                                if (msg.attachedChips.isNotEmpty()) {
+                                if (msg.attachedChips.isNotEmpty() || msg.attachments.isNotEmpty()) {
                                     Row(
                                         modifier = Modifier
                                             .padding(bottom = 4.dp)
@@ -492,6 +507,26 @@ fun ChatScreen(
                                                     color = cs.onPrimaryContainer,
                                                     modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
                                                 )
+                                            }
+                                        }
+                                        msg.attachments.forEach { att ->
+                                            Surface(
+                                                color = cs.secondaryContainer.copy(alpha = 0.65f),
+                                                shape = RoundedCornerShape(StudioRadii.sm)
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                                ) {
+                                                    Icon(Icons.Default.Image, contentDescription = null, tint = cs.onSecondaryContainer, modifier = Modifier.size(11.dp))
+                                                    Text(
+                                                        att.displayName.take(18).ifBlank { "Image" },
+                                                        fontSize = 10.sp,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        color = cs.onSecondaryContainer
+                                                    )
+                                                }
                                             }
                                         }
                                     }
@@ -823,11 +858,13 @@ fun ChatScreen(
             composerSkills = composerSkills,
             composerModels = composerModels,
             composerPins = composerPins,
+            composerAttachments = draft.attachments,
             quotedMessage = draft.quoted,
             onClearQuote = { vm.clearQuote() },
             onRemoveSkill = { sk -> vm.setDraftSkills(draft.skills.filterNot { it == sk.command }) },
             onRemoveModel = { m -> vm.setDraftModels(draft.models.filterNot { it.targetId == m.targetId }) },
             onRemovePin = { p -> vm.setDraftPins(draft.pins.filterNot { it.id == p.id }) },
+            onRemoveAttachment = { att -> vm.removeDraftAttachment(att.id) },
             showSlashPalette = showSlashPaletteManual,
             showMentionPalette = showMentionPaletteManual,
             onToggleSlashPalette = {
@@ -856,11 +893,13 @@ fun ChatScreen(
                 val skillsToSend = draft.skills
                 val modelsToSend = draft.models
                 val pinsToSend = draft.pins
+                val mediaToSend = draft.attachments
                 vm.sendMessage(
                     prompt = textToSend,
                     attachedSkillCommands = skillsToSend,
                     attachedModelTargets = modelsToSend,
-                    attachedContextPins = pinsToSend
+                    attachedContextPins = pinsToSend,
+                    attachedMedia = mediaToSend
                 )
                 vm.clearDraft()
             }
@@ -891,6 +930,15 @@ fun ChatScreen(
             state = state,
             vm = vm,
             onAttachFile = { attachFileLauncher.launch(arrayOf("*/*")) },
+            onAttachPhoto = { attachPhotoLauncher.launch(arrayOf("image/*")) },
+            onTakePhoto = {
+                val uri = vm.createCameraCaptureUri()
+                if (uri != null) {
+                    pendingCameraUri = uri
+                    runCatching { takePhotoLauncher.launch(uri) }
+                        .onFailure { Toast.makeText(ctx, "Camera unavailable on this device.", Toast.LENGTH_SHORT).show() }
+                }
+            },
             onOpenOverlay = { openOverlay(it, null) },
             onNavigateTab = onNavigateTab,
             onDismiss = { showPlusSheet = false }

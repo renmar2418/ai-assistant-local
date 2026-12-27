@@ -309,7 +309,8 @@ class AgentGraphEngine(
         llmConfigOverride: LlmConfig? = null,
         displayUserContent: String? = null,
         attachedChips: List<String> = emptyList(),
-        subagentDepth: Int = 0
+        subagentDepth: Int = 0,
+        attachments: List<MediaAttachment> = emptyList()
     ): Flow<GraphStreamEvent> = flow {
         val traceId = "tr-${UUID.randomUUID().toString().take(12)}"
         val previousState = checkpointStore.getLatestCheckpoint(threadId)?.state
@@ -323,7 +324,8 @@ class AgentGraphEngine(
             id = "msg-${UUID.randomUUID().toString().take(8)}",
             role = ChatRole.USER,
             content = userPrompt,
-            attachedChips = attachedChips
+            attachedChips = attachedChips,
+            attachments = attachments
         )
 
         val warnings = mutableListOf<String>()

@@ -130,6 +130,188 @@ fun createGitHubTools(
                     onFailure = { ToolResult(false, "", it.message) }
                 )
             }
+        },
+        object : AgentTool {
+            override val definition = ToolDefinition(
+                name = "github_get_issue_or_pr",
+                description = "Fetch the full body and recent comments of a GitHub issue or pull request by number.",
+                category = ToolCategory.GITHUB,
+                riskLevel = ToolRiskLevel.NETWORK_READ,
+                parametersSchemaJson = """{"type":"object","properties":{"repo":{"type":"string"},"number":{"type":"integer"}},"required":["number"]}"""
+            )
+            override suspend fun execute(argumentsJson: String, context: ToolExecutionContext): ToolResult {
+                val args = parseArgs(argumentsJson)
+                val (owner, repo) = resolveOwnerRepo(args)
+                    ?: return ToolResult(false, "", "Invalid repo slug; expected owner/repo")
+                val num = args["number"]?.toIntOrNull()
+                    ?: return ToolResult(false, "", "Missing or invalid 'number'")
+                return client.getIssueOrPr(owner, repo, num).fold(
+                    onSuccess = { ToolResult(true, it, untrustedContent = true) },
+                    onFailure = { ToolResult(false, "", it.message) }
+                )
+            }
+        },
+        object : AgentTool {
+            override val definition = ToolDefinition(
+                name = "github_get_pr_diff",
+                description = "Fetch the unified diff of a GitHub pull request by number.",
+                category = ToolCategory.GITHUB,
+                riskLevel = ToolRiskLevel.NETWORK_READ,
+                parametersSchemaJson = """{"type":"object","properties":{"repo":{"type":"string"},"number":{"type":"integer"}},"required":["number"]}"""
+            )
+            override suspend fun execute(argumentsJson: String, context: ToolExecutionContext): ToolResult {
+                val args = parseArgs(argumentsJson)
+                val (owner, repo) = resolveOwnerRepo(args)
+                    ?: return ToolResult(false, "", "Invalid repo slug; expected owner/repo")
+                val num = args["number"]?.toIntOrNull()
+                    ?: return ToolResult(false, "", "Missing or invalid 'number'")
+                return client.getPrDiff(owner, repo, num).fold(
+                    onSuccess = { ToolResult(true, it, untrustedContent = true) },
+                    onFailure = { ToolResult(false, "", it.message) }
+                )
+            }
+        },
+        object : AgentTool {
+            override val definition = ToolDefinition(
+                name = "github_search_code",
+                description = "Search code across GitHub repositories (scoped to the configured repo if provided).",
+                category = ToolCategory.GITHUB,
+                riskLevel = ToolRiskLevel.NETWORK_READ,
+                parametersSchemaJson = """{"type":"object","properties":{"query":{"type":"string"},"repo":{"type":"string"},"limit":{"type":"integer"}},"required":["query"]}"""
+            )
+            override suspend fun execute(argumentsJson: String, context: ToolExecutionContext): ToolResult {
+                val args = parseArgs(argumentsJson)
+                val query = args["query"].orEmpty()
+                if (query.isBlank()) return ToolResult(false, "", "Missing 'query'")
+                val resolved = if (!args["repo"].isNullOrBlank()) resolveOwnerRepo(args) else null
+                val limit = args["limit"]?.toIntOrNull() ?: 10
+                return client.searchCode(query, resolved?.first, resolved?.second, limit).fold(
+                    onSuccess = { ToolResult(true, it, untrustedContent = true) },
+                    onFailure = { ToolResult(false, "", it.message) }
+                )
+            }
+        },
+        object : AgentTool {
+            override val definition = ToolDefinition(
+                name = "github_add_comment",
+                description = "Post a comment on a GitHub issue or pull request (requires PAT and HITL approval).",
+                category = ToolCategory.GITHUB,
+                riskLevel = ToolRiskLevel.NETWORK_WRITE,
+                parametersSchemaJson = """{"type":"object","properties":{"repo":{"type":"string"},"number":{"type":"integer"},"body":{"type":"string"}},"required":["number","body"]}"""
+            )
+            override suspend fun execute(argumentsJson: String, context: ToolExecutionContext): ToolResult {
+                val args = parseArgs(argumentsJson)
+                val (owner, repo) = resolveOwnerRepo(args)
+                    ?: return ToolResult(false, "", "Invalid repo slug; expected owner/repo")
+                val num = args["number"]?.toIntOrNull()
+                    ?: return ToolResult(false, "", "Missing or invalid 'number'")
+                val body = args["body"].orEmpty()
+                if (body.isBlank()) return ToolResult(false, "", "Missing 'body'")
+                return client.addComment(owner, repo, num, body).fold(
+                    onSuccess = { ToolResult(true, it) },
+                    onFailure = { ToolResult(false, "", it.message) }
+                )
+            }
+        },
+        object : AgentTool {
+            override val definition = ToolDefinition(
+                name = "github_list_commits",
+                description = "List recent commits in a GitHub repository.",
+                category = ToolCategory.GITHUB,
+                riskLevel = ToolRiskLevel.NETWORK_READ,
+                parametersSchemaJson = """{"type":"object","properties":{"repo":{"type":"string"},"ref":{"type":"string"},"limit":{"type":"integer"}}}"""
+            )
+            override suspend fun execute(argumentsJson: String, context: ToolExecutionContext): ToolResult {
+                val args = parseArgs(argumentsJson)
+                val (owner, repo) = resolveOwnerRepo(args)
+                    ?: return ToolResult(false, "", "Invalid repo slug; expected owner/repo")
+                val limit = args["limit"]?.toIntOrNull() ?: 12
+                return client.listCommits(owner, repo, args["ref"], limit).fold(
+                    onSuccess = { ToolResult(true, it, untrustedContent = true) },
+                    onFailure = { ToolResult(false, "", it.message) }
+                )
+            }
+        }
+    )
+}
+
+/**
+ * Structured workspace-contained read-only Git tools (`git_status`, `git_diff`, `git_log`).
+ * Safely executes `git` strictly inside the workspace directory without shell injection.
+ */
+fun createLocalGitTools(workspaceDir: java.io.File): List<AgentTool> {
+    fun runGit(vararg args: String, maxChars: Int = 10_000): ToolResult {
+        if (!java.io.File(workspaceDir, ".git").exists()) {
+            return ToolResult(false, "", "Workspace is not a git repository (no .git directory found).")
+        }
+        return runCatching {
+            val pb = ProcessBuilder(listOf("git") + args.toList())
+                .directory(workspaceDir)
+                .redirectErrorStream(true)
+            val proc = pb.start()
+            val out = proc.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            val finished = proc.waitFor(10, java.util.concurrent.TimeUnit.SECONDS)
+            if (!finished) {
+                proc.destroyForcibly()
+                return ToolResult(false, "", "git command timed out after 10s")
+            }
+            val code = proc.exitValue()
+            val trimmed = if (out.length > maxChars) out.take(maxChars) + "\n...[truncated]" else out.trimEnd()
+            if (code == 0) {
+                ToolResult(true, trimmed.ifBlank { "(clean / no output)" }, containsPrivateData = true)
+            } else {
+                ToolResult(false, trimmed, "git exited with code $code: ${trimmed.take(200)}")
+            }
+        }.getOrElse { err ->
+            ToolResult(false, "", "git unavailable on this device: ${err.message}")
+        }
+    }
+
+    return listOf(
+        object : AgentTool {
+            override val definition = ToolDefinition(
+                name = "git_status",
+                description = "Inspect structured git status (`git status --short --branch`) inside the local workspace.",
+                category = ToolCategory.FILES,
+                riskLevel = ToolRiskLevel.READ_ONLY,
+                parametersSchemaJson = """{"type":"object","properties":{}}"""
+            )
+            override suspend fun execute(argumentsJson: String, context: ToolExecutionContext): ToolResult =
+                runGit("status", "--short", "--branch")
+        },
+        object : AgentTool {
+            override val definition = ToolDefinition(
+                name = "git_diff",
+                description = "Inspect unstaged or staged git diff inside the local workspace.",
+                category = ToolCategory.FILES,
+                riskLevel = ToolRiskLevel.READ_ONLY,
+                parametersSchemaJson = """{"type":"object","properties":{"staged":{"type":"boolean"},"statOnly":{"type":"boolean"},"path":{"type":"string"}}}"""
+            )
+            override suspend fun execute(argumentsJson: String, context: ToolExecutionContext): ToolResult {
+                val args = parseArgs(argumentsJson)
+                val cmd = mutableListOf("diff")
+                if (args["staged"]?.toBooleanStrictOrNull() == true) cmd.add("--cached")
+                if (args["statOnly"]?.toBooleanStrictOrNull() == true) cmd.add("--stat")
+                val path = args["path"]?.trim().orEmpty()
+                if (path.isNotBlank() && !path.startsWith("-") && !path.contains("..")) {
+                    cmd.add("--")
+                    cmd.add(path)
+                }
+                return runGit(*cmd.toTypedArray())
+            }
+        },
+        object : AgentTool {
+            override val definition = ToolDefinition(
+                name = "git_log",
+                description = "Show recent git commit history (`git log --oneline`) inside the local workspace.",
+                category = ToolCategory.FILES,
+                riskLevel = ToolRiskLevel.READ_ONLY,
+                parametersSchemaJson = """{"type":"object","properties":{"limit":{"type":"integer"}}}"""
+            )
+            override suspend fun execute(argumentsJson: String, context: ToolExecutionContext): ToolResult {
+                val limit = parseArgs(argumentsJson)["limit"]?.toIntOrNull()?.coerceIn(1, 50) ?: 15
+                return runGit("log", "-n", limit.toString(), "--oneline")
+            }
         }
     )
 }

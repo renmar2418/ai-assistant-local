@@ -339,7 +339,13 @@ class LlamaCppClient : LlmClient {
             }
             for (m in nonSystem) {
                 when (m.role) {
-                    ChatRole.USER -> out.add("user" to m.content)
+                    ChatRole.USER -> {
+                        val imgNote = if (m.attachments.isNotEmpty()) {
+                            val names = m.attachments.joinToString(", ") { it.displayName.ifBlank { it.path.substringAfterLast('/') } }
+                            "\n[Attached image(s): $names — local GGUF runtime is text-only; switch to a Cloud vision model to inspect pixels.]"
+                        } else ""
+                        out.add("user" to (m.content + imgNote))
+                    }
                     ChatRole.ASSISTANT -> {
                         val toolXml = ToolSchemaParser.formatAssistantToolCallsAsXml(m.toolCalls)
                         val body = listOf(m.content.trim(), toolXml.trim())

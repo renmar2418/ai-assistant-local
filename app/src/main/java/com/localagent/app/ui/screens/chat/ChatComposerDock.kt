@@ -27,6 +27,7 @@ import androidx.compose.ui.unit.sp
 import com.localagent.app.core.llm.ComposerContextPin
 import com.localagent.app.core.llm.SelectableModelTarget
 import com.localagent.app.core.model.ExecutionStyle
+import com.localagent.app.core.model.MediaAttachment
 import com.localagent.app.core.model.PermissionMode
 import com.localagent.app.core.skills.HarnessSkill
 import com.localagent.app.ui.QuotedMessageRef
@@ -51,11 +52,13 @@ fun StudioComposerDock(
     composerSkills: List<HarnessSkill>,
     composerModels: List<SelectableModelTarget>,
     composerPins: List<ComposerContextPin>,
+    composerAttachments: List<MediaAttachment> = emptyList(),
     quotedMessage: QuotedMessageRef? = null,
     onClearQuote: () -> Unit = {},
     onRemoveSkill: (HarnessSkill) -> Unit,
     onRemoveModel: (SelectableModelTarget) -> Unit,
     onRemovePin: (ComposerContextPin) -> Unit,
+    onRemoveAttachment: (MediaAttachment) -> Unit = {},
     showSlashPalette: Boolean,
     showMentionPalette: Boolean,
     onToggleSlashPalette: () -> Unit,
@@ -76,7 +79,7 @@ fun StudioComposerDock(
     val cs = MaterialTheme.colorScheme
     val ext = LocalAgentColors
     val haptics = LocalHapticFeedback.current
-    val canSend = inputText.isNotBlank() || composerSkills.isNotEmpty()
+    val canSend = inputText.isNotBlank() || composerSkills.isNotEmpty() || composerAttachments.isNotEmpty()
     var showStylePicker by remember { mutableStateOf(false) }
 
     Box(
@@ -137,9 +140,11 @@ fun StudioComposerDock(
                     skills = composerSkills,
                     models = composerModels,
                     contextPins = composerPins,
+                    attachments = composerAttachments,
                     onRemoveSkill = onRemoveSkill,
                     onRemoveModel = onRemoveModel,
-                    onRemovePin = onRemovePin
+                    onRemovePin = onRemovePin,
+                    onRemoveAttachment = onRemoveAttachment
                 )
 
                 TextField(

@@ -24,6 +24,7 @@ import androidx.compose.ui.unit.sp
 import com.localagent.app.core.llm.ComposerContextPin
 import com.localagent.app.core.llm.ContextPinType
 import com.localagent.app.core.llm.SelectableModelTarget
+import com.localagent.app.core.model.MediaAttachment
 import com.localagent.app.core.model.ModelProviderType
 import com.localagent.app.core.model.RagDocumentRecord
 import com.localagent.app.core.skills.HarnessSkill
@@ -42,11 +43,13 @@ fun ComposerChipsBar(
     skills: List<HarnessSkill>,
     models: List<SelectableModelTarget>,
     contextPins: List<ComposerContextPin>,
+    attachments: List<MediaAttachment> = emptyList(),
     onRemoveSkill: (HarnessSkill) -> Unit,
     onRemoveModel: (SelectableModelTarget) -> Unit,
-    onRemovePin: (ComposerContextPin) -> Unit
+    onRemovePin: (ComposerContextPin) -> Unit,
+    onRemoveAttachment: (MediaAttachment) -> Unit = {}
 ) {
-    if (skills.isEmpty() && models.isEmpty() && contextPins.isEmpty()) return
+    if (skills.isEmpty() && models.isEmpty() && contextPins.isEmpty() && attachments.isEmpty()) return
     val cs = MaterialTheme.colorScheme
     val ext = LocalAgentColors
 
@@ -103,6 +106,15 @@ fun ComposerChipsBar(
                     tint = cs.tertiary,
                     bg = cs.tertiaryContainer.copy(alpha = 0.55f),
                     onRemove = { onRemovePin(pin) }
+                )
+            }
+            attachments.forEach { att ->
+                RemovableChipPill(
+                    label = att.displayName.take(22).ifBlank { "Image" },
+                    icon = Icons.Default.Image,
+                    tint = cs.secondary,
+                    bg = cs.secondaryContainer.copy(alpha = 0.6f),
+                    onRemove = { onRemoveAttachment(att) }
                 )
             }
         }

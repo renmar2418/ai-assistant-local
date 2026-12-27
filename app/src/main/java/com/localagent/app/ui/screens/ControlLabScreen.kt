@@ -1,5 +1,7 @@
 package com.localagent.app.ui.screens
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
@@ -19,6 +21,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.localagent.app.BuildConfig
+import com.localagent.app.core.mcp.McpClientManager
 import com.localagent.app.ui.MainUiState
 import com.localagent.app.ui.MainViewModel
 import androidx.compose.foundation.horizontalScroll
@@ -52,6 +55,12 @@ fun ControlLabScreen(state: MainUiState, vm: MainViewModel) {
     var showAllNotes by remember { mutableStateOf(false) }
     var showAllTasks by remember { mutableStateOf(false) }
     var showResetSecretsDialog by remember { mutableStateOf(false) }
+    var selectedMcpToolName by remember { mutableStateOf("") }
+    var mcpTestArgsJson by remember { mutableStateOf("{}") }
+
+    val restoreBackupLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) vm.restoreBackupArchive(uri)
+    }
 
     LaunchedEffect(Unit) {
         vm.refreshSecurityStorageHealth()
@@ -433,7 +442,91 @@ fun ControlLabScreen(state: MainUiState, vm: MainViewModel) {
             }
         }
 
-        // External HTTP MCP Servers
+        // Wave 3: Portable Backup & Restore (.zip — secrets explicitly excluded)
+        item {
+            StudioCard {
+                StudioSectionHeader(
+                    title = "Backup & Restore (.zip)",
+                    trailing = {
+                        StudioBadge(label = "Secrets Excluded", color = ext.success)
+                    }
+                )
+                Text(
+                    "Export or restore workspace .harness/ files (memory, skills, personas, agents, hooks) and non-secret metadata. API keys stay safely inside Android Keystore.",
+                    fontSize = 11.5.sp,
+                    color = cs.onSurfaceVariant
+                )
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilledTonalButton(
+                        onClick = { vm.exportBackupArchive() },
+                        shape = RoundedCornerShape(StudioRadii.md),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.Archive, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(5.dp))
+                        Text("Export Backup", fontSize = 11.5.sp)
+                    }
+                    OutlinedButton(
+                        onClick = { restoreBackupLauncher.launch(arrayOf("application/zip", "application/octet-stream", "*/*")) },
+                        shape = RoundedCornerShape(StudioRadii.md),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.Unarchive, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(5.dp))
+                        Text("Import .zip", fontSize = 11.5.sp)
+                    }
+                }
+            }
+        }
+
+        // Wave 3 Add-On Pack 4: Scheduled Automations Lite (WorkManager · Read-Only Sandbox)
+        item {
+            val timeFmt = remember { SimpleDateFormat("MMM d · HH:mm", Locale.US) }
+            StudioCard {
+                StudioSectionHeader(
+                    title = "Scheduled Automations",
+                    trailing = {
+                        StudioBadge(label = "Read-Only Sandbox", color = ext.success, leadingDot = true)
+                    }
+                )
+                Text(
+                    "Unattended periodic checks run via Android WorkManager under strict SANDBOXED read-only rules.",
+                    fontSize = 11.5.sp,
+                    color = cs.onSurfaceVariant
+                )
+                state.automations.forEach { routine ->
+                    Surface(
+                        color = cs.surfaceVariant.copy(alpha = 0.4f),
+                        shape = RoundedCornerShape(StudioRadii.sm),
+                        modifier = Modifier.fillMaxWidth().border(StudioBorders.hairline, ext.hairline, RoundedCornerShape(StudioRadii.sm))
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text("${routine.title} (every ${routine.intervalHours}h)", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = cs.onSurface)
+                                Text(routine.type.description, fontSize = 11.sp, color = cs.onSurfaceVariant)
+                                if (routine.lastRunSummary.isNotBlank()) {
+                                    Text(
+                                        "Last (${timeFmt.format(Date(routine.lastRunAtMs))}): ${routine.lastRunSummary}",
+                                        fontSize = 10.5.sp,
+                                        color = cs.primary
+                                    )
+                                }
+                            }
+                            Switch(
+                                checked = routine.enabled,
+                                onCheckedChange = { on -> vm.toggleAutomation(routine.id, on) }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // External HTTP MCP Servers + Wave 3 Presets & Interactive Tool/Resource Explorer
         item {
             StudioCard {
                 StudioSectionHeader(
@@ -442,8 +535,23 @@ fun ControlLabScreen(state: MainUiState, vm: MainViewModel) {
                         TextButton(onClick = { vm.syncMcpServers() }) { Text("Sync", fontSize = 12.sp) }
                     }
                 )
+                Text("Quick Presets (1-tap prefill):", fontSize = 11.sp, color = cs.onSurfaceVariant)
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    McpClientManager.serverPresets.forEach { preset ->
+                        AssistChip(
+                            onClick = {
+                                mcpName = preset.name
+                                mcpUrl = preset.endpointUrl
+                            },
+                            label = { Text(preset.name, fontSize = 11.sp) }
+                        )
+                    }
+                }
                 OutlinedTextField(value = mcpName, onValueChange = { mcpName = it }, label = { Text("Server Name") }, singleLine = true, shape = RoundedCornerShape(StudioRadii.md), modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(value = mcpUrl, onValueChange = { mcpUrl = it }, label = { Text("JSON-RPC Endpoint URL") }, singleLine = true, shape = RoundedCornerShape(StudioRadii.md), modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(value = mcpUrl, onValueChange = { mcpUrl = it }, label = { Text("JSON-RPC / Streamable HTTP URL") }, singleLine = true, shape = RoundedCornerShape(StudioRadii.md), modifier = Modifier.fillMaxWidth())
                 OutlinedTextField(value = mcpAuth, onValueChange = { mcpAuth = it }, label = { Text("Bearer Token / Auth Header (optional)") }, singleLine = true, shape = RoundedCornerShape(StudioRadii.md), modifier = Modifier.fillMaxWidth())
                 Button(
                     onClick = {
@@ -476,6 +584,82 @@ fun ControlLabScreen(state: MainUiState, vm: MainViewModel) {
                         }
                         IconButton(onClick = { vm.removeMcpServer(srv.id) }) {
                             Icon(Icons.Default.Delete, contentDescription = "Remove", tint = ext.danger, modifier = Modifier.size(16.dp))
+                        }
+                    }
+                }
+
+                // Interactive MCP Tool & Resource Explorer
+                if (state.mcpToolInfos.isNotEmpty() || state.mcpResources.isNotEmpty()) {
+                    HorizontalDivider(color = ext.hairline, thickness = StudioBorders.hairline)
+                    Text(
+                        "MCP Explorer (${state.mcpToolInfos.size} tools · ${state.mcpResources.size} resources)",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = cs.primary
+                    )
+                    if (state.mcpToolInfos.isNotEmpty()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            state.mcpToolInfos.take(12).forEach { info ->
+                                FilterChip(
+                                    selected = selectedMcpToolName == info.registeredName,
+                                    onClick = { selectedMcpToolName = info.registeredName },
+                                    label = { Text(info.remoteName, fontSize = 10.5.sp, fontFamily = FontFamily.Monospace) }
+                                )
+                            }
+                        }
+                        val activeTool = state.mcpToolInfos.firstOrNull { it.registeredName == selectedMcpToolName }
+                            ?: state.mcpToolInfos.first()
+                        Text(
+                            "${activeTool.serverName} · ${activeTool.riskLevel.name}: ${activeTool.description}",
+                            fontSize = 11.sp,
+                            color = cs.onSurfaceVariant
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                            OutlinedTextField(
+                                value = mcpTestArgsJson,
+                                onValueChange = { mcpTestArgsJson = it },
+                                label = { Text("Args JSON") },
+                                singleLine = true,
+                                shape = RoundedCornerShape(StudioRadii.md),
+                                modifier = Modifier.weight(1f)
+                            )
+                            Button(
+                                onClick = { vm.testMcpTool(activeTool.registeredName, mcpTestArgsJson) },
+                                shape = RoundedCornerShape(StudioRadii.md)
+                            ) { Text("Test", fontSize = 11.5.sp) }
+                        }
+                    }
+                    if (state.mcpResources.isNotEmpty()) {
+                        state.mcpResources.take(6).forEach { res ->
+                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(res.name, fontSize = 11.5.sp, fontWeight = FontWeight.Medium, color = cs.onSurface)
+                                    Text(res.uri, fontSize = 10.sp, fontFamily = FontFamily.Monospace, color = cs.onSurfaceVariant, maxLines = 1)
+                                }
+                                TextButton(onClick = { vm.readMcpResource(res.serverId, res.uri) }) {
+                                    Text("Read", fontSize = 11.sp)
+                                }
+                            }
+                        }
+                    }
+                    state.mcpExplorerOutput?.let { out ->
+                        Surface(
+                            color = cs.background,
+                            shape = RoundedCornerShape(StudioRadii.sm),
+                            modifier = Modifier.fillMaxWidth().border(StudioBorders.hairline, ext.hairline, RoundedCornerShape(StudioRadii.sm))
+                        ) {
+                            Column(modifier = Modifier.padding(8.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text("Explorer Output", fontSize = 10.5.sp, fontWeight = FontWeight.Bold, color = cs.primary, modifier = Modifier.weight(1f))
+                                    TextButton(onClick = { vm.clearMcpExplorerOutput() }, contentPadding = PaddingValues(0.dp)) {
+                                        Text("Clear", fontSize = 10.sp)
+                                    }
+                                }
+                                Text(out, fontFamily = FontFamily.Monospace, fontSize = 10.5.sp, color = cs.onSurface)
+                            }
                         }
                     }
                 }

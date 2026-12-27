@@ -255,6 +255,142 @@ class GitHubClient(
             }
         }
 
+    suspend fun getIssueOrPr(owner: String, repo: String, number: Int): Result<String> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val issueUrl = buildApiUrl(listOf("repos", owner, repo, "issues", number.toString()))
+                val issueObj = httpClient.newCall(newRequest(issueUrl).get().build()).execute().use { resp ->
+                    val body = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) error("GitHub HTTP ${resp.code}: ${body.take(240)}")
+                    json.parseToJsonElement(body).jsonObject
+                }
+                val commentsUrl = buildApiUrl(
+                    listOf("repos", owner, repo, "issues", number.toString(), "comments"),
+                    mapOf("per_page" to "15")
+                )
+                val comments = runCatching {
+                    httpClient.newCall(newRequest(commentsUrl).get().build()).execute().use { resp ->
+                        if (!resp.isSuccessful) emptyList()
+                        else json.parseToJsonElement(resp.body?.string().orEmpty()).jsonArray.toList()
+                    }
+                }.getOrDefault(emptyList())
+
+                val isPr = issueObj.containsKey("pull_request")
+                val author = issueObj["user"]?.jsonObject?.get("login")?.jsonPrimitive?.contentOrNull ?: "unknown"
+                val title = issueObj["title"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                val state = issueObj["state"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                val bodyText = issueObj["body"]?.jsonPrimitive?.contentOrNull.orEmpty().take(6000)
+                buildString {
+                    appendLine("${if (isPr) "PR" else "Issue"} #$number [$state] $title")
+                    appendLine("Author: @$author | URL: ${issueObj["html_url"]?.jsonPrimitive?.contentOrNull.orEmpty()}")
+                    appendLine()
+                    appendLine(bodyText.ifBlank { "(empty description)" })
+                    if (comments.isNotEmpty()) {
+                        appendLine()
+                        appendLine("--- Comments (${comments.size}) ---")
+                        comments.forEach { elem ->
+                            val c = elem.jsonObject
+                            val who = c["user"]?.jsonObject?.get("login")?.jsonPrimitive?.contentOrNull ?: "user"
+                            val txt = c["body"]?.jsonPrimitive?.contentOrNull.orEmpty().take(800)
+                            appendLine("@$who: $txt")
+                        }
+                    }
+                }.trimEnd()
+            }
+        }
+
+    suspend fun getPrDiff(owner: String, repo: String, number: Int, maxChars: Int = 14_000): Result<String> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val url = buildApiUrl(listOf("repos", owner, repo, "pulls", number.toString()))
+                val req = newRequest(url)
+                    .header("Accept", "application/vnd.github.v3.diff")
+                    .get()
+                    .build()
+                httpClient.newCall(req).execute().use { resp ->
+                    val body = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) error("GitHub HTTP ${resp.code}: ${body.take(240)}")
+                    if (body.length > maxChars) {
+                        body.take(maxChars) + "\n...[diff truncated at $maxChars chars]"
+                    } else body
+                }
+            }
+        }
+
+    suspend fun searchCode(query: String, owner: String? = null, repo: String? = null, limit: Int = 10): Result<String> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val scopedQuery = if (!owner.isNullOrBlank() && !repo.isNullOrBlank() && !query.contains("repo:")) {
+                    "${query.trim()} repo:$owner/$repo"
+                } else query.trim()
+                val url = buildApiUrl(
+                    listOf("search", "code"),
+                    mapOf("q" to scopedQuery, "per_page" to limit.coerceIn(1, 20).toString())
+                )
+                val req = newRequest(url).get().build()
+                httpClient.newCall(req).execute().use { resp ->
+                    val body = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) error("GitHub HTTP ${resp.code}: ${body.take(240)}")
+                    val items = json.parseToJsonElement(body).jsonObject["items"]?.jsonArray.orEmpty()
+                    if (items.isEmpty()) return@use "No code matches for '$scopedQuery'."
+                    items.joinToString("\n") { elem ->
+                        val o = elem.jsonObject
+                        val repoName = o["repository"]?.jsonObject?.get("full_name")?.jsonPrimitive?.contentOrNull.orEmpty()
+                        val path = o["path"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                        val html = o["html_url"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                        "- $repoName/$path ($html)"
+                    }
+                }
+            }
+        }
+
+    suspend fun addComment(owner: String, repo: String, number: Int, bodyText: String): Result<String> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                if (tokenProvider().isNullOrBlank()) {
+                    error("GitHub PAT required to post comments. Add one in Lab -> GitHub & App Updates.")
+                }
+                val payload = buildJsonObject { put("body", bodyText) }.toString()
+                val url = buildApiUrl(listOf("repos", owner, repo, "issues", number.toString(), "comments"))
+                val req = newRequest(url)
+                    .post(payload.toRequestBody(jsonMediaType))
+                    .build()
+                httpClient.newCall(req).execute().use { resp ->
+                    val respBody = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) error("GitHub HTTP ${resp.code}: ${respBody.take(240)}")
+                    val obj = json.parseToJsonElement(respBody).jsonObject
+                    val htmlUrl = obj["html_url"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                    "Posted comment on #$number ($htmlUrl)"
+                }
+            }
+        }
+
+    suspend fun listCommits(owner: String, repo: String, ref: String? = null, limit: Int = 12): Result<String> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val query = buildMap {
+                    put("per_page", limit.coerceIn(1, 30).toString())
+                    if (!ref.isNullOrBlank()) put("sha", ref.trim())
+                }
+                val url = buildApiUrl(listOf("repos", owner, repo, "commits"), query)
+                val req = newRequest(url).get().build()
+                httpClient.newCall(req).execute().use { resp ->
+                    val body = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) error("GitHub HTTP ${resp.code}: ${body.take(240)}")
+                    val arr = json.parseToJsonElement(body).jsonArray
+                    if (arr.isEmpty()) return@use "No commits found in $owner/$repo."
+                    arr.joinToString("\n") { elem ->
+                        val o = elem.jsonObject
+                        val sha = o["sha"]?.jsonPrimitive?.contentOrNull.orEmpty().take(7)
+                        val commit = o["commit"]?.jsonObject
+                        val msg = commit?.get("message")?.jsonPrimitive?.contentOrNull.orEmpty().lineSequence().firstOrNull().orEmpty()
+                        val author = commit?.get("author")?.jsonObject?.get("name")?.jsonPrimitive?.contentOrNull ?: "unknown"
+                        "- $sha $msg ($author)"
+                    }
+                }
+            }
+        }
+
     suspend fun getLatestRelease(owner: String, repo: String): Result<GitHubReleaseInfo> =
         withContext(Dispatchers.IO) {
             runCatching {

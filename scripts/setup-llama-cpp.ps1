@@ -1,5 +1,5 @@
 param(
-    [string]$Ref = "master",
+    [string]$Ref = "a7309679fed956cbe27856a5e013835b8c658db5",
     [switch]$Clean
 )
 
@@ -17,12 +17,21 @@ if (Test-Path -LiteralPath (Join-Path $TargetDir "CMakeLists.txt")) {
     exit 0
 }
 
-Write-Host "Cloning ggml-org/llama.cpp (shallow, ref=$Ref) into $TargetDir ..."
-git clone --depth 1 --branch $Ref https://github.com/ggml-org/llama.cpp.git "$TargetDir"
+Write-Host "Fetching pinned ggml-org/llama.cpp (shallow, ref=$Ref) into $TargetDir ..."
+New-Item -ItemType Directory -Force -Path "$TargetDir" | Out-Null
+git -C "$TargetDir" init
+git -C "$TargetDir" remote add origin https://github.com/ggml-org/llama.cpp.git
+git -C "$TargetDir" fetch --depth 1 origin $Ref
 if ($LASTEXITCODE -ne 0) {
-    throw "git clone failed with exit code $LASTEXITCODE"
+    throw "git fetch failed with exit code $LASTEXITCODE"
+}
+git -C "$TargetDir" checkout FETCH_HEAD
+if ($LASTEXITCODE -ne 0) {
+    throw "git checkout failed with exit code $LASTEXITCODE"
 }
 
-Write-Host "Done! Rebuild the Android project with:"
+Write-Host "Done! Pinned llama.cpp commit:"
+git -C "$TargetDir" rev-parse HEAD
+Write-Host "Rebuild the Android project with:"
 Write-Host "  `$env:JAVA_HOME = 'D:\Program Files\Android Studio\jbr'; .\gradlew.bat assembleDebug"
 Write-Host "CMakeLists.txt will automatically detect app/src/main/cpp/llama.cpp and compile with HAVE_LLAMA_CPP=1."

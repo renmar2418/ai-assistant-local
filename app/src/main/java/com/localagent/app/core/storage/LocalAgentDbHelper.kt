@@ -59,7 +59,8 @@ class LocalAgentDbHelper(context: Context) : SQLiteOpenHelper(context, DB_NAME, 
                 source_uri TEXT NOT NULL,
                 mime_type TEXT NOT NULL,
                 chunk_count INTEGER NOT NULL,
-                created_at INTEGER NOT NULL
+                created_at INTEGER NOT NULL,
+                collection TEXT NOT NULL DEFAULT 'default'
             )
             """.trimIndent()
         )
@@ -72,6 +73,7 @@ class LocalAgentDbHelper(context: Context) : SQLiteOpenHelper(context, DB_NAME, 
                 chunk_index INTEGER NOT NULL,
                 content TEXT NOT NULL,
                 embedding_json TEXT NOT NULL,
+                embedding_blob BLOB,
                 token_count INTEGER NOT NULL,
                 FOREIGN KEY(doc_id) REFERENCES rag_documents(doc_id) ON DELETE CASCADE
             )
@@ -81,6 +83,7 @@ class LocalAgentDbHelper(context: Context) : SQLiteOpenHelper(context, DB_NAME, 
 
         try {
             db.execSQL("CREATE VIRTUAL TABLE IF NOT EXISTS rag_chunks_fts USING fts5(chunk_id UNINDEXED, content)")
+            db.execSQL("CREATE VIRTUAL TABLE IF NOT EXISTS chat_messages_fts USING fts5(thread_id UNINDEXED, content)")
             db.execSQL(
                 """
                 CREATE TRIGGER IF NOT EXISTS trg_rag_chunks_after_delete
@@ -91,7 +94,7 @@ class LocalAgentDbHelper(context: Context) : SQLiteOpenHelper(context, DB_NAME, 
                 """.trimIndent()
             )
         } catch (_: Throwable) {
-            // Fallback handled gracefully in SqliteRagStore when FTS5 is unavailable on older builds
+            // Fallback handled gracefully when FTS5 is unavailable on older builds
         }
 
         db.execSQL(
@@ -191,6 +194,11 @@ class LocalAgentDbHelper(context: Context) : SQLiteOpenHelper(context, DB_NAME, 
                 runCatching {
                     db.execSQL("DELETE FROM rag_chunks_fts WHERE chunk_id NOT IN (SELECT chunk_id FROM rag_chunks)")
                 }
+            }
+            if (oldVersion < 4) {
+                runCatching { db.execSQL("ALTER TABLE rag_documents ADD COLUMN collection TEXT NOT NULL DEFAULT 'default'") }
+                runCatching { db.execSQL("ALTER TABLE rag_chunks ADD COLUMN embedding_blob BLOB") }
+                runCatching { db.execSQL("CREATE VIRTUAL TABLE IF NOT EXISTS chat_messages_fts USING fts5(thread_id UNINDEXED, content)") }
             }
             db.setTransactionSuccessful()
         } finally {
@@ -375,7 +383,7 @@ class LocalAgentDbHelper(context: Context) : SQLiteOpenHelper(context, DB_NAME, 
 
     companion object {
         const val DB_NAME = "local_agent.db"
-        const val DB_VERSION = 3
+        const val DB_VERSION = 4
         private const val MAX_SAFE_MIGRATION_BLOB_BYTES = 1_500_000L
     }
 }

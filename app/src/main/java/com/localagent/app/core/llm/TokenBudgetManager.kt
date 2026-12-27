@@ -265,11 +265,38 @@ object LocalEmbedder {
         "have", "has", "had", "not", "but", "you", "your", "our", "into", "about"
     )
 
+    /**
+     * Unicode-aware token splitter supporting Latin, accented scripts, Cyrillic, Arabic,
+     * Devanagari, and CJK characters (fixes Wave 3 ASCII-only zero-vector bug).
+     */
+    fun tokenizeUnicode(text: String): List<String> {
+        val rawTokens = text.lowercase()
+            .split(Regex("[^\\p{L}\\p{N}_]+"))
+            .filter { it.isNotEmpty() }
+        val result = mutableListOf<String>()
+        for (tok in rawTokens) {
+            if (tok in stopwords) continue
+            val hasNonAscii = tok.any { it.code > 0x2E7F }
+            if (hasNonAscii) {
+                if (tok.length == 1) {
+                    result.add(tok)
+                } else {
+                    result.add(tok)
+                    // Emit overlapping character bigrams for CJK / unsegmented non-Latin scripts
+                    for (i in 0 until tok.length - 1) {
+                        result.add(tok.substring(i, i + 2))
+                    }
+                }
+            } else if (tok.length >= 2) {
+                result.add(tok)
+            }
+        }
+        return result
+    }
+
     fun embed(text: String): List<Float> {
         val vec = FloatArray(DIMENSIONS)
-        val tokens = text.lowercase()
-            .split(Regex("[^a-z0-9_]+"))
-            .filter { it.length >= 2 && it !in stopwords }
+        val tokens = tokenizeUnicode(text)
 
         if (tokens.isEmpty()) return vec.toList()
 
@@ -302,6 +329,19 @@ object LocalEmbedder {
             for (i in vec.indices) vec[i] /= norm
         }
         return vec.toList()
+    }
+
+    fun encodeEmbeddingBytes(embedding: List<Float>): ByteArray {
+        val buf = java.nio.ByteBuffer.allocate(embedding.size * 4).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        for (v in embedding) buf.putFloat(v)
+        return buf.array()
+    }
+
+    fun decodeEmbeddingBytes(bytes: ByteArray): List<Float> {
+        if (bytes.isEmpty() || bytes.size % 4 != 0) return emptyList()
+        val buf = java.nio.ByteBuffer.wrap(bytes).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        val count = bytes.size / 4
+        return List(count) { buf.float }
     }
 
     fun cosineSimilarity(a: List<Float>, b: List<Float>): Double {

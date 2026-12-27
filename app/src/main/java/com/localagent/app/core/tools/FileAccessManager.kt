@@ -405,42 +405,86 @@ class FileAccessManager(
         path: String,
         query: String,
         allFilesEnabled: Boolean,
-        maxDepth: Int = 5,
+        maxDepth: Int = 6,
         maxMatches: Int = 40,
-        maxFileBytes: Long = 512_000L
+        maxFileBytes: Long = 512_000L,
+        isRegex: Boolean = false,
+        glob: String? = null,
+        contextLines: Int = 0
     ): Result<List<String>> = runCatching {
         val trimmed = path.trim().ifBlank { "." }
         val matches = mutableListOf<String>()
+        val searchRegex = if (isRegex) {
+            Regex(query, RegexOption.IGNORE_CASE)
+        } else null
+        val globRegex = glob?.takeIf { it.isNotBlank() }?.let { globToSearchRegex(it) }
+        val ctx = contextLines.coerceIn(0, 5)
+
+        fun matchesLine(line: String): Boolean =
+            if (searchRegex != null) searchRegex.containsMatchIn(line)
+            else line.contains(query, ignoreCase = true)
+
+        fun matchesGlob(relPath: String): Boolean {
+            if (globRegex == null) return true
+            val clean = relPath.replace('\\', '/')
+            val name = clean.substringAfterLast('/')
+            return globRegex.matches(clean) || globRegex.matches(name)
+        }
+
+        fun collectMatches(display: String, text: String) {
+            val lines = text.lines()
+            var idx = 0
+            while (idx < lines.size && matches.size < maxMatches) {
+                if (matchesLine(lines[idx])) {
+                    if (ctx == 0) {
+                        matches.add("$display:${idx + 1}: ${lines[idx].trim().take(180)}")
+                    } else {
+                        val start = (idx - ctx).coerceAtLeast(0)
+                        val end = (idx + ctx).coerceAtMost(lines.lastIndex)
+                        val block = buildString {
+                            for (k in start..end) {
+                                val sep = if (k == idx) ":" else "-"
+                                append("$display$sep${k + 1}$sep ${lines[k].trimEnd().take(180)}")
+                                if (k < end) append('\n')
+                            }
+                        }
+                        matches.add(block)
+                    }
+                }
+                idx++
+            }
+        }
+
         if (isSafPath(trimmed)) {
-            val ctx = context ?: error("Android Context required for SAF search")
+            val androidCtx = context ?: error("Android Context required for SAF search")
             val parsed = parseSafPath(trimmed).getOrThrow()
             val rootDoc = resolveSafDocument(parsed) ?: error("Path not found: $trimmed")
             if (!rootDoc.exists()) error("Path not found: $trimmed")
 
             fun walk(doc: DocumentFile, relPath: String, depth: Int) {
                 if (matches.size >= maxMatches || depth > maxDepth) return
-                if (!doc.isDirectory) {
-                    val len = doc.length()
-                    if (len in 0..maxFileBytes) {
-                        runCatching {
-                            val text = ctx.contentResolver.openInputStream(doc.uri)?.use {
-                                readStreamBounded(it, maxFileBytes, relPath)
-                            }.orEmpty()
-                            val display = buildSafPath(parsed.treeUriString, relPath)
-                            text.lineSequence().forEachIndexed { idx, line ->
-                                if (matches.size < maxMatches && line.contains(query, ignoreCase = true)) {
-                                    matches.add("$display:${idx + 1}: ${line.trim().take(160)}")
-                                }
-                            }
-                        }
+                val docName = doc.name ?: relPath.substringAfterLast('/')
+                if (doc.isDirectory) {
+                    if (docName in DEFAULT_IGNORED_DIRS) return
+                    for (child in doc.listFiles()) {
+                        if (matches.size >= maxMatches) break
+                        val childName = child.name?.takeIf { it.isNotBlank() } ?: continue
+                        val childRel = if (relPath.isEmpty()) childName else "$relPath/$childName"
+                        walk(child, childRel, depth + 1)
                     }
                     return
                 }
-                for (child in doc.listFiles()) {
-                    if (matches.size >= maxMatches) break
-                    val childName = child.name?.takeIf { it.isNotBlank() } ?: continue
-                    val childRel = if (relPath.isEmpty()) childName else "$relPath/$childName"
-                    walk(child, childRel, depth + 1)
+                if (!matchesGlob(relPath) || isLikelyBinaryName(docName)) return
+                val len = doc.length()
+                if (len in 0..maxFileBytes) {
+                    runCatching {
+                        val bytes = androidCtx.contentResolver.openInputStream(doc.uri)?.use {
+                            readStreamBytesBounded(it, maxFileBytes, relPath)
+                        } ?: return@runCatching
+                        if (looksBinaryBytes(bytes)) return@runCatching
+                        val display = buildSafPath(parsed.treeUriString, relPath)
+                        collectMatches(display, String(bytes, Charsets.UTF_8))
+                    }
                 }
             }
 
@@ -449,24 +493,108 @@ class FileAccessManager(
         } else {
             val root = resolveLocalFile(trimmed, allFilesEnabled).getOrThrow()
             if (!root.exists()) error("Path not found: $path")
+            val gitIgnorePatterns = loadGitIgnorePatterns(root)
+
             root.walkTopDown()
+                .onEnter { dir ->
+                    if (dir == root) return@onEnter true
+                    if (dir.name in DEFAULT_IGNORED_DIRS) return@onEnter false
+                    val relDir = relativizeIfWorkspace(dir).replace('\\', '/')
+                    if (relDir == ".harness/snapshots" || relDir.startsWith(".harness/snapshots/")) return@onEnter false
+                    gitIgnorePatterns.none { it.matches(relDir) || it.matches(dir.name) }
+                }
                 .maxDepth(maxDepth)
-                .filter { it.isFile && it.length() < maxFileBytes }
+                .filter { it.isFile && it.length() <= maxFileBytes && !isLikelyBinaryName(it.name) }
                 .forEach { f ->
                     if (matches.size >= maxMatches) return@forEach
-                    val rel = relativizeIfWorkspace(f)
+                    val rel = relativizeIfWorkspace(f).replace('\\', '/')
+                    if (gitIgnorePatterns.any { it.matches(rel) || it.matches(f.name) }) return@forEach
+                    if (!matchesGlob(rel)) return@forEach
                     runCatching {
-                        f.inputStream().use { stream ->
-                            readStreamBounded(stream, maxFileBytes, rel)
-                        }.lineSequence().forEachIndexed { idx, line ->
-                            if (line.contains(query, ignoreCase = true) && matches.size < maxMatches) {
-                                matches.add("$rel:${idx + 1}: ${line.trim().take(160)}")
-                            }
-                        }
+                        val bytes = f.inputStream().use { readStreamBytesBounded(it, maxFileBytes, rel) }
+                        if (looksBinaryBytes(bytes)) return@runCatching
+                        collectMatches(rel, String(bytes, Charsets.UTF_8))
                     }
                 }
             matches
         }
+    }
+
+    private fun loadGitIgnorePatterns(root: File): List<Regex> {
+        val candidates = listOf(File(workspaceDir, ".gitignore"), File(root, ".gitignore")).distinctBy { it.canonicalPath }
+        val patterns = mutableListOf<Regex>()
+        for (gi in candidates) {
+            if (!gi.exists() || !gi.isFile || gi.length() > 64_000L) continue
+            runCatching {
+                gi.readLines().forEach { raw ->
+                    val line = raw.trim()
+                    if (line.isEmpty() || line.startsWith("#") || line.startsWith("!")) return@forEach
+                    val cleaned = line.trimStart('/').trimEnd('/')
+                    if (cleaned.isNotEmpty()) {
+                        patterns.add(globToSearchRegex(cleaned))
+                        if (!cleaned.contains('/')) {
+                            patterns.add(globToSearchRegex("**/$cleaned"))
+                            patterns.add(globToSearchRegex("**/$cleaned/**"))
+                        }
+                    }
+                }
+            }
+        }
+        return patterns
+    }
+
+    private fun readStreamBytesBounded(input: InputStream, maxBytes: Long, label: String): ByteArray {
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        var total = 0L
+        while (true) {
+            val n = input.read(buf)
+            if (n < 0) break
+            total += n
+            if (total > maxBytes) {
+                throw IllegalStateException("File '$label' exceeds limit ($maxBytes bytes)")
+            }
+            out.write(buf, 0, n)
+        }
+        return out.toByteArray()
+    }
+
+    private fun looksBinaryBytes(bytes: ByteArray): Boolean {
+        val sample = minOf(bytes.size, 4096)
+        for (i in 0 until sample) {
+            if (bytes[i].toInt() == 0) return true
+        }
+        return false
+    }
+
+    private fun isLikelyBinaryName(name: String): Boolean {
+        val ext = name.substringAfterLast('.', "").lowercase()
+        return ext in BINARY_EXTENSIONS
+    }
+
+    private fun globToSearchRegex(glob: String): Regex {
+        val sb = StringBuilder("^")
+        var i = 0
+        while (i < glob.length) {
+            val c = glob[i]
+            when {
+                c == '*' && i + 1 < glob.length && glob[i + 1] == '*' -> {
+                    if (i + 2 < glob.length && glob[i + 2] == '/') {
+                        sb.append("(?:.*/)?")
+                        i += 3
+                    } else {
+                        sb.append(".*")
+                        i += 2
+                    }
+                }
+                c == '*' -> { sb.append("[^/]*"); i++ }
+                c == '?' -> { sb.append("[^/]"); i++ }
+                c in ".()+-^$|[]\\{}" -> { sb.append('\\').append(c); i++ }
+                else -> { sb.append(c); i++ }
+            }
+        }
+        sb.append('$')
+        return Regex(sb.toString(), RegexOption.IGNORE_CASE)
     }
 
     private fun resolveSafTreeRoot(treeUriString: String): DocumentFile {
@@ -524,6 +652,11 @@ class FileAccessManager(
     companion object {
         const val SAF_PREFIX = "saf://"
         const val MAX_READ_BYTES: Long = 2L * 1024L * 1024L
+        private val DEFAULT_IGNORED_DIRS = setOf(".git", "node_modules", "build", ".gradle", ".idea", "__pycache__", ".venv")
+        private val BINARY_EXTENSIONS = setOf(
+            "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "mp3", "mp4", "wav", "ogg",
+            "pdf", "zip", "gz", "tar", "7z", "apk", "jar", "dex", "so", "gguf", "bin", "db", "sqlite"
+        )
 
         fun isSafPath(path: String): Boolean = path.trim().startsWith(SAF_PREFIX, ignoreCase = true)
 

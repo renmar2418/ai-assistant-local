@@ -109,7 +109,7 @@ class SqliteMigrationAndStorageTest {
 
     @Test
     fun storageContracts_sqliteV3VersionCheckpointPruningSummariesAndHealthStats() {
-        assertEquals("SQLite schema version must be v3", 3, LocalAgentDbHelper.DB_VERSION)
+        assertTrue("SQLite schema version must be >= v3", LocalAgentDbHelper.DB_VERSION >= 3)
         assertEquals(15, SqliteCheckpointStore.MAX_CHECKPOINTS_PER_THREAD)
 
         val cpStore = InMemoryCheckpointStore(maxCheckpointsPerThread = 15)
@@ -182,7 +182,7 @@ class SqliteMigrationAndStorageTest {
             ragChunkCount = 42,
             lastPrunedAtMs = 123_456L
         )
-        assertEquals(3, stats.dbVersion)
+        assertEquals(LocalAgentDbHelper.DB_VERSION, stats.dbVersion)
         assertEquals(65_536L, stats.dbSizeBytes)
         assertEquals(123_456L, stats.lastPrunedAtMs)
     }

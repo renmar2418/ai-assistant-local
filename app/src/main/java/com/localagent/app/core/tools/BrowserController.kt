@@ -28,6 +28,7 @@ interface BrowserBridgeDelegate {
     suspend fun evaluateJs(script: String): String
     fun goBack()
     fun reload()
+    suspend fun captureScreenshot(): ByteArray? = null
 }
 
 /**
@@ -164,6 +165,17 @@ class BrowserController {
     fun goBack() { delegate?.goBack() }
     fun reload() { delegate?.reload() }
 
+    suspend fun captureScreenshotToFile(destDir: java.io.File): Result<java.io.File> = runCatching {
+        val d = delegate ?: throw IllegalStateException("Built-in Browser view is not open. Open the Browser overlay first.")
+        setAgentBanner("Agent capturing browser screenshot...")
+        val bytes = d.captureScreenshot() ?: throw IllegalStateException("Unable to capture WebView screenshot right now.")
+        destDir.mkdirs()
+        val outFile = java.io.File(destDir, "browser_shot_${System.currentTimeMillis()}.jpg")
+        outFile.writeBytes(bytes)
+        setAgentBanner(null)
+        outFile
+    }
+
     companion object {
         private val json = Json { ignoreUnknownKeys = true }
 
@@ -183,7 +195,10 @@ class BrowserController {
     }
 }
 
-fun createBrowserTools(controller: BrowserController): List<AgentTool> = listOf(
+fun createBrowserTools(
+    controller: BrowserController,
+    scratchDir: java.io.File? = null
+): List<AgentTool> = listOf(
     object : AgentTool {
         override val definition = ToolDefinition(
             name = "browser_open",
@@ -264,6 +279,28 @@ fun createBrowserTools(controller: BrowserController): List<AgentTool> = listOf(
             val url = "https://duckduckgo.com/?q=$encoded"
             return controller.navigate(url, context.policy).fold(
                 onSuccess = { ToolResult(true, it, untrustedContent = true) },
+                onFailure = { ToolResult(false, "", it.message) }
+            )
+        }
+    },
+    object : AgentTool {
+        override val definition = ToolDefinition(
+            name = "browser_screenshot",
+            description = "Capture a compressed JPEG screenshot of the current built-in browser viewport for visual inspection.",
+            category = ToolCategory.BROWSER,
+            riskLevel = ToolRiskLevel.NETWORK_READ,
+            parametersSchemaJson = """{"type":"object","properties":{}}"""
+        )
+        override suspend fun execute(argumentsJson: String, context: ToolExecutionContext): ToolResult {
+            val dir = scratchDir ?: java.io.File(System.getProperty("java.io.tmpdir"), "localagent_browser")
+            return controller.captureScreenshotToFile(dir).fold(
+                onSuccess = { f ->
+                    ToolResult(
+                        success = true,
+                        output = "Captured browser screenshot (${f.length() / 1024} KB) at `${f.absolutePath}` for page `${controller.uiState.value.currentUrl}`.",
+                        untrustedContent = true
+                    )
+                },
                 onFailure = { ToolResult(false, "", it.message) }
             )
         }

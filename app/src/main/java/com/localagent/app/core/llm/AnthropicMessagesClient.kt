@@ -4,6 +4,7 @@ import com.localagent.app.core.model.ChatMessage
 import com.localagent.app.core.model.ChatRole
 import com.localagent.app.core.model.ModelProviderType
 import com.localagent.app.core.model.ToolCallRequest
+import com.localagent.app.core.tools.ImageAttachmentHelper
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.awaitCancellation
@@ -69,7 +70,22 @@ class AnthropicMessagesClient(
             when (m.role) {
                 ChatRole.SYSTEM -> Unit
                 ChatRole.USER -> {
-                    val txt = m.content.ifBlank { "(empty)" }
+                    for (att in m.attachments) {
+                        if (att.mimeType.startsWith("image/", ignoreCase = true)) {
+                            val b64 = ImageAttachmentHelper.encodeBase64(att.path)
+                            if (b64 != null) {
+                                pushBlock("user", buildJsonObject {
+                                    put("type", "image")
+                                    putJsonObject("source") {
+                                        put("type", "base64")
+                                        put("media_type", att.mimeType)
+                                        put("data", b64)
+                                    }
+                                })
+                            }
+                        }
+                    }
+                    val txt = m.content.ifBlank { if (m.attachments.isNotEmpty()) "Describe this image." else "(empty)" }
                     pushBlock("user", buildJsonObject {
                         put("type", "text")
                         put("text", txt)

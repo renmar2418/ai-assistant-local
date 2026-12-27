@@ -8,6 +8,7 @@ import com.localagent.app.core.llm.LlmConfig
 import com.localagent.app.core.llm.SelectableModelTarget
 import com.localagent.app.core.model.ChatMessage
 import com.localagent.app.core.model.ChatRole
+import com.localagent.app.core.model.MediaAttachment
 import com.localagent.app.core.model.PermissionPolicy
 import com.localagent.app.ui.AppContainer
 import com.localagent.app.ui.BookmarkedMessage
@@ -82,6 +83,17 @@ class ChatSessionCoordinator(
 
     fun removeDraftPin(pinId: String) {
         _draft.update { cur -> cur.copy(pins = cur.pins.filterNot { it.id == pinId }) }
+    }
+
+    fun addDraftAttachment(attachment: MediaAttachment) {
+        _draft.update { cur ->
+            if (cur.attachments.any { it.id == attachment.id }) cur
+            else cur.copy(attachments = (cur.attachments + attachment).take(6))
+        }
+    }
+
+    fun removeDraftAttachment(attachmentId: String) {
+        _draft.update { cur -> cur.copy(attachments = cur.attachments.filterNot { it.id == attachmentId }) }
     }
 
     fun setQuotedMessage(msg: ChatMessage?) {

@@ -9,8 +9,8 @@ android {
     compileSdk = 36
     ndkVersion = "28.2.13676358"
 
-    val propVersionName = (project.findProperty("versionName") as String?)?.takeIf { it.isNotBlank() } ?: "1.0.0"
-    val propVersionCode = (project.findProperty("versionCode") as String?)?.toIntOrNull() ?: 10000
+    val propVersionName = (project.findProperty("versionName") as String?)?.takeIf { it.isNotBlank() } ?: "1.4.8"
+    val propVersionCode = (project.findProperty("versionCode") as String?)?.toIntOrNull() ?: 10408
     val propAbiFilters = (project.findProperty("abiFilters") as String?)
         ?.split(",")
         ?.map { it.trim() }
@@ -73,7 +73,8 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             signingConfig = if (hasReleaseKeystore) {
                 signingConfigs.getByName("release")
             } else {
@@ -133,7 +134,7 @@ dependencies {
     implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
-    implementation("androidx.navigation:navigation-compose:2.9.0")
+    implementation("androidx.work:work-runtime-ktx:2.10.1")
 
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.8.1")

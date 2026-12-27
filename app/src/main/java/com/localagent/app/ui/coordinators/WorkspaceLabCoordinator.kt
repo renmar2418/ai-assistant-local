@@ -3,6 +3,8 @@ package com.localagent.app.ui.coordinators
 import com.localagent.app.core.guardrails.GuardrailsEngine
 import com.localagent.app.core.llm.*
 import com.localagent.app.core.model.*
+import com.localagent.app.core.runtime.AutomationScheduler
+import com.localagent.app.core.runtime.ScheduledAutomationConfig
 import com.localagent.app.core.skills.CustomAgentSpec
 import com.localagent.app.core.skills.HarnessSkill
 import com.localagent.app.core.skills.StudioPersona
@@ -30,6 +32,8 @@ data class AppStateSnapshot(
     val safGrants: List<SafFolderGrant>,
     val allFilesPermissionGranted: Boolean,
     val ragDocs: List<RagDocumentRecord>,
+    val ragCollections: List<String>,
+    val automations: List<ScheduledAutomationConfig>,
     val notes: List<NoteRecord>,
     val tasks: List<TaskRecord>,
     val mcpServers: List<McpServerConfig>,
@@ -104,6 +108,8 @@ class WorkspaceLabCoordinator(
             safGrants = container.fileAccessManager.listSafGrants(),
             allFilesPermissionGranted = container.fileAccessManager.isAllFilesAccessGranted(),
             ragDocs = container.ragEngine.listDocuments(),
+            ragCollections = container.ragEngine.listCollections(),
+            automations = AutomationScheduler.listRoutines(container.context),
             notes = container.notesTasksStore.listNotes(),
             tasks = container.notesTasksStore.listTasks(),
             mcpServers = container.mcpServerConfigStore.listServers(),

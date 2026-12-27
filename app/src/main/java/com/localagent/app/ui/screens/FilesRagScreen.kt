@@ -4,9 +4,11 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.MenuBook
@@ -39,6 +41,7 @@ fun FilesRagScreen(state: MainUiState, vm: MainViewModel) {
     val ctx = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     var ragQuery by remember { mutableStateOf("") }
+    var targetCollection by remember { mutableStateOf("default") }
     var showCreateFile by remember { mutableStateOf(false) }
     var newFileName by remember { mutableStateOf("notes.md") }
     var newFileBody by remember { mutableStateOf("") }
@@ -152,7 +155,7 @@ fun FilesRagScreen(state: MainUiState, vm: MainViewModel) {
                         Text("${entry.source} · ${if (entry.isDirectory) "dir" else "${entry.sizeBytes}B"}", fontSize = 11.sp, color = cs.onSurfaceVariant)
                     }
                     if (!entry.isDirectory) {
-                        TextButton(onClick = { vm.ingestWorkspaceFile(entry) }) {
+                        TextButton(onClick = { vm.ingestWorkspaceFile(entry, targetCollection) }) {
                             Text("Index RAG", fontSize = 11.sp, color = ext.success)
                         }
                     }
@@ -160,10 +163,33 @@ fun FilesRagScreen(state: MainUiState, vm: MainViewModel) {
             }
         }
 
-        // Local RAG Knowledge Base & Hybrid Search
+        // Local RAG Knowledge Base & Named Collections (Wave 3)
         item {
             Spacer(Modifier.height(StudioSpacing.xs))
             StudioSectionHeader(title = "Local RAG Knowledge Base (${state.ragDocs.size} docs)")
+            OutlinedTextField(
+                value = targetCollection,
+                onValueChange = { targetCollection = it },
+                label = { Text("Target collection for indexing (e.g. default, work, docs)", fontSize = 11.sp) },
+                singleLine = true,
+                shape = RoundedCornerShape(StudioRadii.md),
+                modifier = Modifier.fillMaxWidth().padding(top = 6.dp)
+            )
+            val allCollections = remember(state.ragCollections) {
+                (listOf("all") + state.ragCollections).distinct()
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(top = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                allCollections.forEach { col ->
+                    FilterChip(
+                        selected = state.selectedRagCollection.equals(col, ignoreCase = true),
+                        onClick = { vm.selectRagCollection(col) },
+                        label = { Text(if (col == "all") "All Collections" else "@rag:$col", fontSize = 11.sp) }
+                    )
+                }
+            }
             Row(modifier = Modifier.fillMaxWidth().padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(StudioSpacing.sm)) {
                 OutlinedTextField(
                     value = ragQuery,
@@ -190,7 +216,12 @@ fun FilesRagScreen(state: MainUiState, vm: MainViewModel) {
             }
         }
 
-        items(state.ragDocs, key = { it.docId }) { doc ->
+        val visibleRagDocs = if (state.selectedRagCollection.equals("all", ignoreCase = true)) {
+            state.ragDocs
+        } else {
+            state.ragDocs.filter { it.collection.equals(state.selectedRagCollection, ignoreCase = true) }
+        }
+        items(visibleRagDocs, key = { it.docId }) { doc ->
             Surface(
                 color = cs.surface,
                 shape = RoundedCornerShape(StudioRadii.md),
@@ -201,7 +232,7 @@ fun FilesRagScreen(state: MainUiState, vm: MainViewModel) {
                     Spacer(Modifier.width(StudioSpacing.sm))
                     Column(modifier = Modifier.weight(1f)) {
                         Text(doc.title, fontSize = 13.sp, color = cs.onSurface)
-                        Text("${doc.chunkCount} chunks · ${doc.sourceUri}", fontSize = 11.sp, color = cs.onSurfaceVariant, maxLines = 1)
+                        Text("[${doc.collection}] · ${doc.chunkCount} chunks · ${doc.sourceUri}", fontSize = 11.sp, color = cs.onSurfaceVariant, maxLines = 1)
                     }
                     IconButton(onClick = { vm.deleteRagDoc(doc.docId) }) {
                         Icon(Icons.Default.Delete, contentDescription = "Delete", tint = ext.danger, modifier = Modifier.size(18.dp))

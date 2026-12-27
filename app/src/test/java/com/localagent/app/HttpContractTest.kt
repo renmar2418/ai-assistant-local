@@ -223,8 +223,9 @@ class HttpContractTest {
         val registry = ToolRegistry()
         val manager = McpClientManager(LocalMcpServer(InMemoryNotesTasksStore()), srvStore, registry)
 
-        // initialize -> tools/list -> tools/call
+        // initialize -> notifications/initialized -> tools/list -> tools/call
         server.enqueue(MockResponse().setResponseCode(200).setBody("""{"jsonrpc":"2.0","id":"1","result":{"protocolVersion":"2024-11-05"}}"""))
+        server.enqueue(MockResponse().setResponseCode(202).setBody(""))
         server.enqueue(
             MockResponse().setResponseCode(200).setBody(
                 """{"jsonrpc":"2.0","id":"2","result":{"tools":[{"name":"echo_ping","description":"Echo back","inputSchema":{"type":"object","properties":{"msg":{"type":"string"}}}}]}}"""

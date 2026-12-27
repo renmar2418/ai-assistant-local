@@ -214,12 +214,21 @@ fun LocalAgentApp(vm: MainViewModel = viewModel()) {
 
                         OutlinedTextField(
                             value = chatSearchQuery,
-                            onValueChange = { chatSearchQuery = it },
-                            placeholder = { Text(if (showBookmarksOnly) "Search bookmarks..." else "Search chats...", fontSize = 11.5.sp) },
+                            onValueChange = {
+                                chatSearchQuery = it
+                                vm.searchThreadsFullText(it)
+                            },
+                            placeholder = { Text(if (showBookmarksOnly) "Search bookmarks..." else "Search messages & titles...", fontSize = 11.5.sp) },
                             leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(16.dp)) },
                             trailingIcon = {
                                 if (chatSearchQuery.isNotEmpty()) {
-                                    IconButton(onClick = { chatSearchQuery = "" }, modifier = Modifier.size(28.dp)) {
+                                    IconButton(
+                                        onClick = {
+                                            chatSearchQuery = ""
+                                            vm.searchThreadsFullText("")
+                                        },
+                                        modifier = Modifier.size(28.dp)
+                                    ) {
                                         Icon(Icons.Default.Close, contentDescription = "Clear", modifier = Modifier.size(14.dp))
                                     }
                                 }
@@ -232,12 +241,17 @@ fun LocalAgentApp(vm: MainViewModel = viewModel()) {
                                 .padding(horizontal = 4.dp, vertical = 4.dp)
                         )
 
-                        val filteredThreads = remember(state.allThreads, state.threadMetadata, chatSearchQuery) {
+                        val filteredThreads = remember(state.allThreads, state.threadMetadata, state.matchingThreadIds, chatSearchQuery) {
                             val q = chatSearchQuery.trim().lowercase()
                             if (q.isEmpty()) state.allThreads
-                            else state.allThreads.filter { cp ->
-                                val title = state.threadMetadata[cp.threadId]?.customTitle.orEmpty()
-                                title.lowercase().contains(q) || cp.state.userPrompt.lowercase().contains(q)
+                            else {
+                                val ftsHits = state.matchingThreadIds.orEmpty()
+                                state.allThreads.filter { cp ->
+                                    val title = state.threadMetadata[cp.threadId]?.customTitle.orEmpty()
+                                    cp.threadId in ftsHits ||
+                                        title.lowercase().contains(q) ||
+                                        cp.state.userPrompt.lowercase().contains(q)
+                                }
                             }
                         }
                         val filteredBookmarks = remember(state.bookmarks, chatSearchQuery) {

@@ -1,4 +1,4 @@
-name: CI — Tests, Evals & Debug Build
+name: CI — Tests, Lint, R8 Release & Native llama.cpp
 
 on:
   push:
@@ -10,7 +10,7 @@ on:
 jobs:
   verify:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 35
 
     steps:
       - name: Checkout repository
@@ -40,6 +40,9 @@ jobs:
       - name: Run unit tests, Evals, Red-Team & 30-Run Reliability
         run: ./gradlew testDebugUnitTest --stacktrace
 
+      - name: Run Android Lint
+        run: ./gradlew lintDebug --stacktrace
+
       - name: Upload JUnit test results
         if: always()
         uses: actions/upload-artifact@v4
@@ -47,11 +50,22 @@ jobs:
           name: test-results
           path: app/build/test-results/testDebugUnitTest/
 
-      - name: Build Debug APK
-        run: ./gradlew assembleDebug --stacktrace
+      - name: Verify R8 Shrunk Release APK build
+        run: ./gradlew assembleRelease --stacktrace
 
-      - name: Upload Debug APK
+      - name: Verify native HAVE_LLAMA_CPP=1 compile against pinned SHA
+        env:
+          LLAMA_REF: a7309679fed956cbe27856a5e013835b8c658db5
+        run: |
+          mkdir -p app/src/main/cpp/llama.cpp
+          git -C app/src/main/cpp/llama.cpp init
+          git -C app/src/main/cpp/llama.cpp remote add origin https://github.com/ggml-org/llama.cpp.git
+          git -C app/src/main/cpp/llama.cpp fetch --depth 1 origin "$LLAMA_REF"
+          git -C app/src/main/cpp/llama.cpp checkout FETCH_HEAD
+          ./gradlew :app:externalNativeBuildDebug -PabiFilters=arm64-v8a --stacktrace
+
+      - name: Upload Release APK
         uses: actions/upload-artifact@v4
         with:
-          name: app-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: app-release-apk
+          path: app/build/outputs/apk/release/*.apk

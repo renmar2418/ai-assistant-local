@@ -6,10 +6,17 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.localagent.app.core.evals.EvalReport
 import com.localagent.app.core.guardrails.GuardrailsEngine
+import com.localagent.app.core.mcp.McpDiscoveredResource
+import com.localagent.app.core.mcp.McpDiscoveredToolInfo
+import com.localagent.app.core.runtime.AutomationScheduler
+import com.localagent.app.core.runtime.ScheduledAutomationConfig
+import com.localagent.app.core.storage.BackupManager
+import com.localagent.app.core.tools.ImageAttachmentHelper
 import com.localagent.app.core.llm.CloudProviderCatalog
 import com.localagent.app.core.llm.ComposerContextPin
 import com.localagent.app.core.llm.ContextPinResolver
@@ -148,6 +155,14 @@ data class MainUiState(
     val activePersonaId: String = PersonaEngine.DEFAULT_PERSONA_ID,
     val bookmarks: List<BookmarkedMessage> = emptyList(),
     val pendingShortcutAction: String? = null,
+    // Wave 3 (v1.4.8): Full-Text Search, RAG Collections, MCP Explorer & Scheduled Automations
+    val matchingThreadIds: Set<String>? = null,
+    val ragCollections: List<String> = listOf("default"),
+    val selectedRagCollection: String = "all",
+    val mcpToolInfos: List<McpDiscoveredToolInfo> = emptyList(),
+    val mcpResources: List<McpDiscoveredResource> = emptyList(),
+    val mcpExplorerOutput: String? = null,
+    val automations: List<ScheduledAutomationConfig> = emptyList(),
     val statusBanner: String? = null
 )
 
@@ -191,6 +206,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update {
                 it.copy(
                     discoveredMcpTools = tools,
+                    mcpToolInfos = container.mcpClientManager.discoveredToolInfos(),
+                    mcpResources = container.mcpClientManager.discoveredResources(),
                     mcpServerHealth = container.mcpClientManager.serverHealth()
                 )
             }
@@ -241,6 +258,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     safGrants = snap.safGrants,
                     allFilesPermissionGranted = snap.allFilesPermissionGranted,
                     ragDocs = snap.ragDocs,
+                    ragCollections = snap.ragCollections,
+                    automations = snap.automations,
                     notes = snap.notes,
                     tasks = snap.tasks,
                     mcpServers = snap.mcpServers,
@@ -560,10 +579,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         prompt: String,
         attachedSkillCommands: List<String> = emptyList(),
         attachedModelTargets: List<SelectableModelTarget> = emptyList(),
-        attachedContextPins: List<ComposerContextPin> = emptyList()
+        attachedContextPins: List<ComposerContextPin> = emptyList(),
+        attachedMedia: List<MediaAttachment> = emptyList()
     ) {
         val rawText = chatCoordinator.composePromptWithQuote(prompt)
-        if ((rawText.isEmpty() && attachedSkillCommands.isEmpty()) || _uiState.value.isRunning) return
+        if ((rawText.isEmpty() && attachedSkillCommands.isEmpty() && attachedMedia.isEmpty()) || _uiState.value.isRunning) return
         chatCoordinator.setQuotedMessage(null)
 
         // 1) Resolve multi-skill commands (`/grill-me` + `/plan` stacked together, or `/compact`)
@@ -601,7 +621,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val displayUserText = buildString {
             if (cleanAfterPins.isNotBlank()) append(cleanAfterPins)
             else if (rawText.isNotBlank()) append(rawText)
-            else append(skillChips.joinToString(" "))
+            else if (skillChips.isNotEmpty()) append(skillChips.joinToString(" "))
+            else if (attachedMedia.isNotEmpty()) append("Describe and analyze the attached image(s).")
         }.trim()
 
         val isPlanMode = resolvedSkills?.isPlanMode == true
@@ -635,7 +656,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             id = "u-${UUID.randomUUID().toString().take(8)}",
             role = ChatRole.USER,
             content = displayUserText,
-            attachedChips = allDisplayChips
+            attachedChips = allDisplayChips,
+            attachments = attachedMedia
         )
         val priorMessages = _uiState.value.messages
         _uiState.update {
@@ -734,7 +756,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     existingMessages = priorMessages,
                     llmConfigOverride = singleOverrideConfig,
                     displayUserContent = displayUserText,
-                    attachedChips = allDisplayChips
+                    attachedChips = allDisplayChips,
+                    attachments = attachedMedia
                 )
             }
             collectGraphEvents(flow)
@@ -1461,20 +1484,41 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun ingestCurrentBrowserPageToRag() {
+    fun ingestCurrentBrowserPageToRag(collection: String = "default") {
         viewModelScope.launch {
             val res = container.browserController.readPageText()
             res.onSuccess { content ->
                 val state = container.browserController.uiState.value
-                val doc = container.ragEngine.ingestText(
-                    title = state.title.ifBlank { state.currentUrl },
-                    content = content,
-                    sourceUri = state.currentUrl
-                )
+                val doc = withContext(Dispatchers.IO) {
+                    container.ragEngine.ingestText(
+                        title = state.title.ifBlank { state.currentUrl },
+                        content = content,
+                        sourceUri = state.currentUrl,
+                        collection = collection.ifBlank { "default" }
+                    )
+                }
                 refreshAllState()
-                _uiState.update { it.copy(statusBanner = "Ingested webpage '${doc.title}' (${doc.chunkCount} chunks)") }
+                _uiState.update { it.copy(statusBanner = "Clipped '${doc.title}' to RAG [${doc.collection}] (${doc.chunkCount} chunks)") }
             }.onFailure { err ->
                 _uiState.update { it.copy(statusBanner = "Failed to read page: ${err.message}") }
+            }
+        }
+    }
+
+    fun captureBrowserScreenshotToDraft() {
+        viewModelScope.launch {
+            val res = container.browserController.captureScreenshotToFile(container.attachmentsDir)
+            res.onSuccess { file ->
+                val att = MediaAttachment(
+                    id = "browser-${UUID.randomUUID().toString().take(8)}",
+                    path = file.absolutePath,
+                    mimeType = "image/jpeg",
+                    displayName = "Browser: ${container.browserController.uiState.value.title.take(20).ifBlank { "Snapshot" }}"
+                )
+                chatCoordinator.addDraftAttachment(att)
+                _uiState.update { it.copy(statusBanner = "Attached browser screenshot to chat composer") }
+            }.onFailure { err ->
+                _uiState.update { it.copy(statusBanner = "Screenshot failed: ${err.message}") }
             }
         }
     }
@@ -1524,22 +1568,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun ingestWorkspaceFile(entry: UnifiedFileEntry) {
+    fun selectRagCollection(collection: String) {
+        _uiState.update { it.copy(selectedRagCollection = collection) }
+    }
+
+    fun ingestWorkspaceFile(entry: UnifiedFileEntry, collection: String = "default") {
         viewModelScope.launch {
+            val cleanCol = collection.trim().ifBlank { "default" }
             val res = withContext(Dispatchers.IO) {
                 container.fileAccessManager.readTextFromSafOrLocal(entry.path, _uiState.value.policy.allFilesAccessEnabled)
-                    .mapCatching { text -> container.ragEngine.ingestText(entry.name, text, entry.path) }
+                    .mapCatching { text -> container.ragEngine.ingestText(entry.name, text, entry.path, collection = cleanCol) }
             }
             res.onSuccess { doc ->
                 refreshAllState()
-                _uiState.update { it.copy(statusBanner = "Indexed '${doc.title}' (${doc.chunkCount} chunks)") }
+                _uiState.update { it.copy(statusBanner = "Indexed '${doc.title}' into [${doc.collection}] (${doc.chunkCount} chunks)") }
             }.onFailure { e -> _uiState.update { it.copy(statusBanner = "Ingest error: ${e.message}") } }
         }
     }
 
-    fun searchRag(query: String) {
+    fun searchRag(query: String, collection: String? = null) {
         viewModelScope.launch {
-            val hits = withContext(Dispatchers.IO) { container.ragEngine.search(query, topK = 6) }
+            val activeCol = (collection ?: _uiState.value.selectedRagCollection).takeIf { it.isNotBlank() && !it.equals("all", ignoreCase = true) }
+            val hits = withContext(Dispatchers.IO) { container.ragEngine.search(query, topK = 6, collection = activeCol) }
             _uiState.update { it.copy(ragSearchResults = hits) }
         }
     }
@@ -1920,6 +1970,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update {
                 it.copy(
                     discoveredMcpTools = tools,
+                    mcpToolInfos = container.mcpClientManager.discoveredToolInfos(),
+                    mcpResources = container.mcpClientManager.discoveredResources(),
                     mcpServerHealth = health,
                     statusBanner = msg
                 )
@@ -2182,6 +2234,166 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }.onFailure { err ->
                     _uiState.update { it.copy(statusBanner = "Restore failed: ${err.message}") }
                 }
+            }
+        }
+    }
+
+    // --- Wave 3 (v1.4.8): Vision/Camera, Full-Text Chat Search, Backup/Restore, MCP Explorer & Automations ---
+    fun attachImageUri(uri: Uri) {
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                ImageAttachmentHelper.compressAndSaveFromUri(
+                    context = getApplication(),
+                    uri = uri,
+                    attachmentsDir = container.attachmentsDir
+                )
+            }
+            res.onSuccess { att ->
+                chatCoordinator.addDraftAttachment(att)
+                _uiState.update { it.copy(statusBanner = "Attached image '${att.displayName}' (${att.width}×${att.height})") }
+            }.onFailure { err ->
+                _uiState.update { it.copy(statusBanner = "Image attach failed: ${err.message}") }
+            }
+        }
+    }
+
+    fun createCameraCaptureUri(): Uri? {
+        return runCatching {
+            val ctx = getApplication<Application>()
+            container.attachmentsDir.mkdirs()
+            val outFile = File(container.attachmentsDir, "camera_raw_${System.currentTimeMillis()}.jpg")
+            FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", outFile)
+        }.getOrNull()
+    }
+
+    fun onCameraPhotoCaptured(uri: Uri) {
+        attachImageUri(uri)
+    }
+
+    fun removeDraftAttachment(id: String) {
+        chatCoordinator.removeDraftAttachment(id)
+    }
+
+    fun searchThreadsFullText(query: String) {
+        val trimmed = query.trim()
+        if (trimmed.isEmpty()) {
+            _uiState.update { it.copy(matchingThreadIds = null) }
+            return
+        }
+        viewModelScope.launch {
+            val hits = withContext(Dispatchers.IO) {
+                runCatching { container.checkpointStore.searchThreadIdsByContent(trimmed, limit = 50).toSet() }
+                    .getOrDefault(emptySet())
+            }
+            _uiState.update { it.copy(matchingThreadIds = hits) }
+        }
+    }
+
+    fun exportBackupArchive() {
+        viewModelScope.launch {
+            val backupsDir = File(container.workspaceDir, ".harness/backups").apply { mkdirs() }
+            val destZip = File(backupsDir, "ai-assistant-backup-${System.currentTimeMillis()}.zip")
+            val nonSecretJson = """{"theme":"${container.getThemePreference().name}","persona":"${container.getActivePersonaId()}","githubRepo":"${container.getGitHubDefaultRepo()}","secretsExcluded":true}"""
+            val res = withContext(Dispatchers.IO) {
+                BackupManager.exportBackupZip(
+                    workspaceDir = container.workspaceDir,
+                    destZipFile = destZip,
+                    sqliteDbFile = container.dbFile,
+                    nonSecretSettingsJson = nonSecretJson
+                )
+            }
+            res.onSuccess { summary ->
+                _uiState.update {
+                    it.copy(statusBanner = "Exported backup (${summary.includedEntries} items, ${summary.totalBytes / 1024L} KB, secrets excluded) -> .harness/backups/${destZip.name}")
+                }
+                // Offer Android Share sheet so the user can save to Drive/Downloads
+                runCatching {
+                    val ctx = getApplication<Application>()
+                    val shareUri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", destZip)
+                    val intent = Intent(Intent.ACTION_SEND).apply {
+                        type = "application/zip"
+                        putExtra(Intent.EXTRA_STREAM, shareUri)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    ctx.startActivity(Intent.createChooser(intent, "Save AI Assistant Local Backup").apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    })
+                }
+                refreshAllState()
+            }.onFailure { err ->
+                _uiState.update { it.copy(statusBanner = "Backup export failed: ${err.message}") }
+            }
+        }
+    }
+
+    fun restoreBackupArchive(uri: Uri) {
+        viewModelScope.launch {
+            val ctx = getApplication<Application>()
+            val res = withContext(Dispatchers.IO) {
+                val tempZip = File(ctx.cacheDir, "restore_${System.currentTimeMillis()}.zip")
+                try {
+                    ctx.contentResolver.openInputStream(uri)?.use { input ->
+                        tempZip.outputStream().use { out -> input.copyTo(out) }
+                    } ?: error("Cannot open selected backup archive")
+                    BackupManager.restoreBackupZip(
+                        sourceZipFile = tempZip,
+                        workspaceDir = container.workspaceDir
+                    )
+                } finally {
+                    tempZip.delete()
+                }
+            }
+            res.onSuccess { summary ->
+                refreshAllState()
+                _uiState.update {
+                    it.copy(statusBanner = "Restored ${summary.restoredEntries} workspace items (skipped ${summary.skippedUnsafeEntries} unsafe/non-workspace entries)")
+                }
+            }.onFailure { err ->
+                _uiState.update { it.copy(statusBanner = "Restore failed: ${err.message}") }
+            }
+        }
+    }
+
+    fun testMcpTool(registeredToolName: String, argsJson: String) {
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                container.mcpClientManager.testInvokeTool(registeredToolName, argsJson)
+            }
+            val text = res.fold(
+                onSuccess = { "OK ($registeredToolName):\n${it.take(1200)}" },
+                onFailure = { "ERR ($registeredToolName): ${it.message}" }
+            )
+            _uiState.update { it.copy(mcpExplorerOutput = text) }
+        }
+    }
+
+    fun readMcpResource(serverId: String, uri: String) {
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                container.mcpClientManager.readResource(serverId, uri)
+            }
+            val text = res.fold(
+                onSuccess = { "Resource [$uri]:\n${it.take(1200)}" },
+                onFailure = { "ERR [$uri]: ${it.message}" }
+            )
+            _uiState.update { it.copy(mcpExplorerOutput = text) }
+        }
+    }
+
+    fun clearMcpExplorerOutput() {
+        _uiState.update { it.copy(mcpExplorerOutput = null) }
+    }
+
+    fun toggleAutomation(id: String, enabled: Boolean) {
+        viewModelScope.launch {
+            val updated = withContext(Dispatchers.IO) {
+                AutomationScheduler.toggleRoutine(getApplication(), id, enabled)
+            }
+            _uiState.update {
+                it.copy(
+                    automations = updated,
+                    statusBanner = if (enabled) "Scheduled automation enabled (read-only sandbox)" else "Scheduled automation paused"
+                )
             }
         }
     }

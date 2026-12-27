@@ -6,6 +6,7 @@ import com.localagent.app.core.evals.TracingRecorder
 import com.localagent.app.core.github.AppUpdater
 import com.localagent.app.core.github.GitHubClient
 import com.localagent.app.core.github.createGitHubTools
+import com.localagent.app.core.github.createLocalGitTools
 import com.localagent.app.core.graph.AgentGraphEngine
 import com.localagent.app.core.graph.ControlsNode
 import com.localagent.app.core.guardrails.HookEngine
@@ -37,8 +38,12 @@ class AppContainer(val context: Context) {
     private val githubPrefs = context.getSharedPreferences("local_agent_github", Context.MODE_PRIVATE)
     private val llmPrefs = context.getSharedPreferences("local_agent_llm_prefs", Context.MODE_PRIVATE)
     val workspaceDir = File(context.filesDir, "workspace").apply { mkdirs() }
+    val attachmentsDir = File(workspaceDir, ".harness/attachments").apply { mkdirs() }
+    val scratchDir = File(workspaceDir, ".harness/scratch").apply { mkdirs() }
     val modelsDir = File(context.filesDir, "models").apply { mkdirs() }
     val tracesDir = File(context.filesDir, "traces").apply { mkdirs() }
+    val dbFile: File
+        get() = context.getDatabasePath(dbHelper.databaseName ?: "local_agent.db")
 
     val checkpointStore: CheckpointStore = SqliteCheckpointStore(dbHelper)
     val ragStore: RagStore = SqliteRagStore(dbHelper)
@@ -188,9 +193,10 @@ class AppContainer(val context: Context) {
         registerAll(createTerminalTools(terminalManager))
         registerAll(createCodeExecutionTools(fileAccessManager))
         registerAll(createWebResearchTools(browserController, ragEngine))
-        registerAll(createBrowserTools(browserController))
+        registerAll(createBrowserTools(browserController, scratchDir))
         registerAll(createRagTools(ragEngine, fileAccessManager))
         registerAll(createGitHubTools(githubClient) { getGitHubDefaultRepo() })
+        registerAll(createLocalGitTools(workspaceDir))
         registerAll(createAndroidOperatorTools(context, fileAccessManager))
     }
 

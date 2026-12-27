@@ -4,6 +4,32 @@ All notable changes to **AI Assistant Local** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and uses [Semantic Versioning](https://semver.org/).
 
+## [1.4.8] - 2026-12-27
+
+### Added
+- **Multimodal Vision & Camera Input (`ImageAttachmentHelper.kt`, `OpenAiCompatibleClient.kt`, `AnthropicMessagesClient.kt`, `ChatScreen.kt`, `ChatComposerDock.kt`, `ChatSheetsAndDialogs.kt`):**
+  - Attach gallery photos or take live camera photos from the Chat `[+]` sheet; images are automatically downscaled (max 1280px) and JPEG-compressed on-device before base64 encoding.
+  - Cloud vision providers serialize native `image_url` (OpenAI-compatible) and `image` base64 source blocks (Anthropic Messages API), while local text-only GGUF models gracefully notify the user.
+- **Wave 3 Add-On Pack — Browser Web Clipper & Screenshot-to-Vision (`BrowserController.kt`, `BrowserScreen.kt`, `MainViewModel.kt`):**
+  - Added `browser_screenshot` agent tool plus 1-tap **Clip to RAG** and **Snap** (attaches current WebView screenshot directly to the Chat composer) controls in the built-in Browser toolbar.
+- **Upgraded Local RAG & Full-Text Chat Search (`LocalAgentDbHelper.kt` DB v4, `HybridRagEngine.kt`, `TokenBudgetManager.kt`, `FilesRagScreen.kt`, `LocalAgentApp.kt`):**
+  - Added Unicode-aware embeddings (`[^\p{L}\p{N}_]+` + CJK/non-Latin character bigrams), compact binary `embedding_blob` BLOB storage, in-memory RAG chunk cache invalidated on ingest/delete, real offline `FlateDecode` (`Inflater`) PDF stream extraction (`Tj`/`TJ`), and named **RAG Collections** (`@rag:<collection>` pinning, `rag_delete` tool, and collection filter chips).
+  - Added `chat_messages_fts` SQLite FTS4 full-text search across every message in sidebar chat search.
+- **Wave 3 Add-On Pack — Portable Backup & Restore (`.zip`) (`BackupManager.kt`, `ControlLabScreen.kt`):**
+  - Export and restore workspace `.harness/` files (memory, skills, personas, agents, hooks), non-secret metadata, and optional DB snapshot with path-traversal protection and explicit exclusion of raw API keys / Android Keystore secrets.
+- **Power Dev Tools — Multi-Hunk LCS Diff, Regex/Glob Search, Expanded GitHub & Local Git (`FileTools.kt`, `FileAccessManager.kt`, `GitHubClient.kt`, `GitHubTools.kt`):**
+  - Upgraded `UnifiedDiffGenerator` to true LCS multi-hunk unified diff generation, and upgraded `file_search` with `isRegex`, `glob`, `.gitignore` & binary-file skipping, `maxDepth`, `maxHits`, and surrounding `contextLines`.
+  - Added `github_get_issue_or_pr`, `github_get_pr_diff`, `github_search_code`, `github_add_comment`, `github_list_commits`, plus workspace-contained read-only `git_status`, `git_diff`, and `git_log` tools.
+- **Wave 3 Add-On Pack — Full MCP Streamable HTTP Compliance & Interactive Explorer (`McpClientManager.kt`, `ControlLabScreen.kt`):**
+  - Full MCP handshake (`initialize` with `protocolVersion = "2025-03-26"`, `capabilities`, `clientInfo` + `notifications/initialized`), `Mcp-Session-Id` propagation, non-text MCP content formatting (`image`/`resource`), `resources/list` discovery (`mcp_list_resources`, `mcp_read_resource`), 1-tap server presets, and interactive Tool/Resource testing in Lab.
+- **Wave 3 Add-On Pack — Scheduled Automations Lite (`AutomationWorker.kt`, `ControlLabScreen.kt`):**
+  - Added WorkManager-backed periodic background routines (`GITHUB_REPO_WATCH`, `RAG_WORKSPACE_REINDEX`, `WORKSPACE_DIGEST`) strictly enforced under `SANDBOXED` read-only guardrails with notification summaries.
+
+### Changed
+- **R8 Release Shrinking & CI/Supply-Chain Hardening (`app/build.gradle.kts`, `app/proguard-rules.pro`, `.github/workflows/release.yml`, `.github/workflows/ci.yml`, `scripts/setup-llama-cpp.ps1`):**
+  - Removed unused `navigation-compose` dependency, enabled R8 `isMinifyEnabled = true` and `isShrinkResources = true` for release builds with explicit keep rules for JNI, `kotlinx.serialization`, Rhino, and WorkManager.
+  - Pinned `ggml-org/llama.cpp` to verified commit SHA `a7309679fed956cbe27856a5e013835b8c658db5`, gated official tag releases on `KEYSTORE_BASE64`, and expanded CI to run `testDebugUnitTest`, `lintDebug`, `assembleRelease`, and native `HAVE_LLAMA_CPP=1` compile verification.
+
 ## [1.4.7] - 2026-12-27
 
 ### Added

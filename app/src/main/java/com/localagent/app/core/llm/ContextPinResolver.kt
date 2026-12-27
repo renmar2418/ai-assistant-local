@@ -164,10 +164,21 @@ class ContextPinResolver(
         }
     }
 
-    private fun resolveRagPin(docTitleOrQuery: String, userQuery: String, maxChars: Int): String {
-        val q = listOf(docTitleOrQuery, userQuery).filter { it.isNotBlank() }.joinToString(" ")
-        val hits = ragEngine.search(q.ifBlank { docTitleOrQuery }, topK = 5)
-        if (hits.isEmpty()) return "No matching RAG chunks found for '$docTitleOrQuery'."
+    private fun resolveRagPin(docTitleOrCollection: String, userQuery: String, maxChars: Int): String {
+        val trimmed = docTitleOrCollection.trim()
+        val collections = runCatching { ragEngine.listCollections() }.getOrDefault(emptyList())
+        val isCollection = trimmed.isNotEmpty() && collections.any { it.equals(trimmed, ignoreCase = true) }
+        val matchedCollection = if (isCollection) collections.first { it.equals(trimmed, ignoreCase = true) } else null
+        val q = if (matchedCollection != null) {
+            userQuery.ifBlank { matchedCollection }
+        } else {
+            listOf(trimmed, userQuery).filter { it.isNotBlank() }.joinToString(" ")
+        }
+        val hits = ragEngine.search(q.ifBlank { trimmed }, topK = 5, collection = matchedCollection)
+        if (hits.isEmpty()) {
+            return if (matchedCollection != null) "No matching RAG chunks found in collection '$matchedCollection'."
+            else "No matching RAG chunks found for '$docTitleOrCollection'."
+        }
         return hits.joinToString("\n\n") { h ->
             "[${h.docTitle} · score=${"%.2f".format(h.rrfScore)}]\n${h.content}"
         }.take(maxChars)
@@ -189,6 +200,7 @@ class ContextPinResolver(
 
     companion object {
         private val INLINE_URL_PIN_REGEX = Regex("@url:(https?://\\S+)", RegexOption.IGNORE_CASE)
+        private val INLINE_RAG_PIN_REGEX = Regex("@rag:([\\w.-]+)", RegexOption.IGNORE_CASE)
 
         fun extractInlineContextPins(
             rawPrompt: String,
@@ -201,6 +213,13 @@ class ContextPinResolver(
                 val u = m.groupValues[1].trimEnd('.', ',', ')')
                 pins.add(ComposerContextPin("url-$u", ContextPinType.URL, "@url:${u.removePrefix("https://").removePrefix("http://").take(26)}", u))
                 cleaned = cleaned.replace(m.value, "")
+            }
+            INLINE_RAG_PIN_REGEX.findAll(rawPrompt).forEach { m ->
+                val col = m.groupValues[1].trim()
+                if (col.isNotEmpty()) {
+                    pins.add(ComposerContextPin("rag-$col", ContextPinType.RAG_DOC, "@rag:$col", col))
+                    cleaned = cleaned.replace(m.value, "")
+                }
             }
             if (Regex("(?:^|\\s)@browser(?=\\s|$)", RegexOption.IGNORE_CASE).containsMatchIn(cleaned)) {
                 pins.add(ComposerContextPin("browser", ContextPinType.BROWSER, "@browser", "browser"))

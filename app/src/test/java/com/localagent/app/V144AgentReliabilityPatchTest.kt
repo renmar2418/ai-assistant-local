@@ -469,13 +469,14 @@ class V144AgentReliabilityPatchTest {
         okServer.start()
         failingServer.start()
         try {
-            // OK server responds with Streamable HTTP SSE-framed JSON-RPC
+            // OK server responds with Streamable HTTP SSE-framed JSON-RPC (initialize -> notifications/initialized -> tools/list)
             okServer.enqueue(
                 MockResponse()
                     .setResponseCode(200)
                     .setHeader("Content-Type", "text/event-stream")
                     .setBody("event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":\"1\",\"result\":{\"protocolVersion\":\"2025-03-26\"}}\n\n")
             )
+            okServer.enqueue(MockResponse().setResponseCode(202).setBody(""))
             okServer.enqueue(
                 MockResponse()
                     .setResponseCode(200)

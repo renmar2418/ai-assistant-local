@@ -47,6 +47,19 @@ interface CheckpointStore {
         )
     }
     fun deleteThread(threadId: String)
+    fun searchThreadIdsByContent(query: String, limit: Int = 50): Set<String> {
+        val q = query.trim().lowercase()
+        if (q.isEmpty()) return emptySet()
+        return listThreads()
+            .filter { cp ->
+                cp.state.userPrompt.lowercase().contains(q) ||
+                    cp.state.finalAnswer.orEmpty().lowercase().contains(q) ||
+                    cp.state.messages.any { it.content.lowercase().contains(q) }
+            }
+            .take(limit)
+            .map { it.threadId }
+            .toSet()
+    }
     fun getStorageHealthStats(): StorageHealthStats? = null
     fun pruneAndVacuum(): StorageHealthStats? = null
 }

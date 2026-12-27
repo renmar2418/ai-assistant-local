@@ -102,6 +102,8 @@ fun ToolsAndContextSheet(
     state: MainUiState,
     vm: MainViewModel,
     onAttachFile: () -> Unit,
+    onAttachPhoto: () -> Unit = {},
+    onTakePhoto: () -> Unit = {},
     onOpenOverlay: (InChatOverlayTool) -> Unit,
     onNavigateTab: (AppTab) -> Unit,
     onDismiss: () -> Unit
@@ -141,6 +143,30 @@ fun ToolsAndContextSheet(
                     FilledTonalButton(
                         onClick = {
                             onDismiss()
+                            onAttachPhoto()
+                        },
+                        shape = RoundedCornerShape(StudioRadii.md),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.PhotoLibrary, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(5.dp))
+                        Text("Photo", fontSize = 12.sp)
+                    }
+                    FilledTonalButton(
+                        onClick = {
+                            onDismiss()
+                            onTakePhoto()
+                        },
+                        shape = RoundedCornerShape(StudioRadii.md),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.PhotoCamera, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(5.dp))
+                        Text("Camera", fontSize = 12.sp)
+                    }
+                    FilledTonalButton(
+                        onClick = {
+                            onDismiss()
                             onAttachFile()
                         },
                         shape = RoundedCornerShape(StudioRadii.md),
@@ -148,8 +174,13 @@ fun ToolsAndContextSheet(
                     ) {
                         Icon(Icons.Default.AttachFile, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(5.dp))
-                        Text("Attach File", fontSize = 12.sp)
+                        Text("File", fontSize = 12.sp)
                     }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     OutlinedButton(
                         onClick = {
                             onDismiss()
@@ -168,7 +199,7 @@ fun ToolsAndContextSheet(
                             onNavigateTab(AppTab.LAB)
                         },
                         shape = RoundedCornerShape(StudioRadii.md),
-                        modifier = Modifier.weight(0.85f)
+                        modifier = Modifier.weight(1f)
                     ) {
                         Icon(Icons.Default.Science, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))

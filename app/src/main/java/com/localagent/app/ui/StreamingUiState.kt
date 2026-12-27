@@ -2,6 +2,7 @@ package com.localagent.app.ui
 
 import com.localagent.app.core.llm.ComposerContextPin
 import com.localagent.app.core.llm.SelectableModelTarget
+import com.localagent.app.core.model.MediaAttachment
 
 /**
  * Isolated hot-path streaming state (Wave 2 v1.4.7):
@@ -26,7 +27,7 @@ data class QuotedMessageRef(
 )
 
 /**
- * Hoisted composer draft state (Wave 2 v1.4.7):
+ * Hoisted composer draft state (Wave 2 v1.4.7 + Wave 3 Multimodal Attachments):
  * Survives tab switches (`Crossfade`) between Chat, Models, and Lab without discarding unsent text or chips.
  */
 data class ComposerDraftState(
@@ -34,5 +35,6 @@ data class ComposerDraftState(
     val skills: List<String> = emptyList(),
     val models: List<SelectableModelTarget> = emptyList(),
     val pins: List<ComposerContextPin> = emptyList(),
+    val attachments: List<MediaAttachment> = emptyList(),
     val quoted: QuotedMessageRef? = null
 )
