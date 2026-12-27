@@ -14,6 +14,7 @@ import com.localagent.app.core.mcp.LocalMcpServer
 import com.localagent.app.core.mcp.McpClientManager
 import com.localagent.app.core.model.LocalModelInfo
 import com.localagent.app.core.model.ModelProviderType
+import com.localagent.app.core.model.withoutSecrets
 import com.localagent.app.core.rag.HybridRagEngine
 import com.localagent.app.core.skills.CustomAgentRegistry
 import com.localagent.app.core.skills.SkillEngine
@@ -30,6 +31,7 @@ import java.util.UUID
  */
 class AppContainer(val context: Context) {
     private val dbHelper = LocalAgentDbHelper(context)
+    val secretStore = SecureSecretStore(context)
     private val githubPrefs = context.getSharedPreferences("local_agent_github", Context.MODE_PRIVATE)
     private val llmPrefs = context.getSharedPreferences("local_agent_llm_prefs", Context.MODE_PRIVATE)
     private val prefsJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
@@ -42,7 +44,11 @@ class AppContainer(val context: Context) {
     val notesTasksStore: NotesTasksStore = SqliteNotesTasksStore(dbHelper)
     val traceStore: TraceStore = SqliteTraceStore(dbHelper)
     val modelRegistryStore: ModelRegistryStore = SqliteModelRegistryStore(dbHelper)
-    val mcpServerConfigStore: McpServerConfigStore = SqliteMcpServerConfigStore(dbHelper)
+    val mcpServerConfigStore: McpServerConfigStore = SqliteMcpServerConfigStore(
+        dbHelper = dbHelper,
+        secretCodec = secretStore::encryptText,
+        secretDecoder = secretStore::decryptText
+    )
 
     val fileAccessManager = FileAccessManager(context, workspaceDir)
     val terminalManager = TerminalSessionManager(context, workspaceDir)
@@ -61,14 +67,17 @@ class AppContainer(val context: Context) {
     )
 
     fun getHfToken(): String? =
-        githubPrefs.getString("hf_token", null)?.takeIf { it.isNotBlank() }
+        secretStore.migrateLegacyPrefIfPresent(githubPrefs, "hf_token", SECRET_KEY_HF_TOKEN)
+            ?.takeIf { it.isNotBlank() }
 
     fun saveHfToken(token: String) {
-        if (token.isNotBlank()) githubPrefs.edit().putString("hf_token", token.trim()).apply()
+        githubPrefs.edit().remove("hf_token").apply()
+        if (token.isNotBlank()) secretStore.putSecret(SECRET_KEY_HF_TOKEN, token.trim())
     }
 
     fun clearHfToken() {
         githubPrefs.edit().remove("hf_token").apply()
+        secretStore.removeSecret(SECRET_KEY_HF_TOKEN)
     }
 
     fun getThemePreference(): com.localagent.app.ui.theme.ThemePreference {
@@ -85,17 +94,60 @@ class AppContainer(val context: Context) {
         githubPrefs.getString("default_repo", AppUpdater.DEFAULT_REPO)?.takeIf { it.isNotBlank() } ?: AppUpdater.DEFAULT_REPO
 
     fun getGitHubPat(): String? =
-        githubPrefs.getString("pat", null)?.takeIf { it.isNotBlank() }
+        secretStore.migrateLegacyPrefIfPresent(githubPrefs, "pat", SECRET_KEY_GITHUB_PAT)
+            ?.takeIf { it.isNotBlank() }
 
     fun saveGitHubConfig(defaultRepo: String, pat: String?) {
         val editor = githubPrefs.edit()
         editor.putString("default_repo", defaultRepo.trim().ifBlank { AppUpdater.DEFAULT_REPO })
-        if (pat != null && pat.isNotBlank()) editor.putString("pat", pat.trim())
+        editor.remove("pat")
         editor.apply()
+        if (pat != null && pat.isNotBlank()) {
+            secretStore.putSecret(SECRET_KEY_GITHUB_PAT, pat.trim())
+        }
     }
 
     fun clearGitHubPat() {
         githubPrefs.edit().remove("pat").apply()
+        secretStore.removeSecret(SECRET_KEY_GITHUB_PAT)
+    }
+
+    fun isHardwareKeystoreActive(): Boolean = secretStore.isHardwareKeystoreActive()
+
+    fun computeSnapshotsDiskBytes(): Long {
+        val dir = File(workspaceDir, ".harness/snapshots")
+        if (!dir.exists()) return 0L
+        return runCatching {
+            dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+        }.getOrDefault(0L)
+    }
+
+    fun resetAllSecrets() {
+        secretStore.resetAllSecrets()
+        githubPrefs.edit().remove("pat").remove("hf_token").apply()
+
+        // Scrub any cached/saved cloud profile API keys
+        val strippedProfiles = listSavedCloudProfiles().map { it.copy(apiKey = "") }
+        persistCloudProfilesList(strippedProfiles)
+
+        // Scrub active LlmConfig API key
+        val cleanedCfg = currentLlmConfig.withoutSecrets()
+        currentLlmConfig = cleanedCfg
+        runCatching {
+            llmPrefs.edit().putString("active_llm_config", prefsJson.encodeToString(cleanedCfg)).apply()
+        }
+
+        // Scrub MCP server auth headers encrypted under the previous keystore key
+        runCatching {
+            for (srv in mcpServerConfigStore.listServers()) {
+                if (srv.authHeader.isNotBlank()) {
+                    mcpServerConfigStore.upsertServer(srv.copy(authHeader = ""))
+                } else {
+                    // Rewrite even if decryption returned empty after keystore reset to purge stale ciphertext
+                    mcpServerConfigStore.upsertServer(srv.copy(authHeader = ""))
+                }
+            }
+        }
     }
 
     val githubClient = GitHubClient(tokenProvider = { getGitHubPat() })
@@ -140,7 +192,14 @@ class AppContainer(val context: Context) {
         val raw = llmPrefs.getString("active_llm_config", null)
         if (!raw.isNullOrBlank()) {
             runCatching { prefsJson.decodeFromString<LlmConfig>(raw) }.getOrNull()?.let { saved ->
-                return saved
+                if (saved.apiKey.isNotBlank()) {
+                    // Lossless migration from legacy plaintext SharedPreferences to Keystore
+                    secretStore.putSecret(SECRET_KEY_ACTIVE_LLM_API_KEY, saved.apiKey.trim())
+                    runCatching {
+                        llmPrefs.edit().putString("active_llm_config", prefsJson.encodeToString(saved.withoutSecrets())).apply()
+                    }
+                }
+                return hydrateLlmConfigSecrets(saved)
             }
         }
         return LlmConfig(
@@ -156,9 +215,44 @@ class AppContainer(val context: Context) {
 
     fun persistLlmConfig(config: LlmConfig) {
         currentLlmConfig = config
-        runCatching {
-            llmPrefs.edit().putString("active_llm_config", prefsJson.encodeToString(config)).apply()
+        if (config.apiKey.isNotBlank()) {
+            secretStore.putSecret(SECRET_KEY_ACTIVE_LLM_API_KEY, config.apiKey.trim())
+        } else {
+            secretStore.removeSecret(SECRET_KEY_ACTIVE_LLM_API_KEY)
         }
+        runCatching {
+            llmPrefs.edit().putString("active_llm_config", prefsJson.encodeToString(config.withoutSecrets())).apply()
+        }
+    }
+
+    fun hydrateLlmConfigSecrets(config: LlmConfig): LlmConfig {
+        if (config.apiKey.isNotBlank() || config.providerType != ModelProviderType.OPENAI_COMPATIBLE) {
+            return config
+        }
+        val profileKeyCandidates = listOf(config.activeCloudProfileId, config.activeCloudPresetId)
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .distinct()
+        for (id in profileKeyCandidates) {
+            val secret = secretStore.getSecret(cloudProfileSecretKey(id))
+            if (!secret.isNullOrBlank()) {
+                return config.copy(apiKey = secret)
+            }
+        }
+        val profiles = listSavedCloudProfiles()
+        val matchedProfile = profiles.firstOrNull { p ->
+            (config.activeCloudProfileId.isNotBlank() && p.effectiveId() == config.activeCloudProfileId) ||
+                (config.activeCloudPresetId.isNotBlank() && p.presetId == config.activeCloudPresetId && p.apiKey.isNotBlank()) ||
+                (config.baseUrl.isNotBlank() && OpenAiCompatibleClient.normalizeBaseUrl(p.baseUrl) == OpenAiCompatibleClient.normalizeBaseUrl(config.baseUrl) && p.apiKey.isNotBlank())
+        }
+        if (matchedProfile != null && matchedProfile.apiKey.isNotBlank()) {
+            return config.copy(apiKey = matchedProfile.apiKey)
+        }
+        val storedActive = secretStore.getSecret(SECRET_KEY_ACTIVE_LLM_API_KEY)
+        if (!storedActive.isNullOrBlank()) {
+            return config.copy(apiKey = storedActive)
+        }
+        return config
     }
 
     // --- Role-Based Multi-API Routing (Plan / Act / Subagent) ---
@@ -174,7 +268,7 @@ class AppContainer(val context: Context) {
         }
     }
 
-    // --- Multi-Key & Multi-Model Cloud Roster (100% backward-compatible migration) ---
+    // --- Multi-Key & Multi-Model Cloud Roster (100% backward-compatible Keystore migration) ---
     fun listSavedCloudProfiles(): List<SavedCloudProfile> {
         val raw = llmPrefs.getString("cloud_profiles", null)
         val savedList = if (!raw.isNullOrBlank()) {
@@ -182,15 +276,34 @@ class AppContainer(val context: Context) {
                 .getOrDefault(emptyList())
         } else emptyList()
 
+        var migratedLegacyPlaintext = false
         val normalizedSaved = savedList.map { p ->
             val preset = CloudProviderCatalog.byId(p.presetId)
             val effId = p.effectiveId()
+            val secretKey = cloudProfileSecretKey(effId)
+            val legacyPlain = p.apiKey.trim()
+            if (legacyPlain.isNotBlank()) {
+                if (secretStore.getSecret(secretKey).isNullOrBlank()) {
+                    secretStore.putSecret(secretKey, legacyPlain)
+                }
+                migratedLegacyPlaintext = true
+            }
+            val resolvedKey = secretStore.getSecret(secretKey)?.takeIf { it.isNotBlank() } ?: legacyPlain
             val pins = if (p.pinnedModels.isNotEmpty()) p.pinnedModels else preset?.suggestedModels.orEmpty()
             p.copy(
                 profileId = effId,
+                apiKey = resolvedKey,
                 accountLabel = p.accountLabel.ifBlank { preset?.shortName ?: p.displayName },
                 pinnedModels = (listOf(p.modelName) + pins).filter { it.isNotBlank() }.distinct()
             )
+        }
+        if (migratedLegacyPlaintext) {
+            // Immediately rewrite SharedPreferences with blank apiKey so raw keys never stay in plaintext
+            runCatching {
+                llmPrefs.edit()
+                    .putString("cloud_profiles", prefsJson.encodeToString(normalizedSaved.map { it.copy(apiKey = "") }))
+                    .apply()
+            }
         }
 
         val githubPat = getGitHubPat().orEmpty()
@@ -227,8 +340,23 @@ class AppContainer(val context: Context) {
     }
 
     private fun persistCloudProfilesList(profiles: List<SavedCloudProfile>) {
+        val stripped = profiles.map { p ->
+            val effId = p.effectiveId()
+            val cleanKey = p.apiKey.trim()
+            val secretKey = cloudProfileSecretKey(effId)
+            if (cleanKey.isNotBlank()) {
+                // Avoid copying GitHub PAT into cloud secret slot unless explicitly stored
+                val isInheritedGithubPat = p.presetId == "github" && cleanKey == getGitHubPat().orEmpty()
+                if (!isInheritedGithubPat) {
+                    secretStore.putSecret(secretKey, cleanKey)
+                }
+            } else {
+                secretStore.removeSecret(secretKey)
+            }
+            p.copy(profileId = effId, apiKey = "")
+        }
         runCatching {
-            llmPrefs.edit().putString("cloud_profiles", prefsJson.encodeToString(profiles)).apply()
+            llmPrefs.edit().putString("cloud_profiles", prefsJson.encodeToString(stripped)).apply()
         }
     }
 
@@ -329,6 +457,7 @@ class AppContainer(val context: Context) {
         val idx = all.indexOfFirst { it.effectiveId() == profileId }
         if (idx < 0) return
         val victim = all[idx]
+        secretStore.removeSecret(cloudProfileSecretKey(victim.effectiveId()))
         val samePresetCount = all.count { it.presetId == victim.presetId }
         if (samePresetCount > 1) {
             all.removeAt(idx)
@@ -622,7 +751,8 @@ class AppContainer(val context: Context) {
         workspaceDir = workspaceDir,
         fileAccessManager = fileAccessManager,
         hookEngine = hookEngine,
-        llmClientForConfigProvider = { cfg -> clientForConfig(cfg, allowFailover = true) }
+        llmClientForConfigProvider = { cfg -> clientForConfig(cfg, allowFailover = true) },
+        secretHydrator = ::hydrateLlmConfigSecrets
     )
     val multiAgentCoordinator = com.localagent.app.core.multiagent.MultiAgentCoordinator(
         graphEngine = graphEngine,
@@ -630,7 +760,8 @@ class AppContainer(val context: Context) {
         llmConfigProvider = { currentLlmConfig },
         selectableCloudTargetsProvider = { listSelectableModelTargets() },
         configResolver = { target, base -> resolveConfigForTarget(target, base) },
-        llmClientProvider = { activeLlmClient() }
+        llmClientProvider = { activeLlmClient() },
+        secretHydrator = ::hydrateLlmConfigSecrets
     )
     val tracingRecorder = TracingRecorder(traceStore)
     val evalSuite = EvalSuite(context.cacheDir)
@@ -662,5 +793,12 @@ class AppContainer(val context: Context) {
                 """.trimIndent()
             )
         }
+    }
+
+    companion object {
+        private const val SECRET_KEY_GITHUB_PAT = "github_pat"
+        private const val SECRET_KEY_HF_TOKEN = "hf_token"
+        private const val SECRET_KEY_ACTIVE_LLM_API_KEY = "active_llm_api_key"
+        private fun cloudProfileSecretKey(profileId: String): String = "cloud_api_key_$profileId"
     }
 }

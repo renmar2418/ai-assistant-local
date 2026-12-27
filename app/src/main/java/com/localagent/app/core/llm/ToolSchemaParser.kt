@@ -71,10 +71,11 @@ object ToolSchemaParser {
      * JSON object with one of the registered tool names (used on 1-shot grammar repair retries).
      */
     fun buildToolCallGbnfGrammar(toolNames: List<String>): String {
-        val namesRule = if (toolNames.isEmpty()) {
+        val cleanNames = toolNames.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        val namesRule = if (cleanNames.isEmpty()) {
             "string"
         } else {
-            toolNames.joinToString(" | ") { "\"\\\"$it\\\"\"" }
+            cleanNames.joinToString(" | ") { "\"\\\"${escapeGbnfJsonStringContent(it)}\\\"\"" }
         }
         return """
             root ::= "<tool_call>" ws "{" ws "\"name\"" ws ":" ws tool-name ws "," ws "\"arguments\"" ws ":" ws object ws "}" ws "</tool_call>"
@@ -87,6 +88,19 @@ object ToolSchemaParser {
             number ::= "-"? ( [0-9] | [1-9] [0-9]* ) ( "." [0-9]+ )? ( [eE] [+-]? [0-9]+ )?
             ws ::= [ \t\n\r]*
         """.trimIndent()
+    }
+
+    private fun escapeGbnfJsonStringContent(raw: String): String = buildString {
+        for (ch in raw) {
+            when (ch) {
+                '\\' -> append("\\\\\\\\")
+                '"' -> append("\\\\\\\"")
+                '\n' -> append("\\\\n")
+                '\r' -> append("\\\\r")
+                '\t' -> append("\\\\t")
+                else -> if (ch.code >= 0x20 && ch.code != 0x7F) append(ch)
+            }
+        }
     }
 
     fun buildOpenAiToolsJson(tools: List<ToolDefinition>): JsonArray = buildJsonArray {

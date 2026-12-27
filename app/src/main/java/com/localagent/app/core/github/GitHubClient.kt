@@ -5,20 +5,33 @@ import com.localagent.app.core.model.GitHubApkAsset
 import com.localagent.app.core.model.GitHubReleaseInfo
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.*
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.File
 import java.io.FileOutputStream
-import java.net.URLEncoder
 import java.util.Base64
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+
+internal sealed class CompanionSha256Lookup {
+    data class Found(val url: String) : CompanionSha256Lookup()
+    data object AbsentInRelease : CompanionSha256Lookup()
+    data object Unknown : CompanionSha256Lookup()
+}
+
+internal class GitHubHttpException(val statusCode: Int, message: String) : RuntimeException(message)
 
 /**
  * Lightweight GitHub REST API client powered by OkHttp.
@@ -37,12 +50,30 @@ class GitHubClient(
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
     private val base = apiBaseUrl.trimEnd('/')
 
-    private fun newRequest(url: String): Request.Builder {
+    private fun buildApiUrl(
+        pathSegments: List<String>,
+        queryParams: Map<String, String> = emptyMap()
+    ): HttpUrl {
+        val builder = base.toHttpUrl().newBuilder()
+        for (rawSeg in pathSegments) {
+            val seg = rawSeg.trim()
+            require(seg.isNotEmpty() && seg != "." && seg != "..") {
+                "Invalid GitHub URL segment: '$rawSeg'"
+            }
+            builder.addPathSegment(seg)
+        }
+        for ((k, v) in queryParams) {
+            builder.addQueryParameter(k, v)
+        }
+        return builder.build()
+    }
+
+    private fun newRequest(url: HttpUrl): Request.Builder {
         val builder = Request.Builder()
             .url(url)
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28")
-            .header("User-Agent", "AI-Assistant-Local-Android")
+            .header("User-Agent", USER_AGENT)
         val token = tokenProvider()?.trim()
         if (!token.isNullOrEmpty()) {
             builder.header("Authorization", "Bearer $token")
@@ -50,9 +81,24 @@ class GitHubClient(
         return builder
     }
 
+    private fun newAssetRequest(url: String, acceptHeader: String): Request.Builder {
+        val builder = Request.Builder()
+            .url(url)
+            .header("Accept", acceptHeader)
+            .header("User-Agent", USER_AGENT)
+        if (isGitHubAuthHost(url)) {
+            val token = tokenProvider()?.trim()
+            if (!token.isNullOrEmpty()) {
+                builder.header("Authorization", "Bearer $token")
+            }
+        }
+        return builder
+    }
+
     suspend fun getRepoInfo(owner: String, repo: String): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
-            val req = newRequest("$base/repos/$owner/$repo").get().build()
+            val url = buildApiUrl(listOf("repos", owner, repo))
+            val req = newRequest(url).get().build()
             httpClient.newCall(req).execute().use { resp ->
                 val body = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) error("GitHub HTTP ${resp.code}: ${body.take(240)}")
@@ -72,9 +118,19 @@ class GitHubClient(
     suspend fun readFile(owner: String, repo: String, path: String, ref: String? = null): Result<String> =
         withContext(Dispatchers.IO) {
             runCatching {
-                val cleanPath = path.trimStart('/')
-                val refQuery = if (!ref.isNullOrBlank()) "?ref=${URLEncoder.encode(ref, "UTF-8")}" else ""
-                val req = newRequest("$base/repos/$owner/$repo/contents/$cleanPath$refQuery").get().build()
+                val pathParts = path.trimStart('/').trimEnd('/')
+                    .split('/')
+                    .filter { it.isNotEmpty() }
+                val segments = buildList {
+                    add("repos")
+                    add(owner)
+                    add(repo)
+                    add("contents")
+                    addAll(pathParts)
+                }
+                val query = if (!ref.isNullOrBlank()) mapOf("ref" to ref.trim()) else emptyMap()
+                val url = buildApiUrl(segments, query)
+                val req = newRequest(url).get().build()
                 httpClient.newCall(req).execute().use { resp ->
                     val body = resp.body?.string().orEmpty()
                     if (!resp.isSuccessful) error("GitHub HTTP ${resp.code}: ${body.take(240)}")
@@ -102,9 +158,11 @@ class GitHubClient(
 
     suspend fun searchRepos(query: String, limit: Int = 8): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
-            val encoded = URLEncoder.encode(query.trim(), "UTF-8")
-            val req = newRequest("$base/search/repositories?q=$encoded&per_page=${limit.coerceIn(1, 20)}")
-                .get().build()
+            val url = buildApiUrl(
+                listOf("search", "repositories"),
+                mapOf("q" to query.trim(), "per_page" to limit.coerceIn(1, 20).toString())
+            )
+            val req = newRequest(url).get().build()
             httpClient.newCall(req).execute().use { resp ->
                 val body = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) error("GitHub HTTP ${resp.code}: ${body.take(240)}")
@@ -125,8 +183,11 @@ class GitHubClient(
         withContext(Dispatchers.IO) {
             runCatching {
                 val safeState = if (state in setOf("open", "closed", "all")) state else "open"
-                val req = newRequest("$base/repos/$owner/$repo/issues?state=$safeState&per_page=${limit.coerceIn(1, 30)}")
-                    .get().build()
+                val url = buildApiUrl(
+                    listOf("repos", owner, repo, "issues"),
+                    mapOf("state" to safeState, "per_page" to limit.coerceIn(1, 30).toString())
+                )
+                val req = newRequest(url).get().build()
                 httpClient.newCall(req).execute().use { resp ->
                     val body = resp.body?.string().orEmpty()
                     if (!resp.isSuccessful) error("GitHub HTTP ${resp.code}: ${body.take(240)}")
@@ -148,8 +209,11 @@ class GitHubClient(
         withContext(Dispatchers.IO) {
             runCatching {
                 val safeState = if (state in setOf("open", "closed", "all")) state else "open"
-                val req = newRequest("$base/repos/$owner/$repo/pulls?state=$safeState&per_page=${limit.coerceIn(1, 30)}")
-                    .get().build()
+                val url = buildApiUrl(
+                    listOf("repos", owner, repo, "pulls"),
+                    mapOf("state" to safeState, "per_page" to limit.coerceIn(1, 30).toString())
+                )
+                val req = newRequest(url).get().build()
                 httpClient.newCall(req).execute().use { resp ->
                     val body = resp.body?.string().orEmpty()
                     if (!resp.isSuccessful) error("GitHub HTTP ${resp.code}: ${body.take(240)}")
@@ -176,7 +240,8 @@ class GitHubClient(
                     put("title", title)
                     put("body", bodyText)
                 }.toString()
-                val req = newRequest("$base/repos/$owner/$repo/issues")
+                val url = buildApiUrl(listOf("repos", owner, repo, "issues"))
+                val req = newRequest(url)
                     .post(payload.toRequestBody(jsonMediaType))
                     .build()
                 httpClient.newCall(req).execute().use { resp ->
@@ -184,8 +249,8 @@ class GitHubClient(
                     if (!resp.isSuccessful) error("GitHub HTTP ${resp.code}: ${respBody.take(240)}")
                     val obj = json.parseToJsonElement(respBody).jsonObject
                     val num = obj["number"]?.jsonPrimitive?.intOrNull ?: 0
-                    val url = obj["html_url"]?.jsonPrimitive?.contentOrNull.orEmpty()
-                    "Created issue #$num: $title ($url)"
+                    val htmlUrl = obj["html_url"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                    "Created issue #$num: $title ($htmlUrl)"
                 }
             }
         }
@@ -193,7 +258,8 @@ class GitHubClient(
     suspend fun getLatestRelease(owner: String, repo: String): Result<GitHubReleaseInfo> =
         withContext(Dispatchers.IO) {
             runCatching {
-                val req = newRequest("$base/repos/$owner/$repo/releases/latest").get().build()
+                val url = buildApiUrl(listOf("repos", owner, repo, "releases", "latest"))
+                val req = newRequest(url).get().build()
                 httpClient.newCall(req).execute().use { resp ->
                     val body = resp.body?.string().orEmpty()
                     if (!resp.isSuccessful) error("GitHub release check HTTP ${resp.code}: ${body.take(200)}")
@@ -202,13 +268,45 @@ class GitHubClient(
             }
         }
 
+    /**
+     * Downloads a small UTF-8 text release asset (such as a `.sha256` checksum file).
+     * Never sends the GitHub PAT to hosts other than `api.github.com` or `github.com`.
+     */
+    suspend fun downloadTextAsset(url: String, maxBytes: Int = 16 * 1024): Result<String> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val req = newAssetRequest(url, "text/plain, application/octet-stream").get().build()
+                httpClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        throw GitHubHttpException(resp.code, "Checksum download HTTP ${resp.code}")
+                    }
+                    val body = resp.body ?: error("Empty checksum asset response")
+                    val bytes = body.byteStream().use { input ->
+                        val out = java.io.ByteArrayOutputStream()
+                        val buf = ByteArray(4096)
+                        var total = 0
+                        while (total < maxBytes) {
+                            val read = input.read(buf, 0, minOf(buf.size, maxBytes - total))
+                            if (read == -1) break
+                            out.write(buf, 0, read)
+                            total += read
+                        }
+                        out.toByteArray()
+                    }
+                    String(bytes, Charsets.UTF_8)
+                }
+            }
+        }
+
     fun downloadApk(url: String, destFile: File, releaseId: String): Flow<DownloadProgress> = flow {
         destFile.parentFile?.mkdirs()
         emit(DownloadProgress(releaseId, destFile.name, 0L, 0L, isRunning = true))
+        var completed = false
         try {
-            val req = newRequest(url).header("Accept", "application/octet-stream").get().build()
+            val req = newAssetRequest(url, "application/octet-stream").get().build()
             httpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) {
+                    deletePartialFile(destFile)
                     emit(DownloadProgress(releaseId, destFile.name, 0L, 0L, isRunning = false, error = "HTTP ${resp.code}"))
                     return@flow
                 }
@@ -220,6 +318,7 @@ class GitHubClient(
                         var downloaded = 0L
                         var lastEmit = 0L
                         while (true) {
+                            currentCoroutineContext().ensureActive()
                             val read = input.read(buf)
                             if (read == -1) break
                             out.write(buf, 0, read)
@@ -230,31 +329,92 @@ class GitHubClient(
                                 emit(DownloadProgress(releaseId, destFile.name, downloaded, total, isRunning = true))
                             }
                         }
+                        out.flush()
+                        completed = true
                         emit(DownloadProgress(releaseId, destFile.name, downloaded, downloaded, isRunning = false, isComplete = true))
                     }
                 }
             }
         } catch (ce: CancellationException) {
+            if (!completed) deletePartialFile(destFile)
             throw ce
         } catch (t: Throwable) {
+            if (!completed) deletePartialFile(destFile)
             emit(DownloadProgress(releaseId, destFile.name, 0L, 0L, isRunning = false, error = t.message ?: "APK download failed"))
         }
     }.flowOn(Dispatchers.IO)
 
+    private fun deletePartialFile(file: File) {
+        runCatching {
+            if (file.exists()) file.delete()
+        }
+    }
+
     companion object {
+        private const val USER_AGENT = "AI-Assistant-Local-Android"
         private val parseJson = Json { ignoreUnknownKeys = true }
+
+        // Maps APK download URL -> CompanionSha256Lookup for releases parsed via parseLatestReleaseJson.
+        private val companionSha256ByApkUrl = ConcurrentHashMap<String, CompanionSha256Lookup>()
+
+        /**
+         * Returns true ONLY for official GitHub hosts where sending the GitHub PAT is safe.
+         */
+        fun isGitHubAuthHost(url: String): Boolean {
+            val host = url.toHttpUrlOrNull()?.host?.lowercase() ?: return false
+            return host == "api.github.com" || host == "github.com"
+        }
+
+        internal fun lookupCompanionSha256(apkDownloadUrl: String): CompanionSha256Lookup =
+            companionSha256ByApkUrl[apkDownloadUrl] ?: CompanionSha256Lookup.Unknown
 
         fun parseLatestReleaseJson(rawJson: String): GitHubReleaseInfo {
             val obj = parseJson.parseToJsonElement(rawJson).jsonObject
             val assets = obj["assets"]?.jsonArray.orEmpty()
-            val apkAssets = assets.mapNotNull { elem ->
+            val apkAssets = mutableListOf<GitHubApkAsset>()
+            val checksumAssets = mutableMapOf<String, String>() // lowercase name -> downloadUrl
+
+            for (elem in assets) {
                 val o = elem.jsonObject
-                val name = o["name"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
-                if (!name.endsWith(".apk", ignoreCase = true)) return@mapNotNull null
-                val url = o["browser_download_url"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+                val name = o["name"]?.jsonPrimitive?.contentOrNull ?: continue
+                val url = o["browser_download_url"]?.jsonPrimitive?.contentOrNull ?: continue
                 val size = o["size"]?.jsonPrimitive?.longOrNull ?: 0L
-                GitHubApkAsset(name = name, downloadUrl = url, sizeBytes = size)
+                val lower = name.lowercase()
+                when {
+                    lower.endsWith(".apk") -> {
+                        apkAssets.add(GitHubApkAsset(name = name, downloadUrl = url, sizeBytes = size))
+                    }
+                    lower.endsWith(".sha256") ||
+                        lower == "sha256sums" ||
+                        lower == "sha256sums.txt" ||
+                        lower == "checksums.txt" ||
+                        lower == "checksums.sha256" -> {
+                        checksumAssets[lower] = url
+                    }
+                }
             }
+
+            if (companionSha256ByApkUrl.size > 128) {
+                companionSha256ByApkUrl.clear()
+            }
+            val manifestChecksumUrl = checksumAssets["sha256sums"]
+                ?: checksumAssets["sha256sums.txt"]
+                ?: checksumAssets["checksums.sha256"]
+                ?: checksumAssets["checksums.txt"]
+
+            for (apk in apkAssets) {
+                val exactCompanion = checksumAssets["${apk.name.lowercase()}.sha256"]
+                val singleFallback = if (apkAssets.size == 1 && checksumAssets.size == 1) {
+                    checksumAssets.values.firstOrNull()
+                } else null
+                val resolvedUrl = exactCompanion ?: manifestChecksumUrl ?: singleFallback
+                companionSha256ByApkUrl[apk.downloadUrl] = if (resolvedUrl != null) {
+                    CompanionSha256Lookup.Found(resolvedUrl)
+                } else {
+                    CompanionSha256Lookup.AbsentInRelease
+                }
+            }
+
             val preferred = AppUpdater.selectBestApkAsset(apkAssets, listOf("arm64-v8a"))
                 ?: apkAssets.firstOrNull()
 

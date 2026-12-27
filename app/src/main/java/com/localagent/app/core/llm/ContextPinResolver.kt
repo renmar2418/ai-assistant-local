@@ -92,7 +92,9 @@ class ContextPinResolver(
         val dir = if (path.isBlank() || path == "." || path == "/") {
             workspaceDir
         } else {
-            fileAccessManager.resolveLocalFile(path, policy.allFilesAccessEnabled).getOrNull() ?: File(workspaceDir, path)
+            fileAccessManager.resolveLocalFile(path, policy.allFilesAccessEnabled).getOrElse { err ->
+                return "Access denied for folder '$path': ${err.message ?: "outside authorized workspace"}"
+            }
         }
         if (!dir.exists() || !dir.isDirectory) return "Folder not found: $path"
         val entries = dir.listFiles()

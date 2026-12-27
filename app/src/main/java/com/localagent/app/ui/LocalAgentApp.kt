@@ -57,6 +57,7 @@ fun LocalAgentApp(vm: MainViewModel = viewModel()) {
     var renameTargetThreadId by remember { mutableStateOf<String?>(null) }
     var renameInputText by remember { mutableStateOf("") }
     var showChatTopMenu by remember { mutableStateOf(false) }
+    var openFileSnapshotsToken by remember { mutableIntStateOf(0) }
 
     LaunchedEffect(state.statusBanner) {
         state.statusBanner?.let { msg ->
@@ -476,6 +477,14 @@ fun LocalAgentApp(vm: MainViewModel = viewModel()) {
                                     ) {
                                         if (state.messages.any { it.role == ChatRole.USER }) {
                                             DropdownMenuItem(
+                                                text = { Text("File Snapshots (${state.threadSnapshots.size})", fontSize = 13.sp) },
+                                                leadingIcon = { Icon(Icons.Default.History, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                                                onClick = {
+                                                    showChatTopMenu = false
+                                                    openFileSnapshotsToken++
+                                                }
+                                            )
+                                            DropdownMenuItem(
                                                 text = { Text("Undo Last Turn", fontSize = 13.sp) },
                                                 leadingIcon = { Icon(Icons.AutoMirrored.Filled.Undo, contentDescription = null, modifier = Modifier.size(16.dp)) },
                                                 onClick = {
@@ -560,7 +569,12 @@ fun LocalAgentApp(vm: MainViewModel = viewModel()) {
                     modifier = Modifier.fillMaxSize().padding(padding)
                 ) { tab ->
                     when (tab) {
-                        AppTab.CHAT -> ChatScreen(state, vm, onNavigateTab = { activeTab = it })
+                        AppTab.CHAT -> ChatScreen(
+                            state = state,
+                            vm = vm,
+                            onNavigateTab = { activeTab = it },
+                            openFileSnapshotsToken = openFileSnapshotsToken
+                        )
                         AppTab.MODELS -> ModelsScreen(state, vm)
                         AppTab.LAB -> ControlLabScreen(state, vm)
                     }

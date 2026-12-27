@@ -31,6 +31,8 @@ class AnthropicMessagesClient(
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(120, TimeUnit.SECONDS)
+        .writeTimeout(30, TimeUnit.SECONDS)
+        .callTimeout(180, TimeUnit.SECONDS)
         .build()
 ) : LlmClient {
     override val providerType: ModelProviderType = ModelProviderType.OPENAI_COMPATIBLE
@@ -40,9 +42,15 @@ class AnthropicMessagesClient(
     private fun buildRequestBody(request: LlmRequest, stream: Boolean): String {
         val cfg = request.config
         val compacted = TokenBudgetManager.compactMessages(request.messages, cfg.contextLength)
-        val systemText = compacted
+        val baseSystemText = compacted
             .filter { it.role == ChatRole.SYSTEM && it.content.isNotBlank() }
             .joinToString("\n\n") { it.content }
+        val systemText = if (request.requireJson && request.tools.isEmpty()) {
+            val jsonDirective = "Output ONLY a single valid JSON object matching the user's request, with no markdown fences, preamble, or trailing commentary."
+            if (baseSystemText.isBlank()) jsonDirective else "$baseSystemText\n\n$jsonDirective"
+        } else {
+            baseSystemText
+        }
 
         // Build strictly alternating user/assistant messages, merging consecutive same-role entries
         data class AnthMsg(val role: String, val blocks: MutableList<JsonObject>)
@@ -129,8 +137,25 @@ class AnthropicMessagesClient(
             if (request.tools.isNotEmpty()) {
                 putJsonArray("tools") {
                     for (tool in request.tools) {
-                        val schemaElem = runCatching { json.parseToJsonElement(tool.parametersSchemaJson) }
-                            .getOrElse { buildJsonObject { put("type", "object"); putJsonObject("properties") {} } }
+                        val parsedObj = runCatching { json.parseToJsonElement(tool.parametersSchemaJson).jsonObject }.getOrNull()
+                        val schemaElem = if (parsedObj != null) {
+                            if (parsedObj["type"]?.jsonPrimitive?.contentOrNull == "object") {
+                                parsedObj
+                            } else {
+                                buildJsonObject {
+                                    put("type", "object")
+                                    for ((k, v) in parsedObj) {
+                                        if (k != "type") put(k, v)
+                                    }
+                                    if ("properties" !in parsedObj) putJsonObject("properties") {}
+                                }
+                            }
+                        } else {
+                            buildJsonObject {
+                                put("type", "object")
+                                putJsonObject("properties") {}
+                            }
+                        }
                         addJsonObject {
                             put("name", tool.name)
                             put("description", tool.description)
@@ -153,6 +178,7 @@ class AnthropicMessagesClient(
     }
 
     private fun buildHttpRequest(endpoint: String, apiKey: String, body: String, acceptSse: Boolean): Request {
+        OpenAiCompatibleClient.validateAuthTransportSecurity(endpoint, apiKey)
         val b = Request.Builder()
             .url(endpoint)
             .header("x-api-key", apiKey.trim())
@@ -246,11 +272,9 @@ class AnthropicMessagesClient(
                                 if (bType == "tool_use") {
                                     val id = block?.get("id")?.jsonPrimitive?.contentOrNull ?: "tc-${UUID.randomUUID().toString().take(8)}"
                                     val name = block?.get("name")?.jsonPrimitive?.contentOrNull.orEmpty()
-                                    val acc = ToolUseAccum(id = id, name = name)
                                     val initInput = block?.get("input")?.jsonObject
-                                    if (initInput != null && initInput.isNotEmpty()) {
-                                        acc.args.append(initInput.toString())
-                                    }
+                                    val initJson = if (initInput != null && initInput.isNotEmpty()) initInput.toString() else null
+                                    val acc = ToolUseAccum(id = id, name = name, initInputJson = initJson)
                                     toolAccum[idx] = acc
                                     if (name.isNotBlank()) send(LlmStreamChunk(toolCallDraftName = name))
                                 }
@@ -276,7 +300,10 @@ class AnthropicMessagesClient(
                                     "input_json_delta" -> {
                                         val partial = delta["partial_json"]?.jsonPrimitive?.contentOrNull.orEmpty()
                                         if (partial.isNotEmpty()) {
-                                            toolAccum[idx]?.args?.append(partial)
+                                            toolAccum[idx]?.let { acc ->
+                                                acc.hasReceivedDeltas = true
+                                                acc.deltaArgs.append(partial)
+                                            }
                                         }
                                     }
                                 }
@@ -292,7 +319,7 @@ class AnthropicMessagesClient(
 
                     val calls = toolAccum.values.mapNotNull { acc ->
                         if (acc.name.isBlank()) return@mapNotNull null
-                        val rawArgs = acc.args.toString().ifBlank { "{}" }
+                        val rawArgs = acc.resolvedRawArgs()
                         val cleanArgs = runCatching { json.parseToJsonElement(rawArgs); rawArgs }
                             .getOrElse { ToolSchemaParser.repairMalformedJson(rawArgs) }
                         ToolCallRequest(
@@ -387,8 +414,20 @@ class AnthropicMessagesClient(
         return "Anthropic endpoint HTTP $code$retryNote ($endpoint): ${rawBody.take(300)}"
     }
 
-    private class ToolUseAccum(val id: String, val name: String) {
-        val args = StringBuilder()
+    private class ToolUseAccum(
+        val id: String,
+        val name: String,
+        val initInputJson: String? = null
+    ) {
+        val deltaArgs = StringBuilder()
+        var hasReceivedDeltas: Boolean = false
+
+        fun resolvedRawArgs(): String =
+            if (hasReceivedDeltas) {
+                deltaArgs.toString().ifBlank { "{}" }
+            } else {
+                initInputJson?.takeIf { it.isNotBlank() } ?: "{}"
+            }
     }
 
     companion object {

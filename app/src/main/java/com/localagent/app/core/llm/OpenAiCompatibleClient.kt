@@ -34,6 +34,8 @@ class OpenAiCompatibleClient(
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(120, TimeUnit.SECONDS)
+        .writeTimeout(30, TimeUnit.SECONDS)
+        .callTimeout(180, TimeUnit.SECONDS)
         .build()
 ) : LlmClient {
     override val providerType: ModelProviderType = ModelProviderType.OPENAI_COMPATIBLE
@@ -256,7 +258,8 @@ class OpenAiCompatibleClient(
                         val trimmed = line!!.trim()
                         if (!trimmed.startsWith("data:")) continue
                         val payload = trimmed.removePrefix("data:").trim()
-                        if (payload == "[DONE]" || payload.isEmpty()) break
+                        if (payload.isEmpty()) continue
+                        if (payload == "[DONE]") break
 
                         val root = runCatching { json.parseToJsonElement(payload).jsonObject }.getOrNull() ?: continue
                         root["error"]?.let { errElem ->
@@ -298,10 +301,11 @@ class OpenAiCompatibleClient(
                             val fn = tcObj["function"]?.jsonObject
                             val namePiece = fn?.get("name")?.jsonPrimitive?.contentOrNull
                             if (!namePiece.isNullOrEmpty()) {
-                                val wasEmpty = acc.name.isEmpty()
                                 acc.name.append(namePiece)
-                                if (wasEmpty) {
-                                    send(LlmStreamChunk(toolCallDraftName = acc.name.toString()))
+                                val currentName = acc.name.toString().trim()
+                                if (currentName.isNotEmpty() && currentName != acc.lastEmittedName) {
+                                    acc.lastEmittedName = currentName
+                                    send(LlmStreamChunk(toolCallDraftName = currentName))
                                 }
                             }
                             fn?.get("arguments")?.jsonPrimitive?.contentOrNull?.let { acc.args.append(it) }
@@ -403,7 +407,9 @@ class OpenAiCompatibleClient(
         val message = choice["message"]?.jsonObject
             ?: throw IllegalStateException("Missing message in LLM response")
         val rawContent = message["content"]?.jsonPrimitive?.contentOrNull.orEmpty()
-        val apiReasoning = message["reasoning_content"]?.jsonPrimitive?.contentOrNull.orEmpty()
+        val apiReasoning = message["reasoning_content"]?.jsonPrimitive?.contentOrNull
+            ?: message["reasoning"]?.jsonPrimitive?.contentOrNull
+            ?: ""
 
         val parsedCalls = mutableListOf<ToolCallRequest>()
         message["tool_calls"]?.jsonArray?.forEach { elem ->
@@ -444,6 +450,7 @@ class OpenAiCompatibleClient(
 
     private fun applyCommonHeaders(builder: Request.Builder, baseUrl: String, apiKey: String) {
         if (apiKey.isNotBlank()) {
+            validateAuthTransportSecurity(baseUrl, apiKey)
             builder.header("Authorization", "Bearer ${apiKey.trim()}")
         }
         if (baseUrl.contains("openrouter.ai", ignoreCase = true)) {
@@ -462,6 +469,7 @@ class OpenAiCompatibleClient(
             val endpoint = "$normalized/models"
             val reqBuilder = Request.Builder().url(endpoint).get()
             if (AnthropicMessagesClient.isAnthropicTarget(normalized, apiKey)) {
+                validateAuthTransportSecurity(normalized, apiKey)
                 reqBuilder.header("x-api-key", apiKey.trim())
                 reqBuilder.header("anthropic-version", AnthropicMessagesClient.ANTHROPIC_VERSION)
             } else {
@@ -529,10 +537,47 @@ class OpenAiCompatibleClient(
     private class ToolCallAccumulator {
         var id: String = ""
         val name = StringBuilder()
+        var lastEmittedName: String = ""
         val args = StringBuilder()
     }
 
     companion object {
+        fun isAllowedPlaintextHttpHost(url: String): Boolean {
+            val uri = runCatching { java.net.URI(url.trim()) }.getOrNull() ?: return false
+            val scheme = uri.scheme?.lowercase().orEmpty()
+            if (scheme == "https") return true
+            if (scheme != "http") return false
+            val host = uri.host?.trim()?.lowercase()?.removePrefix("[")?.removeSuffix("]").orEmpty()
+            if (host.isEmpty()) return false
+            if (host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "0.0.0.0" || host == "10.0.2.2") {
+                return true
+            }
+            if (host.endsWith(".local") || host.endsWith(".lan")) return true
+            val parts = host.split('.')
+            if (parts.size == 4) {
+                val octets = parts.map { it.toIntOrNull() }
+                if (octets.all { it != null && it in 0..255 }) {
+                    val a = octets[0]!!
+                    val b = octets[1]!!
+                    if (a == 10 || a == 127) return true
+                    if (a == 192 && b == 168) return true
+                    if (a == 172 && b in 16..31) return true
+                }
+            }
+            return false
+        }
+
+        fun validateAuthTransportSecurity(baseUrl: String, apiKey: String) {
+            if (apiKey.isBlank()) return
+            val trimmed = baseUrl.trim()
+            if (trimmed.isEmpty()) return
+            if (!isAllowedPlaintextHttpHost(trimmed)) {
+                val host = runCatching { java.net.URI(trimmed).host }.getOrNull() ?: trimmed
+                throw IllegalArgumentException(
+                    "Refusing to send API key over insecure plaintext HTTP to non-LAN host '$host'. Use https:// instead."
+                )
+            }
+        }
         fun isToolUnsupportedBody(body: String): Boolean {
             val lower = body.lowercase()
             return lower.contains("tool use") ||

@@ -9,10 +9,12 @@ import android.provider.Settings
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.localagent.app.core.evals.EvalReport
+import com.localagent.app.core.guardrails.GuardrailsEngine
 import com.localagent.app.core.llm.CloudProviderCatalog
 import com.localagent.app.core.llm.ComposerContextPin
 import com.localagent.app.core.llm.ContextPinResolver
 import com.localagent.app.core.llm.CpuTopology
+import com.localagent.app.core.llm.GgufRamEstimate
 import com.localagent.app.core.llm.LlamaCppBridge
 import com.localagent.app.core.llm.LlmConfig
 import com.localagent.app.core.llm.LlmRequest
@@ -27,9 +29,11 @@ import com.localagent.app.core.rag.RagSearchHit
 import com.localagent.app.core.runtime.AgentRuntimeService
 import com.localagent.app.core.skills.CustomAgentSpec
 import com.localagent.app.core.skills.HarnessSkill
+import com.localagent.app.core.storage.StorageHealthStats
 import com.localagent.app.core.tools.SafFolderGrant
 import com.localagent.app.core.tools.UnifiedFileEntry
 import com.localagent.app.ui.theme.ThemePreference
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -121,6 +125,17 @@ data class MainUiState(
     val updateAvailable: Boolean = false,
     val checkingUpdate: Boolean = false,
     val updateDownloadProgress: DownloadProgress? = null,
+    // Wave 1 Add-On Pack 1: Security & Storage Health
+    val storageHealth: StorageHealthStats? = null,
+    val snapshotDiskBytes: Long = 0L,
+    val securityAuditEvents: List<SecurityAuditEvent> = emptyList(),
+    val keystoreHardwareBacked: Boolean = false,
+    // Wave 1 Add-On Pack 2: Smart GGUF RAM Estimator & Quick Benchmark
+    val localBenchmarkResult: LlamaCppBridge.LocalBenchmarkResult? = null,
+    val isBenchmarkingLocal: Boolean = false,
+    val lowMemoryNotice: String? = null,
+    // Wave 1 Add-On Pack 3: Granular File Rollback Inspector
+    val threadSnapshots: List<FileRollbackSnapshot> = emptyList(),
     val statusBanner: String? = null
 )
 
@@ -150,6 +165,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update { it.copy(statusBanner = msg) }
         }
         refreshAllState()
+        refreshSecurityStorageHealth()
         viewModelScope.launch {
             val tools = container.mcpClientManager.refreshAndRegisterAll()
             _uiState.update {
@@ -159,6 +175,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
         }
+    }
+
+    override fun onCleared() {
+        AgentRuntimeService.onStopRequested = null
+        container.onFailoverNotice = null
+        super.onCleared()
     }
 
     fun refreshAllState() {
@@ -212,9 +234,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 .thenByDescending { it.updatedAtMs }
                         )
                         .take(50)
-                }
+                },
+                securityAuditEvents = GuardrailsEngine.recentSecurityEvents(limit = 50),
+                threadSnapshots = container.graphEngine.listThreadSnapshots(it.threadId)
             )
         }
+        refreshSecurityStorageHealth()
     }
 
     // --- Chatbox Permission Controls ---
@@ -306,6 +331,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 toolActivity = emptyList(),
                 guardrailWarnings = emptyList(),
                 multiAgentStatus = emptyMap(),
+                threadSnapshots = emptyList(),
                 isRunning = false,
                 activeNodeLabel = "IDLE"
             )
@@ -314,15 +340,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun openThread(record: CheckpointRecord) {
         runJob?.cancel()
-        val st = record.state
+        val hydrated = container.checkpointStore.getLatestCheckpoint(record.threadId) ?: record
+        val st = hydrated.state
         _uiState.update {
             it.copy(
-                threadId = record.threadId,
+                threadId = hydrated.threadId,
                 messages = st.messages.filter { m -> m.role != ChatRole.SYSTEM },
                 currentPlan = st.plan,
                 pendingApproval = st.pendingApproval,
                 pendingQuestion = st.pendingQuestion,
                 guardrailWarnings = st.guardrailWarnings,
+                threadSnapshots = st.fileSnapshots.sortedByDescending { snap -> snap.timestampMs },
                 streamingText = "",
                 streamingThinking = "",
                 draftingToolName = null,
@@ -614,6 +642,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
             )
             refreshAllState()
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (t: Throwable) {
             AgentRuntimeService.finish(getApplication())
             _uiState.update {
@@ -653,6 +683,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 durationMs = ms,
                 isError = false
             )
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (err: Throwable) {
             val ms = (System.currentTimeMillis() - start).coerceAtLeast(1L)
             if (com.localagent.app.core.llm.FailoverLlmClient.isRateLimitError(err)) {
@@ -671,10 +703,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun selectComparisonVariant(messageId: String, variantIndex: Int) {
+        var persistedMessages: List<ChatMessage>? = null
+        var chosenContent: String? = null
+        var tid = ""
         _uiState.update { state ->
+            tid = state.threadId
             val updated = state.messages.map { m ->
                 if (m.id == messageId && variantIndex in m.modelVariants.indices) {
                     val chosen = m.modelVariants[variantIndex]
+                    chosenContent = chosen.content
                     m.copy(
                         selectedVariantIndex = variantIndex,
                         content = chosen.content,
@@ -685,10 +722,37 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 } else m
             }
+            persistedMessages = updated
             state.copy(
                 messages = updated,
                 statusBanner = "Kept answer from ${updated.firstOrNull { it.id == messageId }?.modelLabel.orEmpty()}"
             )
+        }
+        val toSave = persistedMessages
+        if (tid.isNotBlank() && toSave != null) {
+            viewModelScope.launch(Dispatchers.IO) {
+                val latest = container.checkpointStore.getLatestCheckpoint(tid)
+                if (latest != null) {
+                    val mergedMessages = latest.state.messages.map { existing ->
+                        toSave.firstOrNull { it.id == existing.id } ?: existing
+                    }
+                    val nextState = latest.state.copy(
+                        messages = mergedMessages,
+                        finalAnswer = chosenContent ?: latest.state.finalAnswer,
+                        activeLlmConfigOverride = latest.state.activeLlmConfigOverride?.withoutSecrets(),
+                        updatedAtMs = System.currentTimeMillis()
+                    )
+                    container.checkpointStore.saveCheckpoint(
+                        CheckpointRecord(
+                            threadId = tid,
+                            checkpointId = "cp-${UUID.randomUUID().toString().take(10)}",
+                            parentCheckpointId = latest.checkpointId,
+                            state = nextState,
+                            status = latest.status
+                        )
+                    )
+                }
+            }
         }
     }
 
@@ -748,6 +812,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val restoredNote = if (result.restoredFiles.isNotEmpty()) {
             " · Restored ${result.restoredFiles.size} file(s): ${result.restoredFiles.joinToString(", ")}"
         } else ""
+        val warningNote = if (result.warnings.isNotEmpty()) {
+            " · Warning: ${result.warnings.joinToString("; ")}"
+        } else ""
         _uiState.update {
             it.copy(
                 messages = result.newState.messages.filter { m -> m.role != ChatRole.SYSTEM },
@@ -758,7 +825,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 streamingThinking = "",
                 draftingToolName = null,
                 activeNodeLabel = "READY",
-                statusBanner = "Rewound conversation$restoredNote"
+                statusBanner = "Rewound conversation$restoredNote$warningNote"
             )
         }
         refreshAllState()
@@ -986,21 +1053,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun resumeThread(record: CheckpointRecord) {
-        val st = record.state
+        val hydrated = container.checkpointStore.getLatestCheckpoint(record.threadId) ?: record
+        val st = hydrated.state
         _uiState.update {
             it.copy(
-                threadId = record.threadId,
+                threadId = hydrated.threadId,
                 messages = st.messages.filter { m -> m.role != ChatRole.SYSTEM },
                 currentPlan = st.plan,
                 pendingApproval = st.pendingApproval,
                 pendingQuestion = st.pendingQuestion,
                 guardrailWarnings = st.guardrailWarnings,
+                threadSnapshots = st.fileSnapshots.sortedByDescending { snap -> snap.timestampMs },
                 statusBanner = "Restored checkpoint (${st.status.name})"
             )
         }
         if (st.status == GraphRunStatus.RUNNING) {
             runJob = viewModelScope.launch {
-                collectGraphEvents(container.graphEngine.resumeRun(record.threadId, null, st.policy.ownerActorId))
+                collectGraphEvents(container.graphEngine.resumeRun(hydrated.threadId, null, st.policy.ownerActorId))
             }
         }
     }
@@ -1123,6 +1192,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (t: Throwable) {
             AgentRuntimeService.finish(getApplication())
             _uiState.update {
@@ -1454,15 +1525,46 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update { it.copy(loadingModelId = model.id) }
             try {
                 val cfg = _uiState.value.llmConfig
+                val preset = cfg.performancePreset
+                // Never bleed 32K/64K cloud contextLength/maxTokens into on-device llama.cpp!
+                val localCtx = if (cfg.providerType == ModelProviderType.LOCAL_GGUF) {
+                    cfg.contextLength.coerceIn(512, preset.contextLength)
+                } else {
+                    preset.contextLength
+                }
+                val localMaxTokens = if (cfg.providerType == ModelProviderType.LOCAL_GGUF) {
+                    cfg.maxTokens.coerceIn(128, preset.maxTokens)
+                } else {
+                    preset.maxTokens
+                }
+                val ramEst = container.modelHub.estimateGgufRam(model.sizeBytes, localCtx)
                 val ok = withContext(Dispatchers.IO) {
-                    LlamaCppBridge.loadModel(model.filePath, cfg.contextLength, cfg.threads, cfg.prefillThreads)
+                    LlamaCppBridge.loadModel(model.filePath, localCtx, cfg.threads, cfg.prefillThreads)
                 }
                 if (ok) {
                     container.modelRegistryStore.setActiveModel(model.id)
-                    updateLlmConfig(cfg.copy(providerType = ModelProviderType.LOCAL_GGUF, modelName = model.name))
-                    _uiState.update { it.copy(statusBanner = "Loaded ${model.name} on-device!") }
+                    updateLlmConfig(
+                        cfg.copy(
+                            providerType = ModelProviderType.LOCAL_GGUF,
+                            modelName = model.name,
+                            contextLength = localCtx,
+                            maxTokens = localMaxTokens
+                        )
+                    )
+                    val ramNote = ramEst.warning?.let { " · RAM note: $it" } ?: ""
+                    _uiState.update {
+                        it.copy(
+                            lowMemoryNotice = null,
+                            localBenchmarkResult = null,
+                            statusBanner = "Loaded ${model.name} (ctx $localCtx)$ramNote"
+                        )
+                    }
                 } else {
-                    val hint = if (!LlamaCppBridge.isBackendCompiled()) " (Native llama.cpp backend not compiled yet)" else ""
+                    val hint = when {
+                        !LlamaCppBridge.isBackendCompiled() -> " (Native llama.cpp backend not compiled yet)"
+                        ramEst.warning != null -> " (${ramEst.warning})"
+                        else -> ""
+                    }
                     _uiState.update { it.copy(statusBanner = "Could not load ${model.name}$hint") }
                 }
             } finally {
@@ -1667,5 +1769,146 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun clearBanner() {
         _uiState.update { it.copy(statusBanner = null) }
+    }
+
+    // --- Wave 1 Add-On Pack 1: Security & Storage Health ---
+    fun refreshSecurityStorageHealth() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val health = runCatching { container.checkpointStore.getStorageHealthStats() }.getOrNull()
+            val snapBytes = container.computeSnapshotsDiskBytes()
+            val hwBacked = runCatching { container.isHardwareKeystoreActive() }.getOrDefault(false)
+            val auditEvents = GuardrailsEngine.recentSecurityEvents(limit = 50)
+            _uiState.update {
+                it.copy(
+                    storageHealth = health,
+                    snapshotDiskBytes = snapBytes,
+                    keystoreHardwareBacked = hwBacked,
+                    securityAuditEvents = auditEvents
+                )
+            }
+        }
+    }
+
+    fun pruneAndVacuumDatabase() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val beforeKb = (_uiState.value.storageHealth?.dbSizeBytes ?: 0L) / 1024L
+            val after = runCatching { container.checkpointStore.pruneAndVacuum() }.getOrNull()
+            val afterKb = (after?.dbSizeBytes ?: 0L) / 1024L
+            val snapBytes = container.computeSnapshotsDiskBytes()
+            withContext(Dispatchers.Main) {
+                _uiState.update {
+                    it.copy(
+                        storageHealth = after ?: it.storageHealth,
+                        snapshotDiskBytes = snapBytes,
+                        statusBanner = if (after != null) {
+                            "Pruned & vacuumed DB (${beforeKb} KB → ${afterKb} KB · ${after.checkpointCount} checkpoints)"
+                        } else {
+                            "Database prune completed"
+                        }
+                    )
+                }
+                refreshAllState()
+            }
+        }
+    }
+
+    fun resetAllSecretsConfirmed() {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { container.resetAllSecrets() }
+            withContext(Dispatchers.Main) {
+                refreshAllState()
+                _uiState.update {
+                    it.copy(
+                        statusBanner = "All saved API keys, tokens, and MCP auth headers were wiped."
+                    )
+                }
+            }
+        }
+    }
+
+    // --- Wave 1 Add-On Pack 2: Smart GGUF RAM Estimator & Quick Benchmark ---
+    fun estimateGgufRam(
+        fileBytes: Long,
+        nCtx: Int = _uiState.value.llmConfig.performancePreset.contextLength
+    ): GgufRamEstimate = container.modelHub.estimateGgufRam(fileBytes, nCtx)
+
+    fun benchmarkActiveLocalModel() {
+        if (_uiState.value.isBenchmarkingLocal) return
+        if (_uiState.value.isRunning) {
+            _uiState.update { it.copy(statusBanner = "Wait for the active chat turn to finish before benchmarking.") }
+            return
+        }
+        if (!LlamaCppBridge.isModelLoaded()) {
+            _uiState.update { it.copy(statusBanner = "Load a local .gguf model first to benchmark it.") }
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBenchmarkingLocal = true) }
+            val result = withContext(Dispatchers.IO) {
+                container.modelHub.benchmarkActiveModel(maxGenTokens = 24)
+            }
+            _uiState.update {
+                it.copy(
+                    isBenchmarkingLocal = false,
+                    localBenchmarkResult = result,
+                    statusBanner = if (result.success) {
+                        "Benchmark: prefill ${"%.1f".format(result.prefillTps)} tok/s · decode ${"%.1f".format(result.decodeTps)} tok/s (${result.kvMode})"
+                    } else {
+                        "Benchmark failed: ${result.error ?: "Unknown error"}"
+                    }
+                )
+            }
+        }
+    }
+
+    fun onLowMemoryTrim(level: Int) {
+        if (!LlamaCppBridge.isModelLoaded()) return
+        if (_uiState.value.isRunning && _uiState.value.llmConfig.providerType == ModelProviderType.LOCAL_GGUF) {
+            stopRun()
+        }
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                LlamaCppBridge.unloadModel()
+            }
+            _uiState.update {
+                it.copy(
+                    loadedGgufPath = "",
+                    loadedLoraPath = "",
+                    localBenchmarkResult = null,
+                    lowMemoryNotice = "Local GGUF was safely unloaded because Android signaled critical memory pressure (level $level). Reload it anytime when free RAM recovers."
+                )
+            }
+            refreshAllState()
+        }
+    }
+
+    fun dismissLowMemoryNotice() {
+        _uiState.update { it.copy(lowMemoryNotice = null) }
+    }
+
+    // --- Wave 1 Add-On Pack 3: Granular File Rollback Inspector ---
+    fun refreshThreadSnapshots(threadId: String = _uiState.value.threadId) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val snaps = container.graphEngine.listThreadSnapshots(threadId)
+            _uiState.update { it.copy(threadSnapshots = snaps) }
+        }
+    }
+
+    fun getSnapshotDiffPreview(snapshotId: String): String =
+        container.graphEngine.getSnapshotDiffPreview(_uiState.value.threadId, snapshotId)
+
+    fun restoreSingleSnapshot(snapshotId: String) {
+        val tid = _uiState.value.threadId
+        viewModelScope.launch(Dispatchers.IO) {
+            val res = container.graphEngine.restoreSingleSnapshot(tid, snapshotId)
+            withContext(Dispatchers.Main) {
+                res.onSuccess { msg ->
+                    _uiState.update { it.copy(statusBanner = msg) }
+                    refreshAllState()
+                }.onFailure { err ->
+                    _uiState.update { it.copy(statusBanner = "Restore failed: ${err.message}") }
+                }
+            }
+        }
     }
 }

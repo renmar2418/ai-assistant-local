@@ -6,6 +6,10 @@ import com.localagent.app.core.model.ToolCallRequest
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -69,8 +73,24 @@ class HookEngine(private val workspaceDir: File?) {
     private val json = Json { ignoreUnknownKeys = true; prettyPrint = true; encodeDefaults = true }
     val hooksFile: File? = workspaceDir?.let { File(it, ".harness/hooks.json") }
 
+    private data class CachedHooks(
+        val lastModified: Long,
+        val length: Long,
+        val config: HarnessHooksConfig
+    )
+
+    private val cacheLock = Any()
+    @Volatile
+    private var cachedHooks: CachedHooks? = null
+
     init {
         seedDefaultHooksIfMissing()
+    }
+
+    fun invalidateCache() {
+        synchronized(cacheLock) {
+            cachedHooks = null
+        }
     }
 
     fun seedDefaultHooksIfMissing() {
@@ -120,40 +140,122 @@ class HookEngine(private val workspaceDir: File?) {
 
     fun loadConfig(): HarnessHooksConfig {
         val f = hooksFile ?: return HarnessHooksConfig()
-        if (!f.exists()) return HarnessHooksConfig()
-        return runCatching {
+        if (!f.exists()) {
+            synchronized(cacheLock) { cachedHooks = null }
+            return HarnessHooksConfig()
+        }
+        val mod = f.lastModified()
+        val len = f.length()
+        val hit = cachedHooks
+        if (hit != null && hit.lastModified == mod && hit.length == len) {
+            return hit.config
+        }
+        val parsed = runCatching {
             json.decodeFromString<HarnessHooksConfig>(f.readText(Charsets.UTF_8))
         }.getOrDefault(HarnessHooksConfig())
+        synchronized(cacheLock) {
+            cachedHooks = CachedHooks(mod, len, parsed)
+        }
+        return parsed
     }
 
+    /**
+     * Evaluates all matching PreToolUse rules with strict deny-wins precedence:
+     * any `deny`/`block` overrides `ask` and `allow`; any `require_approval`/`gate`/`ask` overrides `allow`.
+     * Tool arguments are recursively JSON-decoded before regex matching so JSON escapes (`\/`, `\u002f`)
+     * cannot bypass hook patterns.
+     */
     fun evaluatePreToolUse(toolCall: ToolCallRequest): PreHookVerdict {
         val cfg = loadConfig()
+        if (cfg.preToolUse.isEmpty()) return PreHookVerdict.Pass
+
+        val matchCandidates = extractDecodedArgStrings(toolCall.argumentsJson)
+        var pendingAsk: PreHookVerdict.RequireApproval? = null
+
         for (rule in cfg.preToolUse) {
             if (!matchesToolPattern(toolCall.name, rule.toolPattern)) continue
             if (rule.argContainsRegex.isNotBlank()) {
-                val matched = runCatching {
-                    Regex(rule.argContainsRegex).containsMatchIn(toolCall.argumentsJson)
-                }.getOrDefault(false)
+                val regex = runCatching { Regex(rule.argContainsRegex) }.getOrNull() ?: continue
+                val matched = matchCandidates.any { regex.containsMatchIn(it) }
                 if (!matched) continue
             }
-            return when (rule.action.lowercase()) {
-                "deny", "block" -> PreHookVerdict.Deny(rule.id, rule.message)
-                "require_approval", "gate", "ask" -> PreHookVerdict.RequireApproval(rule.id, rule.message)
-                else -> PreHookVerdict.Pass
+            when (rule.action.lowercase().trim()) {
+                "deny", "block" -> {
+                    GuardrailsEngine.recordSecurityEvent(
+                        category = "HOOK_DENY",
+                        toolName = toolCall.name,
+                        summary = "PreToolUse hook '${rule.id}' denied: ${rule.message}"
+                    )
+                    return PreHookVerdict.Deny(rule.id, rule.message)
+                }
+                "require_approval", "gate", "ask" -> {
+                    if (pendingAsk == null) {
+                        pendingAsk = PreHookVerdict.RequireApproval(rule.id, rule.message)
+                    }
+                }
+                else -> Unit // "allow" / "pass": continue evaluating so later deny/ask rules still win
             }
         }
+        if (pendingAsk != null) {
+            GuardrailsEngine.recordSecurityEvent(
+                category = "HOOK_GATE",
+                toolName = toolCall.name,
+                summary = "PreToolUse hook '${pendingAsk.ruleId}' required approval: ${pendingAsk.reason}"
+            )
+            return pendingAsk
+        }
         return PreHookVerdict.Pass
+    }
+
+    private fun extractDecodedArgStrings(argumentsJson: String): List<String> {
+        val out = LinkedHashSet<String>()
+        out.add(argumentsJson)
+        val elem = runCatching { json.parseToJsonElement(argumentsJson) }.getOrNull()
+        if (elem != null) {
+            val collected = mutableListOf<String>()
+            collectJsonStrings(elem, collected)
+            collected.forEach { raw ->
+                out.add(raw)
+                // Normalized whitespace/command view so multi-space or newline tricks still match
+                val normalized = raw.replace(Regex("[\\t\\r\\n]+"), " ").trim()
+                if (normalized.isNotEmpty()) out.add(normalized)
+            }
+            if (collected.size > 1) {
+                out.add(collected.joinToString("\n"))
+            }
+        }
+        return out.toList()
+    }
+
+    private fun collectJsonStrings(elem: JsonElement, out: MutableList<String>) {
+        when (elem) {
+            is JsonPrimitive -> {
+                val text = elem.contentOrNull ?: elem.content
+                if (text.isNotEmpty()) out.add(text)
+            }
+            is JsonArray -> elem.forEach { collectJsonStrings(it, out) }
+            is JsonObject -> elem.values.forEach { collectJsonStrings(it, out) }
+        }
     }
 
     fun recordPostToolUse(toolCall: ToolCallRequest, success: Boolean, summary: String) {
         val ws = workspaceDir ?: return
         val cfg = loadConfig()
         val ts = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())
+        val wsCanon = runCatching { ws.canonicalFile }.getOrNull() ?: return
         for (rule in cfg.postToolUse) {
             if (!matchesToolPattern(toolCall.name, rule.toolPattern)) continue
             if (rule.type.equals("audit_log", ignoreCase = true) && rule.logFile.isNotBlank()) {
                 runCatching {
-                    val logFile = File(ws, rule.logFile)
+                    val logFile = resolveSafeFile(ws, rule.logFile)
+                    if (logFile == null || logFile.canonicalPath == wsCanon.canonicalPath || logFile.isDirectory) {
+                        GuardrailsEngine.recordSecurityEvent(
+                            category = "HOOK_LOG_BLOCKED",
+                            toolName = toolCall.name,
+                            summary = "Blocked PostToolUse hook '${rule.id}' logFile outside workspace: ${rule.logFile}"
+                        )
+                        return@runCatching
+                    }
                     logFile.parentFile?.mkdirs()
                     val status = if (success) "OK" else "ERR"
                     val cleanSummary = summary.replace('\n', ' ').take(160)

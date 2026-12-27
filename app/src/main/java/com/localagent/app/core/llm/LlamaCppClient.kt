@@ -3,14 +3,22 @@ package com.localagent.app.core.llm
 import com.localagent.app.core.model.ChatMessage
 import com.localagent.app.core.model.ChatRole
 import com.localagent.app.core.model.ModelProviderType
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.trySendBlocking
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.CharBuffer
 import java.nio.charset.CodingErrorAction
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Incremental UTF-8 decoder that buffers incomplete trailing byte sequences across
@@ -55,27 +63,50 @@ class IncrementalUtf8Decoder {
 class LlamaCppClient : LlmClient {
     override val providerType: ModelProviderType = ModelProviderType.LOCAL_GGUF
 
-    override suspend fun generate(request: LlmRequest): LlmResponse = withContext(Dispatchers.Default) {
+    override suspend fun generate(request: LlmRequest): LlmResponse = coroutineScope {
         val start = System.currentTimeMillis()
         ensureReady()
 
         val budget = (request.config.contextLength - request.config.maxTokens).coerceAtLeast(512)
         val compacted = TokenBudgetManager.compactMessages(request.messages, budget)
-        val (prompt, pinnedChars) = buildPromptWithPinnedPrefix(compacted, request.tools, request.config)
-        val rawBytes = LlamaCppBridge.nativeGenerateBytes(
-            prompt = prompt,
-            maxTokens = request.config.maxTokens,
-            temperature = request.config.temperature,
-            usePromptCache = request.config.promptCacheEnabled,
-            grammarStr = request.grammar,
-            pinnedPrefixChars = pinnedChars,
-            callback = null
-        )
-        val raw = String(rawBytes, Charsets.UTF_8)
-        if (raw.startsWith("ERROR:")) {
-            throw IllegalStateException(raw)
+        val (prompt, pinnedBytes) = buildPromptWithPinnedPrefix(compacted, request.tools, request.config)
+
+        val completedNormally = AtomicBoolean(false)
+        val cancelWatcher = launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                awaitCancellation()
+            } finally {
+                if (!completedNormally.get()) {
+                    LlamaCppBridge.cancel()
+                }
+            }
         }
-        buildFinalResponse(raw, prompt, request, start, "llama.cpp (${LlamaCppBridge.loadedPath().substringAfterLast('/')})")
+        try {
+            val rawBytes = withContext(Dispatchers.Default) {
+                LlamaCppBridge.nativeGenerateBytes(
+                    prompt = prompt,
+                    maxTokens = request.config.maxTokens,
+                    temperature = request.config.temperature,
+                    usePromptCache = request.config.promptCacheEnabled,
+                    grammarStr = request.grammar,
+                    pinnedPrefixChars = pinnedBytes,
+                    callback = null
+                )
+            }
+            val raw = String(rawBytes, Charsets.UTF_8)
+            if (raw.startsWith("ERROR:")) {
+                throw IllegalStateException(raw)
+            }
+            val initial = buildFinalResponse(
+                raw, prompt, request, start,
+                "llama.cpp (${LlamaCppBridge.loadedPath().substringAfterLast('/')})"
+            )
+            val finalResp = maybeRepairToolCallWithGrammar(raw, initial, compacted, request, start)
+            completedNormally.set(true)
+            finalResp
+        } finally {
+            cancelWatcher.cancel()
+        }
     }
 
     override fun streamGenerate(request: LlmRequest): Flow<LlmStreamChunk> = channelFlow {
@@ -84,84 +115,121 @@ class LlamaCppClient : LlmClient {
 
         val budget = (request.config.contextLength - request.config.maxTokens).coerceAtLeast(512)
         val compacted = TokenBudgetManager.compactMessages(request.messages, budget)
-        val (prompt, pinnedChars) = buildPromptWithPinnedPrefix(compacted, request.tools, request.config)
+        val (prompt, pinnedBytes) = buildPromptWithPinnedPrefix(compacted, request.tools, request.config)
         val utf8Decoder = IncrementalUtf8Decoder()
         val tagParser = StreamTagParser()
 
-        val rawBytes = withContext(Dispatchers.Default) {
-            LlamaCppBridge.nativeGenerateBytes(
-                prompt = prompt,
-                maxTokens = request.config.maxTokens,
-                temperature = request.config.temperature,
-                usePromptCache = request.config.promptCacheEnabled,
-                grammarStr = request.grammar,
-                pinnedPrefixChars = pinnedChars,
-                callback = object : LlamaCppBridge.ByteTokenCallback {
-                    override fun onTokenBytes(bytes: ByteArray) {
-                        val delta = utf8Decoder.push(bytes, finish = false)
-                        if (delta.isNotEmpty()) {
-                            for (parsed in tagParser.push(delta)) {
-                                when (parsed) {
-                                    is ParsedStreamChunk.ProseDelta -> trySend(LlmStreamChunk(delta = parsed.text))
-                                    is ParsedStreamChunk.ThinkingDelta -> trySend(LlmStreamChunk(thinkingDelta = parsed.text))
-                                    is ParsedStreamChunk.ToolCallDrafting -> trySend(LlmStreamChunk(toolCallDraftName = parsed.toolName))
+        val completedNormally = AtomicBoolean(false)
+        val cancelWatcher = launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                awaitCancellation()
+            } finally {
+                if (!completedNormally.get()) {
+                    LlamaCppBridge.cancel()
+                }
+            }
+        }
+
+        try {
+            val rawBytes = withContext(Dispatchers.Default) {
+                LlamaCppBridge.nativeGenerateBytes(
+                    prompt = prompt,
+                    maxTokens = request.config.maxTokens,
+                    temperature = request.config.temperature,
+                    usePromptCache = request.config.promptCacheEnabled,
+                    grammarStr = request.grammar,
+                    pinnedPrefixChars = pinnedBytes,
+                    callback = object : LlamaCppBridge.ByteTokenCallback {
+                        override fun onTokenBytes(bytes: ByteArray) {
+                            if (isClosedForSend) {
+                                LlamaCppBridge.cancel()
+                                return
+                            }
+                            val delta = utf8Decoder.push(bytes, finish = false)
+                            if (delta.isNotEmpty()) {
+                                for (parsed in tagParser.push(delta)) {
+                                    val chunk = when (parsed) {
+                                        is ParsedStreamChunk.ProseDelta -> LlmStreamChunk(delta = parsed.text)
+                                        is ParsedStreamChunk.ThinkingDelta -> LlmStreamChunk(thinkingDelta = parsed.text)
+                                        is ParsedStreamChunk.ToolCallDrafting -> LlmStreamChunk(toolCallDraftName = parsed.toolName)
+                                    }
+                                    runCatching {
+                                        if (!isClosedForSend) trySendBlocking(chunk)
+                                    }
                                 }
                             }
                         }
                     }
-                }
-            )
-        }
-        val tail = utf8Decoder.push(ByteArray(0), finish = true)
-        val tailEvents = (if (tail.isNotEmpty()) tagParser.push(tail) else emptyList()) + tagParser.finish()
-        for (parsed in tailEvents) {
-            when (parsed) {
-                is ParsedStreamChunk.ProseDelta -> send(LlmStreamChunk(delta = parsed.text))
-                is ParsedStreamChunk.ThinkingDelta -> send(LlmStreamChunk(thinkingDelta = parsed.text))
-                is ParsedStreamChunk.ToolCallDrafting -> send(LlmStreamChunk(toolCallDraftName = parsed.toolName))
+                )
             }
-        }
+            val tail = utf8Decoder.push(ByteArray(0), finish = true)
+            val tailEvents = (if (tail.isNotEmpty()) tagParser.push(tail) else emptyList()) + tagParser.finish()
+            for (parsed in tailEvents) {
+                when (parsed) {
+                    is ParsedStreamChunk.ProseDelta -> send(LlmStreamChunk(delta = parsed.text))
+                    is ParsedStreamChunk.ThinkingDelta -> send(LlmStreamChunk(thinkingDelta = parsed.text))
+                    is ParsedStreamChunk.ToolCallDrafting -> send(LlmStreamChunk(toolCallDraftName = parsed.toolName))
+                }
+            }
 
-        val raw = String(rawBytes, Charsets.UTF_8)
-        if (raw.startsWith("ERROR:")) {
-            throw IllegalStateException(raw)
-        }
+            val raw = String(rawBytes, Charsets.UTF_8)
+            if (raw.startsWith("ERROR:")) {
+                throw IllegalStateException(raw)
+            }
 
-        // 1-shot GBNF grammar repair retry if small GGUF attempted <tool_call> with broken JSON
+            val initial = buildFinalResponse(raw, prompt, request, start, "llama.cpp")
+            val finalResp = maybeRepairToolCallWithGrammar(raw, initial, compacted, request, start)
+            completedNormally.set(true)
+            send(LlmStreamChunk(done = true, finalResponse = finalResp))
+        } finally {
+            cancelWatcher.cancel()
+        }
+    }.buffer(Channel.UNLIMITED)
+
+    /**
+     * 1-shot GBNF grammar repair retry when a small GGUF attempts `<tool_call>` with broken JSON.
+     * Shared across both [generate] and [streamGenerate] for full parity.
+     */
+    private suspend fun maybeRepairToolCallWithGrammar(
+        raw: String,
+        initialResp: LlmResponse,
+        compacted: List<ChatMessage>,
+        request: LlmRequest,
+        start: Long
+    ): LlmResponse {
+        if (initialResp.toolCalls.isNotEmpty() || request.tools.isEmpty() || !ToolSchemaParser.hasUnparsedToolCallAttempt(raw)) {
+            return initialResp
+        }
         val knownNames = request.tools.map { it.name }.toSet()
-        var finalResp = buildFinalResponse(raw, prompt, request, start, "llama.cpp")
-        if (finalResp.toolCalls.isEmpty() && request.tools.isNotEmpty() && ToolSchemaParser.hasUnparsedToolCallAttempt(raw)) {
-            val grammar = ToolSchemaParser.buildToolCallGbnfGrammar(knownNames.toList())
-            val repairMessages = compacted + listOf(
-                ChatMessage("bad-tc", ChatRole.ASSISTANT, raw.take(300)),
-                ChatMessage(
-                    "repair-tc",
-                    ChatRole.USER,
-                    "Your tool call JSON was malformed. Output ONLY valid <tool_call>{\"name\":\"...\",\"arguments\":{...}}</tool_call>."
-                )
+        val grammar = ToolSchemaParser.buildToolCallGbnfGrammar(knownNames.toList())
+        val repairMessages = compacted + listOf(
+            ChatMessage("bad-tc", ChatRole.ASSISTANT, raw.take(300)),
+            ChatMessage(
+                "repair-tc",
+                ChatRole.USER,
+                "Your tool call JSON was malformed. Output ONLY valid <tool_call>{\"name\":\"...\",\"arguments\":{...}}</tool_call>."
             )
-            val (repairPrompt, repairPinned) = buildPromptWithPinnedPrefix(repairMessages, request.tools, request.config)
-            val retryBytes = withContext(Dispatchers.Default) {
-                LlamaCppBridge.nativeGenerateBytes(
-                    prompt = repairPrompt,
-                    maxTokens = minOf(256, request.config.maxTokens),
-                    temperature = 0.0f,
-                    usePromptCache = false,
-                    grammarStr = grammar,
-                    pinnedPrefixChars = repairPinned,
-                    callback = null
-                )
-            }
-            val retryRaw = String(retryBytes, Charsets.UTF_8)
-            if (!retryRaw.startsWith("ERROR:")) {
-                val repaired = buildFinalResponse(retryRaw, repairPrompt, request, start, "llama.cpp (gbnf-repair)")
-                if (repaired.toolCalls.isNotEmpty()) {
-                    finalResp = repaired
-                }
+        )
+        val (repairPrompt, repairPinnedBytes) = buildPromptWithPinnedPrefix(repairMessages, request.tools, request.config)
+        val retryBytes = withContext(Dispatchers.Default) {
+            LlamaCppBridge.nativeGenerateBytes(
+                prompt = repairPrompt,
+                maxTokens = minOf(256, request.config.maxTokens),
+                temperature = 0.0f,
+                usePromptCache = false,
+                grammarStr = grammar,
+                pinnedPrefixChars = repairPinnedBytes,
+                callback = null
+            )
+        }
+        val retryRaw = String(retryBytes, Charsets.UTF_8)
+        if (!retryRaw.startsWith("ERROR:")) {
+            val repaired = buildFinalResponse(retryRaw, repairPrompt, request, start, "llama.cpp (gbnf-repair)")
+            if (repaired.toolCalls.isNotEmpty()) {
+                return repaired
             }
         }
-
-        send(LlmStreamChunk(done = true, finalResponse = finalResp))
+        return initialResp
     }
 
     private fun buildFinalResponse(
@@ -304,15 +372,18 @@ class LlamaCppClient : LlmClient {
             // Try embedded GGUF Jinja/chat template first via llama_model_chat_template
             val nativeFormatted = LlamaCppBridge.applyChatTemplate(roles, contents, addAssistant = true)
             if (!nativeFormatted.isNullOrBlank()) {
-                val sysLen = if (normalized.firstOrNull()?.first == "system") {
-                    LlamaCppBridge.applyChatTemplate(arrayOf("system"), arrayOf(normalized.first().second), addAssistant = false)?.length ?: 0
+                val sysBytes = if (normalized.firstOrNull()?.first == "system") {
+                    LlamaCppBridge.applyChatTemplate(arrayOf("system"), arrayOf(normalized.first().second), addAssistant = false)
+                        ?.toByteArray(Charsets.UTF_8)?.size ?: 0
                 } else 0
-                return nativeFormatted to sysLen
+                return nativeFormatted to sysBytes
             }
 
             val fallback = formatChatPrompt(messages, tools, config.modelName, ultraCompactTools = ultraCompact)
-            val sysApprox = if (normalized.firstOrNull()?.first == "system") normalized.first().second.length + 32 else 0
-            return fallback to sysApprox
+            val sysApproxBytes = if (normalized.firstOrNull()?.first == "system") {
+                normalized.first().second.toByteArray(Charsets.UTF_8).size + 32
+            } else 0
+            return fallback to sysApproxBytes
         }
 
         /**

@@ -7,6 +7,7 @@ import com.localagent.app.core.llm.LlmRequest
 import com.localagent.app.core.llm.SelectableModelTarget
 import com.localagent.app.core.model.*
 import com.localagent.app.core.storage.TraceStore
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -40,7 +41,8 @@ class MultiAgentCoordinator(
     private val llmConfigProvider: () -> LlmConfig = { LlmConfig(ModelProviderType.MOCK) },
     private val selectableCloudTargetsProvider: () -> List<SelectableModelTarget> = { emptyList() },
     private val configResolver: (SelectableModelTarget, LlmConfig) -> LlmConfig = { _, base -> base },
-    private val llmClientProvider: (() -> LlmClient)? = null
+    private val llmClientProvider: (() -> LlmClient)? = null,
+    private val secretHydrator: (LlmConfig) -> LlmConfig = { it }
 ) {
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -107,7 +109,7 @@ Return strict JSON: {"assignments":[{"role":"FILE_RAG|TERMINAL_CODE|BROWSER_RESE
                     )
                 )
                 parseAssignmentsJson(resp.content)
-            }.getOrNull()
+            }.onFailure { if (it is CancellationException) throw it }.getOrNull()
             if (!decomposed.isNullOrEmpty()) {
                 return decomposed.take(3)
             }
@@ -201,8 +203,10 @@ Return strict JSON: {"assignments":[{"role":"FILE_RAG|TERMINAL_CODE|BROWSER_RESE
         val workerOutputs = executeAssignments(
             parentThreadId = parentThreadId,
             traceId = traceId,
+            turnUserMessageId = userMsg.id,
             routedAssignments = routedAssignments,
             policy = policy,
+            sessionAllowedTools = previousState?.sessionAllowedTools.orEmpty(),
             isLocalGguf = isLocalGguf,
             emitStatus = { role, status, summary -> emit(GraphStreamEvent.MultiAgentUpdate(role, status, summary)) }
         )
@@ -212,20 +216,26 @@ Return strict JSON: {"assignments":[{"role":"FILE_RAG|TERMINAL_CODE|BROWSER_RESE
             traceId = traceId,
             userPrompt = displayUserContent?.takeIf { it.isNotBlank() } ?: userPrompt,
             historyWithUser = historyWithUser,
+            previousState = previousState,
             policy = policy,
             baseConfig = baseConfig,
             modeLabel = modeLabel,
             startMs = start,
             completedReports = workerOutputs.completedReports,
-            pausedWorker = workerOutputs.pausedWorker,
-            remainingAssignments = workerOutputs.remainingAssignments
+            pausedWorkers = workerOutputs.pausedWorkers,
+            remainingAssignments = workerOutputs.remainingAssignments,
+            collectedSnapshots = workerOutputs.collectedSnapshots,
+            batchUntrustedTaint = workerOutputs.untrustedTaint,
+            batchPrivateDataTaint = workerOutputs.privateDataTaint
         ).collect { emit(it) }
     }
 
     /**
-     * Parent-coordinated Team HITL Resume (Bug #4 Fix):
-     * Resumes the paused specialist child thread with [approvalDecision], finishes any remaining
-     * specialist assignments, synthesizes ALL worker reports, and saves the full parent checkpoint.
+     * Parent-coordinated Team HITL Resume:
+     * Resumes the paused specialist child thread with [approvalDecision], drains any additional
+     * queued parallel paused approvals without discarding or re-running them, finishes any remaining
+     * unexecuted specialist assignments (with re-hydrated LLM secrets), synthesizes ALL worker reports,
+     * and preserves all parent [AgentGraphState] fields.
      */
     fun resumeTeamApproval(
         parentThreadId: String,
@@ -240,6 +250,10 @@ Return strict JSON: {"assignments":[{"role":"FILE_RAG|TERMINAL_CODE|BROWSER_RESE
         val start = System.currentTimeMillis()
         val baseConfig = llmConfigProvider()
         val isLocalGguf = baseConfig.providerType == ModelProviderType.LOCAL_GGUF
+        val turnUserMessageId = parentState.messages.lastOrNull { it.role == ChatRole.USER }?.id.orEmpty()
+        val extraSessionAllowed = if (approvalDecision.approved && approvalDecision.allowForSession) {
+            setOfNotNull(parentState.pendingApproval?.toolCall?.name)
+        } else emptySet()
 
         emit(GraphStreamEvent.MultiAgentUpdate(session.pausedRole, "RUNNING", "Resuming ${session.pausedRole.label}..."))
         val childEvents = graphEngine.resumeRun(
@@ -248,31 +262,46 @@ Return strict JSON: {"assignments":[{"role":"FILE_RAG|TERMINAL_CODE|BROWSER_RESE
             actorId = actorId
         ).toList()
 
+        val completedChild = childEvents.filterIsInstance<GraphStreamEvent.RunCompleted>().lastOrNull()
+        val failedChild = childEvents.filterIsInstance<GraphStreamEvent.RunFailed>().lastOrNull()
+        val childState = completedChild?.state ?: failedChild?.state ?: graphEngine.getLatestState(session.pausedChildThreadId)
+        val resumedSnapshots = graphEngine.adoptChildSnapshots(
+            parentThreadId = parentThreadId,
+            snapshots = childState?.fileSnapshots.orEmpty(),
+            turnUserMessageId = turnUserMessageId
+        )
+        val resumedUntrusted = childState?.untrustedTaint == true
+        val resumedPrivate = childState?.privateDataTaint == true
+
         val nextApproval = childEvents.filterIsInstance<GraphStreamEvent.ApprovalRequired>().lastOrNull()?.approval
         if (nextApproval != null) {
+            val rePaused = PendingTeamApproval(
+                role = session.pausedRole,
+                childThreadId = session.pausedChildThreadId,
+                modelBadge = session.pausedModelBadge,
+                approval = nextApproval
+            )
             finalizeOrPauseTeam(
                 parentThreadId = parentThreadId,
                 traceId = session.traceId,
                 userPrompt = session.userPrompt,
                 historyWithUser = parentState.messages,
+                previousState = parentState,
                 policy = parentState.policy,
                 baseConfig = baseConfig,
                 modeLabel = session.modeLabel,
                 startMs = start,
                 completedReports = session.completedReports,
-                pausedWorker = PausedWorkerInfo(
-                    role = session.pausedRole,
-                    childThreadId = session.pausedChildThreadId,
-                    modelBadge = session.pausedModelBadge,
-                    approval = nextApproval
-                ),
-                remainingAssignments = session.remainingAssignments
+                pausedWorkers = listOf(rePaused) + session.queuedPausedApprovals,
+                remainingAssignments = session.remainingAssignments,
+                collectedSnapshots = resumedSnapshots,
+                batchUntrustedTaint = resumedUntrusted,
+                batchPrivateDataTaint = resumedPrivate,
+                extraSessionAllowedTools = extraSessionAllowed
             ).collect { emit(it) }
             return@flow
         }
 
-        val completedChild = childEvents.filterIsInstance<GraphStreamEvent.RunCompleted>().lastOrNull()
-        val failedChild = childEvents.filterIsInstance<GraphStreamEvent.RunFailed>().lastOrNull()
         val resumedSummary = completedChild?.state?.finalAnswer
             ?: failedChild?.error?.let { "Failed: $it" }
             ?: "No output."
@@ -291,17 +320,52 @@ Return strict JSON: {"assignments":[{"role":"FILE_RAG|TERMINAL_CODE|BROWSER_RESE
         )
 
         val accumulated = session.completedReports + resumedReport
-        val remainingOutcomes = if (session.remainingAssignments.isNotEmpty()) {
+
+        // If sibling parallel specialists are already paused with checkpoints waiting for approval,
+        // surface the next queued approval directly instead of re-running them from scratch!
+        if (session.queuedPausedApprovals.isNotEmpty()) {
+            finalizeOrPauseTeam(
+                parentThreadId = parentThreadId,
+                traceId = session.traceId,
+                userPrompt = session.userPrompt,
+                historyWithUser = parentState.messages,
+                previousState = parentState,
+                policy = parentState.policy,
+                baseConfig = baseConfig,
+                modeLabel = session.modeLabel,
+                startMs = start,
+                completedReports = accumulated,
+                pausedWorkers = session.queuedPausedApprovals,
+                remainingAssignments = session.remainingAssignments,
+                collectedSnapshots = resumedSnapshots,
+                batchUntrustedTaint = resumedUntrusted,
+                batchPrivateDataTaint = resumedPrivate,
+                extraSessionAllowedTools = extraSessionAllowed
+            ).collect { emit(it) }
+            return@flow
+        }
+
+        val effectiveSessionAllowed = parentState.sessionAllowedTools + extraSessionAllowed
+        val hydratedRemaining = session.remainingAssignments.map { a ->
+            a.copy(
+                llmConfigOverride = a.llmConfigOverride?.let { cfg ->
+                    if (cfg.apiKey.isBlank()) secretHydrator(cfg) else cfg
+                }
+            )
+        }
+        val remainingOutcomes = if (hydratedRemaining.isNotEmpty()) {
             executeAssignments(
                 parentThreadId = parentThreadId,
                 traceId = session.traceId,
-                routedAssignments = session.remainingAssignments,
+                turnUserMessageId = turnUserMessageId,
+                routedAssignments = hydratedRemaining,
                 policy = parentState.policy,
+                sessionAllowedTools = effectiveSessionAllowed,
                 isLocalGguf = isLocalGguf,
                 emitStatus = { role, status, summary -> emit(GraphStreamEvent.MultiAgentUpdate(role, status, summary)) }
             )
         } else {
-            BatchWorkerOutcomes(emptyList(), null, emptyList())
+            BatchWorkerOutcomes(emptyList(), emptyList(), emptyList(), emptyList(), false, false)
         }
 
         finalizeOrPauseTeam(
@@ -309,34 +373,37 @@ Return strict JSON: {"assignments":[{"role":"FILE_RAG|TERMINAL_CODE|BROWSER_RESE
             traceId = session.traceId,
             userPrompt = session.userPrompt,
             historyWithUser = parentState.messages,
+            previousState = parentState,
             policy = parentState.policy,
             baseConfig = baseConfig,
             modeLabel = session.modeLabel,
             startMs = start,
             completedReports = accumulated + remainingOutcomes.completedReports,
-            pausedWorker = remainingOutcomes.pausedWorker,
-            remainingAssignments = remainingOutcomes.remainingAssignments
+            pausedWorkers = remainingOutcomes.pausedWorkers,
+            remainingAssignments = remainingOutcomes.remainingAssignments,
+            collectedSnapshots = resumedSnapshots + remainingOutcomes.collectedSnapshots,
+            batchUntrustedTaint = resumedUntrusted || remainingOutcomes.untrustedTaint,
+            batchPrivateDataTaint = resumedPrivate || remainingOutcomes.privateDataTaint,
+            extraSessionAllowedTools = extraSessionAllowed
         ).collect { emit(it) }
     }
 
-    private data class PausedWorkerInfo(
-        val role: SpecialistRole,
-        val childThreadId: String,
-        val modelBadge: String,
-        val approval: PendingApproval
-    )
-
     private data class BatchWorkerOutcomes(
         val completedReports: List<TeamWorkerReport>,
-        val pausedWorker: PausedWorkerInfo?,
-        val remainingAssignments: List<PendingTeamAssignment>
+        val pausedWorkers: List<PendingTeamApproval>,
+        val remainingAssignments: List<PendingTeamAssignment>,
+        val collectedSnapshots: List<FileRollbackSnapshot>,
+        val untrustedTaint: Boolean,
+        val privateDataTaint: Boolean
     )
 
     private suspend fun executeAssignments(
         parentThreadId: String,
         traceId: String,
+        turnUserMessageId: String,
         routedAssignments: List<PendingTeamAssignment>,
         policy: PermissionPolicy,
+        sessionAllowedTools: Set<String>,
         isLocalGguf: Boolean,
         emitStatus: suspend (SpecialistRole, String, String) -> Unit
     ): BatchWorkerOutcomes {
@@ -346,13 +413,17 @@ Return strict JSON: {"assignments":[{"role":"FILE_RAG|TERMINAL_CODE|BROWSER_RESE
                 val a = routedAssignments[idx]
                 emitStatus(a.role, "RUNNING", "Running ${a.role.label} (local sequential)")
                 val childThread = "${parentThreadId}_${traceId.takeLast(6)}_${a.role.name.lowercase()}"
+                val hydratedCfg = a.llmConfigOverride?.let { cfg ->
+                    if (cfg.apiKey.isBlank()) secretHydrator(cfg) else cfg
+                }
                 val events = graphEngine.startRun(
                     threadId = childThread,
                     userPrompt = a.subPrompt,
                     policy = policy,
                     agentMode = AgentMode.MULTI_AGENT,
                     specialistRole = a.role,
-                    llmConfigOverride = a.llmConfigOverride,
+                    sessionAllowedTools = sessionAllowedTools,
+                    llmConfigOverride = hydratedCfg,
                     subagentDepth = 1
                 ).toList()
                 out.add(Triple(a, childThread, events))
@@ -369,13 +440,17 @@ Return strict JSON: {"assignments":[{"role":"FILE_RAG|TERMINAL_CODE|BROWSER_RESE
                 routedAssignments.map { a ->
                     async {
                         val childThread = "${parentThreadId}_${traceId.takeLast(6)}_${a.role.name.lowercase()}"
+                        val hydratedCfg = a.llmConfigOverride?.let { cfg ->
+                            if (cfg.apiKey.isBlank()) secretHydrator(cfg) else cfg
+                        }
                         val events = graphEngine.startRun(
                             threadId = childThread,
                             userPrompt = a.subPrompt,
                             policy = policy,
                             agentMode = AgentMode.MULTI_AGENT,
                             specialistRole = a.role,
-                            llmConfigOverride = a.llmConfigOverride,
+                            sessionAllowedTools = sessionAllowedTools,
+                            llmConfigOverride = hydratedCfg,
                             subagentDepth = 1
                         ).toList()
                         Triple(a, childThread, events)
@@ -385,23 +460,41 @@ Return strict JSON: {"assignments":[{"role":"FILE_RAG|TERMINAL_CODE|BROWSER_RESE
         }
 
         val completedReports = mutableListOf<TeamWorkerReport>()
-        var paused: PausedWorkerInfo? = null
+        val pausedWorkers = mutableListOf<PendingTeamApproval>()
         val remaining = mutableListOf<PendingTeamAssignment>()
+        val collectedSnapshots = mutableListOf<FileRollbackSnapshot>()
+        var untrustedTaint = false
+        var privateDataTaint = false
         val executedRoles = rawResults.map { it.first.role }.toSet()
 
         for ((assignment, childThread, events) in rawResults) {
+            val completed = events.filterIsInstance<GraphStreamEvent.RunCompleted>().lastOrNull()
+            val failed = events.filterIsInstance<GraphStreamEvent.RunFailed>().lastOrNull()
+            val childState = completed?.state ?: failed?.state ?: graphEngine.getLatestState(childThread)
+            if (childState != null) {
+                untrustedTaint = untrustedTaint || childState.untrustedTaint
+                privateDataTaint = privateDataTaint || childState.privateDataTaint
+                if (childState.fileSnapshots.isNotEmpty()) {
+                    collectedSnapshots.addAll(
+                        graphEngine.adoptChildSnapshots(parentThreadId, childState.fileSnapshots, turnUserMessageId)
+                    )
+                }
+            }
+
             val approvalEv = events.filterIsInstance<GraphStreamEvent.ApprovalRequired>().lastOrNull()
             if (approvalEv != null) {
                 emitStatus(assignment.role, "WAITING_APPROVAL", approvalEv.approval.reason)
-                if (paused == null) {
-                    paused = PausedWorkerInfo(assignment.role, childThread, assignment.modelBadge, approvalEv.approval)
-                } else {
-                    remaining.add(assignment)
-                }
+                pausedWorkers.add(
+                    PendingTeamApproval(
+                        role = assignment.role,
+                        childThreadId = childThread,
+                        modelBadge = assignment.modelBadge,
+                        approval = approvalEv.approval
+                    )
+                )
                 continue
             }
-            val completed = events.filterIsInstance<GraphStreamEvent.RunCompleted>().lastOrNull()
-            val failed = events.filterIsInstance<GraphStreamEvent.RunFailed>().lastOrNull()
+
             val summary = completed?.state?.finalAnswer
                 ?: failed?.error?.let { "Failed: $it" }
                 ?: "No output."
@@ -416,9 +509,19 @@ Return strict JSON: {"assignments":[{"role":"FILE_RAG|TERMINAL_CODE|BROWSER_RESE
             )
         }
 
-        // Preserve any unexecuted sequential assignments after a pause
-        routedAssignments.filter { it.role !in executedRoles }.forEach { remaining.add(it) }
-        return BatchWorkerOutcomes(completedReports, paused, remaining)
+        // Preserve any unexecuted sequential assignments after a pause (strip API keys before storing)
+        routedAssignments
+            .filter { it.role !in executedRoles }
+            .forEach { remaining.add(it.copy(llmConfigOverride = it.llmConfigOverride?.withoutSecrets())) }
+
+        return BatchWorkerOutcomes(
+            completedReports = completedReports,
+            pausedWorkers = pausedWorkers,
+            remainingAssignments = remaining,
+            collectedSnapshots = collectedSnapshots,
+            untrustedTaint = untrustedTaint,
+            privateDataTaint = privateDataTaint
+        )
     }
 
     private fun finalizeOrPauseTeam(
@@ -426,32 +529,61 @@ Return strict JSON: {"assignments":[{"role":"FILE_RAG|TERMINAL_CODE|BROWSER_RESE
         traceId: String,
         userPrompt: String,
         historyWithUser: List<ChatMessage>,
+        previousState: AgentGraphState?,
         policy: PermissionPolicy,
         baseConfig: LlmConfig,
         modeLabel: String,
         startMs: Long,
         completedReports: List<TeamWorkerReport>,
-        pausedWorker: PausedWorkerInfo?,
-        remainingAssignments: List<PendingTeamAssignment>
+        pausedWorkers: List<PendingTeamApproval>,
+        remainingAssignments: List<PendingTeamAssignment>,
+        collectedSnapshots: List<FileRollbackSnapshot> = emptyList(),
+        batchUntrustedTaint: Boolean = false,
+        batchPrivateDataTaint: Boolean = false,
+        extraSessionAllowedTools: Set<String> = emptySet()
     ): Flow<GraphStreamEvent> = flow {
-        if (pausedWorker != null) {
-            val parentApproval = pausedWorker.approval.copy(threadId = parentThreadId)
+        val baseParentState = previousState ?: AgentGraphState(
+            threadId = parentThreadId,
+            traceId = traceId,
+            userPrompt = userPrompt,
+            policy = policy,
+            agentMode = AgentMode.MULTI_AGENT
+        )
+        val mergedSnapshots = (baseParentState.fileSnapshots + collectedSnapshots).distinctBy { it.id }
+        val mergedSessionAllowed = baseParentState.sessionAllowedTools + extraSessionAllowedTools
+        val mergedUntrusted = baseParentState.untrustedTaint || batchUntrustedTaint
+        val mergedPrivate = baseParentState.privateDataTaint || batchPrivateDataTaint
+        val sanitizedOverride = baseParentState.activeLlmConfigOverride?.withoutSecrets()
+
+        if (pausedWorkers.isNotEmpty()) {
+            val primaryPaused = pausedWorkers.first()
+            val queuedApprovals = pausedWorkers.drop(1)
+            val parentApproval = primaryPaused.approval.copy(threadId = parentThreadId)
+            val sanitizedRemaining = remainingAssignments.map {
+                it.copy(llmConfigOverride = it.llmConfigOverride?.withoutSecrets())
+            }
             val session = PendingTeamSession(
                 parentThreadId = parentThreadId,
                 traceId = traceId,
                 userPrompt = userPrompt,
-                pausedRole = pausedWorker.role,
-                pausedChildThreadId = pausedWorker.childThreadId,
-                pausedModelBadge = pausedWorker.modelBadge,
+                pausedRole = primaryPaused.role,
+                pausedChildThreadId = primaryPaused.childThreadId,
+                pausedModelBadge = primaryPaused.modelBadge,
                 completedReports = completedReports,
-                remainingAssignments = remainingAssignments,
-                modeLabel = modeLabel
+                remainingAssignments = sanitizedRemaining,
+                modeLabel = modeLabel,
+                queuedPausedApprovals = queuedApprovals
             )
-            val pausedState = AgentGraphState(
+            val pausedState = baseParentState.copy(
                 threadId = parentThreadId,
                 traceId = traceId,
                 userPrompt = userPrompt,
                 messages = historyWithUser,
+                fileSnapshots = mergedSnapshots,
+                sessionAllowedTools = mergedSessionAllowed,
+                untrustedTaint = mergedUntrusted,
+                privateDataTaint = mergedPrivate,
+                activeLlmConfigOverride = sanitizedOverride,
                 pendingApproval = parentApproval,
                 pendingTeamSession = session,
                 status = GraphRunStatus.WAITING_APPROVAL,
@@ -471,7 +603,11 @@ Return strict JSON: {"assignments":[{"role":"FILE_RAG|TERMINAL_CODE|BROWSER_RESE
                 status = "PAUSED",
                 startMs = startMs,
                 endMs = System.currentTimeMillis(),
-                attributes = mapOf("paused_role" to pausedWorker.role.name, "completed_workers" to completedReports.size.toString())
+                attributes = mapOf(
+                    "paused_role" to primaryPaused.role.name,
+                    "queued_approvals" to queuedApprovals.size.toString(),
+                    "completed_workers" to completedReports.size.toString()
+                )
             )
             traceStore.recordSpan(span)
             emit(GraphStreamEvent.SpanRecorded(span))
@@ -531,11 +667,16 @@ Return strict JSON: {"assignments":[{"role":"FILE_RAG|TERMINAL_CODE|BROWSER_RESE
         traceStore.recordSpan(span)
         emit(GraphStreamEvent.SpanRecorded(span))
 
-        val finalState = AgentGraphState(
+        val finalState = baseParentState.copy(
             threadId = parentThreadId,
             traceId = traceId,
             userPrompt = userPrompt,
             messages = historyWithUser + msg,
+            fileSnapshots = mergedSnapshots,
+            sessionAllowedTools = mergedSessionAllowed,
+            untrustedTaint = mergedUntrusted,
+            privateDataTaint = mergedPrivate,
+            activeLlmConfigOverride = sanitizedOverride,
             finalAnswer = finalAnswer,
             pendingApproval = null,
             pendingTeamSession = null,
@@ -591,6 +732,6 @@ Return strict JSON: {"assignments":[{"role":"FILE_RAG|TERMINAL_CODE|BROWSER_RESE
                 )
             )
             resp.content.trim().takeIf { it.length >= 20 }
-        }.getOrNull()
+        }.onFailure { if (it is CancellationException) throw it }.getOrNull()
     }
 }

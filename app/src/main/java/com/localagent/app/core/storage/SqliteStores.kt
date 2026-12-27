@@ -11,37 +11,86 @@ internal val storeJson = Json {
     encodeDefaults = true
 }
 
-class SqliteCheckpointStore(private val dbHelper: LocalAgentDbHelper) : CheckpointStore {
+internal fun parseGraphRunStatus(raw: String?): GraphRunStatus {
+    if (raw.isNullOrBlank()) return GraphRunStatus.FAILED
+    return runCatching { GraphRunStatus.valueOf(raw) }.getOrDefault(GraphRunStatus.FAILED)
+}
+
+internal fun extractLastPreview(state: AgentGraphState): String {
+    val msgPreview = state.messages
+        .lastOrNull { it.role != ChatRole.SYSTEM && it.content.isNotBlank() }
+        ?.content?.trim()
+    return (msgPreview ?: state.finalAnswer?.trim().orEmpty()).take(160)
+}
+
+class SqliteCheckpointStore(
+    private val dbHelper: LocalAgentDbHelper,
+    private val maxCheckpointsPerThread: Int = MAX_CHECKPOINTS_PER_THREAD
+) : CheckpointStore {
+
     override fun saveCheckpoint(record: CheckpointRecord) {
-        val cv = ContentValues().apply {
+        val db = dbHelper.writableDatabase
+        val stateJson = storeJson.encodeToString(record.state)
+        val cpCv = ContentValues().apply {
             put("checkpoint_id", record.checkpointId)
             put("thread_id", record.threadId)
             put("parent_checkpoint_id", record.parentCheckpointId)
-            put("state_json", storeJson.encodeToString(record.state))
+            put("state_json", stateJson)
             put("status", record.status.name)
             put("updated_at", record.updatedAtMs)
         }
-        dbHelper.writableDatabase.insertWithOnConflict(
-            "checkpoints", null, cv, SQLiteDatabase.CONFLICT_REPLACE
-        )
+        val summaryCv = ContentValues().apply {
+            put("thread_id", record.threadId)
+            put("user_prompt", record.state.userPrompt)
+            put("status", record.status.name)
+            put("step_count", record.state.stepCount)
+            put("updated_at", record.updatedAtMs)
+            put("message_count", record.state.messages.count { it.role != ChatRole.SYSTEM })
+            put("last_preview", extractLastPreview(record.state))
+        }
+        db.beginTransaction()
+        try {
+            db.insertWithOnConflict("checkpoints", null, cpCv, SQLiteDatabase.CONFLICT_REPLACE)
+            db.insertWithOnConflict("thread_summaries", null, summaryCv, SQLiteDatabase.CONFLICT_REPLACE)
+            if (maxCheckpointsPerThread > 0) {
+                db.execSQL(
+                    """
+                    DELETE FROM checkpoints
+                    WHERE thread_id = ?
+                      AND rowid NOT IN (
+                          SELECT rowid FROM checkpoints
+                          WHERE thread_id = ?
+                          ORDER BY updated_at DESC, rowid DESC
+                          LIMIT ?
+                      )
+                    """.trimIndent(),
+                    arrayOf(record.threadId, record.threadId, maxCheckpointsPerThread.toString())
+                )
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
     }
 
     override fun getLatestCheckpoint(threadId: String): CheckpointRecord? {
         val db = dbHelper.readableDatabase
         db.rawQuery(
             "SELECT checkpoint_id, thread_id, parent_checkpoint_id, state_json, status, updated_at " +
-                "FROM checkpoints WHERE thread_id = ? ORDER BY updated_at DESC LIMIT 1",
+                "FROM checkpoints WHERE thread_id = ? ORDER BY updated_at DESC, rowid DESC LIMIT 1",
             arrayOf(threadId)
         ).use { c ->
             if (!c.moveToFirst()) return null
-            return CheckpointRecord(
-                checkpointId = c.getString(0),
-                threadId = c.getString(1),
-                parentCheckpointId = c.getString(2),
-                state = storeJson.decodeFromString(c.getString(3)),
-                status = GraphRunStatus.valueOf(c.getString(4)),
-                updatedAtMs = c.getLong(5)
-            )
+            return runCatching {
+                CheckpointRecord(
+                    checkpointId = c.getString(0),
+                    threadId = c.getString(1),
+                    parentCheckpointId = c.getString(2),
+                    state = storeJson.decodeFromString(c.getString(3)),
+                    status = parseGraphRunStatus(c.getString(4)),
+                    updatedAtMs = c.getLong(5)
+                )
+            }.getOrNull()
         }
     }
 
@@ -49,51 +98,140 @@ class SqliteCheckpointStore(private val dbHelper: LocalAgentDbHelper) : Checkpoi
         val list = mutableListOf<CheckpointRecord>()
         dbHelper.readableDatabase.rawQuery(
             "SELECT checkpoint_id, thread_id, parent_checkpoint_id, state_json, status, updated_at " +
-                "FROM checkpoints WHERE thread_id = ? ORDER BY updated_at ASC",
+                "FROM checkpoints WHERE thread_id = ? ORDER BY updated_at ASC, rowid ASC",
             arrayOf(threadId)
         ).use { c ->
             while (c.moveToNext()) {
-                list.add(
+                runCatching {
                     CheckpointRecord(
                         checkpointId = c.getString(0),
                         threadId = c.getString(1),
                         parentCheckpointId = c.getString(2),
                         state = storeJson.decodeFromString(c.getString(3)),
-                        status = GraphRunStatus.valueOf(c.getString(4)),
+                        status = parseGraphRunStatus(c.getString(4)),
                         updatedAtMs = c.getLong(5)
                     )
-                )
+                }.getOrNull()?.let { list.add(it) }
+            }
+        }
+        return list
+    }
+
+    override fun listThreadSummaries(): List<ThreadSummary> {
+        val list = mutableListOf<ThreadSummary>()
+        dbHelper.readableDatabase.rawQuery(
+            "SELECT thread_id, user_prompt, status, step_count, updated_at, message_count, last_preview " +
+                "FROM thread_summaries ORDER BY updated_at DESC",
+            null
+        ).use { c ->
+            while (c.moveToNext()) {
+                runCatching {
+                    ThreadSummary(
+                        threadId = c.getString(0),
+                        userPrompt = c.getString(1).orEmpty(),
+                        status = parseGraphRunStatus(c.getString(2)),
+                        stepCount = c.getInt(3),
+                        updatedAtMs = c.getLong(4),
+                        messageCount = c.getInt(5),
+                        lastPreview = c.getString(6).orEmpty()
+                    )
+                }.getOrNull()?.let { list.add(it) }
             }
         }
         return list
     }
 
     override fun listThreads(): List<CheckpointRecord> {
-        val latest = LinkedHashMap<String, CheckpointRecord>()
+        // Prefer lightweight thread_summaries table so large state_json blobs never hit the 2 MB CursorWindow limit.
+        val summaries = listThreadSummaries()
+        if (summaries.isNotEmpty()) {
+            return summaries.map { s ->
+                CheckpointRecord(
+                    threadId = s.threadId,
+                    checkpointId = "summary-${s.threadId}",
+                    parentCheckpointId = null,
+                    state = AgentGraphState(
+                        threadId = s.threadId,
+                        traceId = "",
+                        userPrompt = s.userPrompt,
+                        status = s.status,
+                        stepCount = s.stepCount,
+                        finalAnswer = s.lastPreview.takeIf { it.isNotBlank() },
+                        updatedAtMs = s.updatedAtMs
+                    ),
+                    status = s.status,
+                    updatedAtMs = s.updatedAtMs
+                )
+            }
+        }
+
+        // Safe fallback if rows exist only in checkpoints (latest-per-thread subquery + per-row runCatching).
+        val list = mutableListOf<CheckpointRecord>()
         dbHelper.readableDatabase.rawQuery(
-            "SELECT checkpoint_id, thread_id, parent_checkpoint_id, state_json, status, updated_at " +
-                "FROM checkpoints ORDER BY updated_at DESC",
+            """
+            SELECT c.checkpoint_id, c.thread_id, c.parent_checkpoint_id, c.state_json, c.status, c.updated_at
+            FROM checkpoints c
+            WHERE c.rowid = (
+                SELECT c2.rowid
+                FROM checkpoints c2
+                WHERE c2.thread_id = c.thread_id
+                ORDER BY c2.updated_at DESC, c2.rowid DESC
+                LIMIT 1
+            )
+            ORDER BY c.updated_at DESC, c.rowid DESC
+            """.trimIndent(),
             null
         ).use { c ->
             while (c.moveToNext()) {
-                val threadId = c.getString(1)
-                if (!latest.containsKey(threadId)) {
-                    latest[threadId] = CheckpointRecord(
+                runCatching {
+                    val threadId = c.getString(1)
+                    val status = parseGraphRunStatus(c.getString(4))
+                    val updatedAt = c.getLong(5)
+                    val decodedState = runCatching {
+                        storeJson.decodeFromString<AgentGraphState>(c.getString(3))
+                    }.getOrElse {
+                        AgentGraphState(
+                            threadId = threadId,
+                            traceId = "",
+                            userPrompt = "",
+                            status = status,
+                            updatedAtMs = updatedAt
+                        )
+                    }
+                    CheckpointRecord(
                         checkpointId = c.getString(0),
                         threadId = threadId,
                         parentCheckpointId = c.getString(2),
-                        state = storeJson.decodeFromString(c.getString(3)),
-                        status = GraphRunStatus.valueOf(c.getString(4)),
-                        updatedAtMs = c.getLong(5)
+                        state = decodedState,
+                        status = status,
+                        updatedAtMs = updatedAt
                     )
-                }
+                }.getOrNull()?.let { list.add(it) }
             }
         }
-        return latest.values.toList()
+        return list
     }
 
     override fun deleteThread(threadId: String) {
-        dbHelper.writableDatabase.delete("checkpoints", "thread_id = ?", arrayOf(threadId))
+        val db = dbHelper.writableDatabase
+        db.beginTransaction()
+        try {
+            db.delete("checkpoints", "thread_id = ?", arrayOf(threadId))
+            db.delete("thread_summaries", "thread_id = ?", arrayOf(threadId))
+            db.delete("traces", "thread_id = ?", arrayOf(threadId))
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    override fun getStorageHealthStats(): StorageHealthStats = dbHelper.getStorageHealthStats()
+
+    override fun pruneAndVacuum(): StorageHealthStats =
+        dbHelper.pruneAndVacuum(maxCheckpointsPerThread = maxCheckpointsPerThread)
+
+    companion object {
+        const val MAX_CHECKPOINTS_PER_THREAD = 15
     }
 }
 
@@ -191,7 +329,7 @@ class SqliteRagStore(private val dbHelper: LocalAgentDbHelper) : RagStore {
             null
         ).use { c ->
             while (c.moveToNext()) {
-                list.add(
+                runCatching {
                     RagChunkRecord(
                         chunkId = c.getString(0),
                         docId = c.getString(1),
@@ -200,7 +338,7 @@ class SqliteRagStore(private val dbHelper: LocalAgentDbHelper) : RagStore {
                         embedding = storeJson.decodeFromString(c.getString(4)),
                         tokenCount = c.getInt(5)
                     )
-                )
+                }.getOrNull()?.let { list.add(it) }
             }
         }
         return list
@@ -270,7 +408,7 @@ class SqliteNotesTasksStore(private val dbHelper: LocalAgentDbHelper) : NotesTas
             "SELECT id, title, content, tags_json, updated_at FROM notes ORDER BY updated_at DESC", null
         ).use { c ->
             while (c.moveToNext()) {
-                list.add(
+                runCatching {
                     NoteRecord(
                         id = c.getString(0),
                         title = c.getString(1),
@@ -278,7 +416,7 @@ class SqliteNotesTasksStore(private val dbHelper: LocalAgentDbHelper) : NotesTas
                         tags = storeJson.decodeFromString(c.getString(3)),
                         updatedAtMs = c.getLong(4)
                     )
-                )
+                }.getOrNull()?.let { list.add(it) }
             }
         }
         return list
@@ -372,8 +510,13 @@ class SqliteNotesTasksStore(private val dbHelper: LocalAgentDbHelper) : NotesTas
     }
 }
 
-class SqliteTraceStore(private val dbHelper: LocalAgentDbHelper) : TraceStore {
+class SqliteTraceStore(
+    private val dbHelper: LocalAgentDbHelper,
+    private val maxTraceRows: Int = MAX_TRACE_ROWS
+) : TraceStore {
+
     override fun recordSpan(span: TraceSpan) {
+        val db = dbHelper.writableDatabase
         val cv = ContentValues().apply {
             put("span_id", span.spanId)
             put("trace_id", span.traceId)
@@ -386,20 +529,44 @@ class SqliteTraceStore(private val dbHelper: LocalAgentDbHelper) : TraceStore {
             put("end_ms", span.endMs)
             put("attributes_json", storeJson.encodeToString(span.attributes))
         }
-        dbHelper.writableDatabase.insertWithOnConflict("traces", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        db.beginTransaction()
+        try {
+            db.insertWithOnConflict("traces", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            if (maxTraceRows > 0) {
+                val count = db.rawQuery("SELECT COUNT(*) FROM traces", null).use { c ->
+                    if (c.moveToFirst()) c.getLong(0) else 0L
+                }
+                if (count > maxTraceRows) {
+                    db.execSQL(
+                        """
+                        DELETE FROM traces
+                        WHERE rowid NOT IN (
+                            SELECT rowid FROM traces
+                            ORDER BY start_ms DESC, rowid DESC
+                            LIMIT ?
+                        )
+                        """.trimIndent(),
+                        arrayOf(maxTraceRows.toString())
+                    )
+                }
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
     }
 
     override fun listSpans(threadId: String?, limit: Int): List<TraceSpan> {
         val list = mutableListOf<TraceSpan>()
         val sql = if (threadId == null) {
-            "SELECT span_id, trace_id, parent_span_id, thread_id, name, node_name, status, start_ms, end_ms, attributes_json FROM traces ORDER BY start_ms DESC LIMIT ?"
+            "SELECT span_id, trace_id, parent_span_id, thread_id, name, node_name, status, start_ms, end_ms, attributes_json FROM traces ORDER BY start_ms DESC, rowid DESC LIMIT ?"
         } else {
-            "SELECT span_id, trace_id, parent_span_id, thread_id, name, node_name, status, start_ms, end_ms, attributes_json FROM traces WHERE thread_id = ? ORDER BY start_ms DESC LIMIT ?"
+            "SELECT span_id, trace_id, parent_span_id, thread_id, name, node_name, status, start_ms, end_ms, attributes_json FROM traces WHERE thread_id = ? ORDER BY start_ms DESC, rowid DESC LIMIT ?"
         }
         val args = if (threadId == null) arrayOf(limit.toString()) else arrayOf(threadId, limit.toString())
         dbHelper.readableDatabase.rawQuery(sql, args).use { c ->
             while (c.moveToNext()) {
-                list.add(
+                runCatching {
                     TraceSpan(
                         spanId = c.getString(0),
                         traceId = c.getString(1),
@@ -410,9 +577,11 @@ class SqliteTraceStore(private val dbHelper: LocalAgentDbHelper) : TraceStore {
                         status = c.getString(6),
                         startMs = c.getLong(7),
                         endMs = c.getLong(8),
-                        attributes = storeJson.decodeFromString(c.getString(9))
+                        attributes = runCatching {
+                            storeJson.decodeFromString<Map<String, String>>(c.getString(9))
+                        }.getOrDefault(emptyMap())
                     )
-                )
+                }.getOrNull()?.let { list.add(it) }
             }
         }
         return list
@@ -421,21 +590,35 @@ class SqliteTraceStore(private val dbHelper: LocalAgentDbHelper) : TraceStore {
     override fun clear() {
         dbHelper.writableDatabase.delete("traces", null, null)
     }
+
+    companion object {
+        const val MAX_TRACE_ROWS = 2_000
+    }
 }
 
 class SqliteModelRegistryStore(private val dbHelper: LocalAgentDbHelper) : ModelRegistryStore {
     override fun upsertModel(model: LocalModelInfo) {
-        val cv = ContentValues().apply {
-            put("id", model.id)
-            put("name", model.name)
-            put("file_path", model.filePath)
-            put("size_bytes", model.sizeBytes)
-            put("quant", model.quant)
-            put("context_length", model.contextLength)
-            put("source_url", model.sourceUrl)
-            put("is_active", if (model.isActive) 1 else 0)
+        val db = dbHelper.writableDatabase
+        db.beginTransaction()
+        try {
+            if (model.isActive) {
+                db.execSQL("UPDATE local_models SET is_active = 0 WHERE id != ?", arrayOf(model.id))
+            }
+            val cv = ContentValues().apply {
+                put("id", model.id)
+                put("name", model.name)
+                put("file_path", model.filePath)
+                put("size_bytes", model.sizeBytes)
+                put("quant", model.quant)
+                put("context_length", model.contextLength)
+                put("source_url", model.sourceUrl)
+                put("is_active", if (model.isActive) 1 else 0)
+            }
+            db.insertWithOnConflict("local_models", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
         }
-        dbHelper.writableDatabase.insertWithOnConflict("local_models", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
     }
 
     override fun listModels(): List<LocalModelInfo> {
@@ -483,15 +666,22 @@ class SqliteModelRegistryStore(private val dbHelper: LocalAgentDbHelper) : Model
     }
 }
 
-class SqliteMcpServerConfigStore(private val dbHelper: LocalAgentDbHelper) : McpServerConfigStore {
+class SqliteMcpServerConfigStore(
+    private val dbHelper: LocalAgentDbHelper,
+    private val secretCodec: (String) -> String = { it },
+    private val secretDecoder: (String) -> String = { it }
+) : McpServerConfigStore {
     override fun upsertServer(server: McpServerConfig) {
+        val encodedAuth = if (server.authHeader.isBlank()) "" else {
+            runCatching { secretCodec(server.authHeader) }.getOrDefault(server.authHeader)
+        }
         val cv = ContentValues().apply {
             put("id", server.id)
             put("name", server.name)
             put("transport_type", server.transportType)
             put("endpoint_url", server.endpointUrl)
             put("enabled", if (server.enabled) 1 else 0)
-            put("auth_header", server.authHeader)
+            put("auth_header", encodedAuth)
         }
         dbHelper.writableDatabase.insertWithOnConflict("mcp_servers", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
     }
@@ -503,6 +693,10 @@ class SqliteMcpServerConfigStore(private val dbHelper: LocalAgentDbHelper) : Mcp
             null
         ).use { c ->
             while (c.moveToNext()) {
+                val rawAuth = if (c.columnCount > 5 && !c.isNull(5)) c.getString(5) else ""
+                val decodedAuth = if (rawAuth.isBlank()) "" else {
+                    runCatching { secretDecoder(rawAuth) }.getOrDefault("")
+                }
                 list.add(
                     McpServerConfig(
                         id = c.getString(0),
@@ -510,7 +704,7 @@ class SqliteMcpServerConfigStore(private val dbHelper: LocalAgentDbHelper) : Mcp
                         transportType = c.getString(2),
                         endpointUrl = c.getString(3),
                         enabled = c.getInt(4) == 1,
-                        authHeader = if (c.columnCount > 5 && !c.isNull(5)) c.getString(5) else ""
+                        authHeader = decodedAuth
                     )
                 )
             }

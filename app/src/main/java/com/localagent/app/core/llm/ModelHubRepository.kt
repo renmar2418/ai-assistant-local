@@ -3,6 +3,7 @@ package com.localagent.app.core.llm
 import android.app.ActivityManager
 import android.content.Context
 import android.net.Uri
+import android.os.StatFs
 import com.localagent.app.core.model.*
 import com.localagent.app.core.storage.ModelRegistryStore
 import kotlinx.coroutines.CancellationException
@@ -20,11 +21,22 @@ import java.io.RandomAccessFile
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 
+data class GgufRamEstimate(
+    val modelMb: Long,
+    val kvCacheMb: Long,
+    val overheadMb: Long,
+    val totalMb: Long,
+    val availableRamMb: Long,
+    val fitsComfortably: Boolean,
+    val warning: String? = null
+)
+
 /**
  * Built-in Offline Model Library:
  * - Curated starter picks (Gemma, Qwen, Llama, Phi — all live-verified single-file GGUFs)
  * - Live Hugging Face GGUF repository search & recursive subfolder file listing
- * - Resumable HTTP Range downloader with automatic HTTP 416 reset & optional HF token auth
+ * - Resumable HTTP Range downloader with automatic HTTP 416 reset, split-shard rejection, StatFs storage guard & optional HF token auth
+ * - Smart Local GGUF RAM Estimator & Quick Benchmark helper
  * - Bring-your-own .gguf importer via SAF
  */
 class ModelHubRepository(
@@ -65,6 +77,59 @@ class ModelHubRepository(
         am.getMemoryInfo(mi)
         return mi.totalMem to mi.availMem
     }
+
+    fun availableStorageBytes(): Long {
+        val statFsBytes = runCatching {
+            if (context != null) {
+                StatFs(modelsDir.absolutePath).availableBytes
+            } else {
+                0L
+            }
+        }.getOrDefault(0L)
+        if (statFsBytes > 0L) return statFsBytes
+        return runCatching { modelsDir.usableSpace }.getOrDefault(Long.MAX_VALUE)
+    }
+
+    fun estimateGgufRam(
+        modelFileBytes: Long,
+        nCtx: Int = 2048,
+        quantKv: Boolean = true
+    ): GgufRamEstimate {
+        val breakdown = LlamaCppBridge.estimateGgufRamBreakdown(modelFileBytes, nCtx, quantKv)
+        val (totalRamBytes, availRamBytes) = getDeviceMemoryInfo()
+        val availableRamMb = (availRamBytes / (1024L * 1024L)).coerceAtLeast(0L)
+        val totalRamMb = (totalRamBytes / (1024L * 1024L)).coerceAtLeast(0L)
+        val comfortableCeiling = if (totalRamMb > 0L) {
+            minOf((availableRamMb * 0.85).toLong(), (totalRamMb * 0.65).toLong())
+        } else {
+            (availableRamMb * 0.85).toLong()
+        }
+        val fitsComfortably = breakdown.totalMb <= comfortableCeiling
+        val warning = when {
+            breakdown.totalMb > availableRamMb ->
+                "Estimated RAM (${breakdown.totalMb} MB) exceeds available RAM (${availableRamMb} MB) — high risk of OOM kill. Lower context length or use a smaller quant."
+            !fitsComfortably ->
+                "Tight RAM fit (${breakdown.totalMb} MB estimated vs ${availableRamMb} MB free). Close background apps or use 2048 context."
+            else -> null
+        }
+        return GgufRamEstimate(
+            modelMb = breakdown.modelMb,
+            kvCacheMb = breakdown.kvCacheMb,
+            overheadMb = breakdown.overheadMb,
+            totalMb = breakdown.totalMb,
+            availableRamMb = availableRamMb,
+            fitsComfortably = fitsComfortably,
+            warning = warning
+        )
+    }
+
+    fun estimateCatalogEntryRam(entry: ModelCatalogEntry, nCtx: Int = 2048): GgufRamEstimate {
+        val bytes = (entry.approxSizeGb * 1024.0 * 1024.0 * 1024.0).toLong().coerceAtLeast(0L)
+        return estimateGgufRam(bytes, nCtx)
+    }
+
+    suspend fun benchmarkActiveModel(maxGenTokens: Int = 24): LlamaCppBridge.LocalBenchmarkResult =
+        LlamaCppBridge.benchmarkActiveModel(maxGenTokens = maxGenTokens)
 
     fun curatedCatalog(): List<ModelCatalogEntry> = listOf(
         ModelCatalogEntry(
@@ -245,7 +310,7 @@ class ModelHubRepository(
                         )
                     }.sortedWith(
                         // Single-file GGUFs ahead of split shards (-00001-of-...), then smallest first
-                        compareBy<HfRepoFile> { it.fileName.contains(Regex("-\\d{5}-of-\\d{5}")) }
+                        compareBy<HfRepoFile> { isSplitGgufShard(it.fileName) }
                             .thenBy { it.sizeBytes }
                     )
                 }
@@ -254,23 +319,49 @@ class ModelHubRepository(
 
     /**
      * Downloads a .gguf file with HTTP Range resume support into app-private models directory.
-     * Automatically resets stale .part files on HTTP 416 and reports clear errors for gated HTTP 401/403 repos.
+     * Rejects standalone split GGUF shards (`-00001-of-0000N`), verifies free storage via `StatFs`,
+     * automatically resets stale .part files on HTTP 416, and reports clear errors for gated HTTP 401/403 repos.
      */
     fun downloadModel(
         modelId: String,
         displayName: String,
         fileName: String,
         downloadUrl: String,
-        quant: String = inferQuant(fileName)
+        quant: String = inferQuant(fileName),
+        expectedSizeBytes: Long = 0L
     ): Flow<DownloadProgress> = flow {
         val baseName = fileName.substringAfterLast('/')
         val safeName = baseName.replace(Regex("[^A-Za-z0-9._-]"), "_")
+
+        if (isSplitGgufShard(baseName)) {
+            emit(
+                DownloadProgress(
+                    modelId = modelId,
+                    fileName = safeName,
+                    bytesDownloaded = 0L,
+                    totalBytes = expectedSizeBytes,
+                    isRunning = false,
+                    error = "Split GGUF shard '$baseName' cannot be loaded standalone. Select a single-file .gguf quantization instead."
+                )
+            )
+            return@flow
+        }
+
         val finalFile = File(modelsDir, safeName)
         val partFile = File(modelsDir, "$safeName.part")
         var existingBytes = if (partFile.exists()) partFile.length() else 0L
         var retriedAfter416 = false
 
-        emit(DownloadProgress(modelId, safeName, existingBytes, 0L, isRunning = true))
+        if (expectedSizeBytes > 0L) {
+            val remainingNeeded = (expectedSizeBytes - existingBytes).coerceAtLeast(0L)
+            val storageErr = checkFreeStorageError(remainingNeeded)
+            if (storageErr != null) {
+                emit(DownloadProgress(modelId, safeName, existingBytes, expectedSizeBytes, isRunning = false, error = storageErr))
+                return@flow
+            }
+        }
+
+        emit(DownloadProgress(modelId, safeName, existingBytes, expectedSizeBytes, isRunning = true))
 
         try {
             while (true) {
@@ -308,6 +399,14 @@ class ModelHubRepository(
                     val body = resp.body ?: error("Empty download response")
                     val contentLength = body.contentLength()
                     val totalBytes = if (contentLength > 0L) existingBytes + contentLength else 0L
+
+                    if (contentLength > 0L) {
+                        val storageErr = checkFreeStorageError(contentLength)
+                        if (storageErr != null) {
+                            emit(DownloadProgress(modelId, safeName, existingBytes, totalBytes, isRunning = false, error = storageErr))
+                            return@flow
+                        }
+                    }
 
                     val out = if (isResumed) {
                         val raf = RandomAccessFile(partFile, "rw")
@@ -423,8 +522,28 @@ class ModelHubRepository(
         registry.deleteModel(model.id)
     }
 
+    private fun checkFreeStorageError(neededBytes: Long): String? {
+        if (neededBytes <= 0L) return null
+        val availBytes = availableStorageBytes()
+        if (availBytes <= 0L) return null
+        val safetyMargin = if (neededBytes > 10L * 1024L * 1024L) 64L * 1024L * 1024L else 0L
+        if (availBytes < neededBytes + safetyMargin) {
+            val needMb = (neededBytes / (1024L * 1024L)).coerceAtLeast(1L)
+            val availMb = availBytes / (1024L * 1024L)
+            return "Not enough free storage: requires ~${needMb} MB, only ${availMb} MB available."
+        }
+        return null
+    }
+
     private fun inferQuant(fileName: String): String {
         val match = Regex("(Q[2-8]_[A-Z0-9_]+|IQ[1-4]_[A-Z0-9_]+|F16|BF16)", RegexOption.IGNORE_CASE).find(fileName)
         return match?.value?.uppercase() ?: "GGUF"
+    }
+
+    companion object {
+        private val SPLIT_GGUF_REGEX = Regex("-\\d{5}-of-\\d{5}(?=\\.gguf$|$)", RegexOption.IGNORE_CASE)
+
+        fun isSplitGgufShard(fileName: String): Boolean =
+            SPLIT_GGUF_REGEX.containsMatchIn(fileName.substringAfterLast('/'))
     }
 }

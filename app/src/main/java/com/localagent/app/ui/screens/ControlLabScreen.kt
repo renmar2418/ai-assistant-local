@@ -25,10 +25,16 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
+import com.localagent.app.ui.designsystem.StudioBadge
+import com.localagent.app.ui.designsystem.StudioBorders
 import com.localagent.app.ui.designsystem.StudioCard
+import com.localagent.app.ui.designsystem.StudioRadii
 import com.localagent.app.ui.designsystem.StudioSectionHeader
 import com.localagent.app.ui.theme.LocalAgentColors
 import com.localagent.app.ui.theme.ThemePreference
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 @Composable
 fun ControlLabScreen(state: MainUiState, vm: MainViewModel) {
@@ -43,6 +49,11 @@ fun ControlLabScreen(state: MainUiState, vm: MainViewModel) {
     var noteTitle by remember { mutableStateOf("") }
     var noteBody by remember { mutableStateOf("") }
     var taskTitle by remember { mutableStateOf("") }
+    var showResetSecretsDialog by remember { mutableStateOf(false) }
+
+    LaunchedEffect(Unit) {
+        vm.refreshSecurityStorageHealth()
+    }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize().background(cs.background),
@@ -168,6 +179,138 @@ fun ControlLabScreen(state: MainUiState, vm: MainViewModel) {
                         "Max Steps: ${state.policy.maxSteps} · Recursion Limit: ${state.policy.recursionLimit} · Token Budget: ${state.policy.tokenBudget}",
                         fontSize = 11.sp, color = cs.onSurfaceVariant
                     )
+                }
+            }
+        }
+
+        // Wave 1 Add-On Pack 1: Security & Storage Health Card
+        item {
+            val health = state.storageHealth
+            val timeFmt = remember { SimpleDateFormat("HH:mm:ss", Locale.US) }
+            StudioCard {
+                StudioSectionHeader(
+                    title = "Security & Storage Health",
+                    trailing = {
+                        IconButton(
+                            onClick = { vm.refreshSecurityStorageHealth() },
+                            modifier = Modifier.size(26.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.Refresh,
+                                contentDescription = "Refresh health",
+                                tint = cs.onSurfaceVariant,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    StudioBadge(
+                        label = if (state.keystoreHardwareBacked) "Keystore AES-256-GCM · HW" else "Keystore AES-256-GCM",
+                        color = ext.success,
+                        leadingDot = true
+                    )
+                    StudioBadge(
+                        label = "Protected Harness Files Guard",
+                        color = cs.primary,
+                        leadingDot = true
+                    )
+                }
+                if (health != null) {
+                    val dbKb = health.dbSizeBytes / 1024L
+                    val walKb = health.walSizeBytes / 1024L
+                    val snapKb = state.snapshotDiskBytes / 1024L
+                    Text(
+                        "SQLite v${health.dbVersion} · DB ${dbKb} KB (+ WAL ${walKb} KB) · Snapshots ${snapKb} KB",
+                        fontSize = 11.5.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = cs.onSurface
+                    )
+                    Text(
+                        "Checkpoints: ${health.checkpointCount} (${health.threadCount} threads) · Traces: ${health.traceCount} · RAG: ${health.ragDocumentCount} docs (${health.ragChunkCount} chunks)",
+                        fontSize = 11.sp,
+                        color = cs.onSurfaceVariant
+                    )
+                } else {
+                    Text(
+                        "Snapshots (.harness/snapshots/): ${state.snapshotDiskBytes / 1024L} KB",
+                        fontSize = 11.sp,
+                        color = cs.onSurfaceVariant
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    FilledTonalButton(
+                        onClick = { vm.pruneAndVacuumDatabase() },
+                        shape = RoundedCornerShape(StudioRadii.md),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.CleaningServices, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(5.dp))
+                        Text("Prune & Vacuum DB", fontSize = 11.5.sp)
+                    }
+                    OutlinedButton(
+                        onClick = { showResetSecretsDialog = true },
+                        shape = RoundedCornerShape(StudioRadii.md),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.KeyOff, contentDescription = null, tint = ext.danger, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(5.dp))
+                        Text("Reset All Secrets", fontSize = 11.5.sp, color = ext.danger)
+                    }
+                }
+
+                if (state.securityAuditEvents.isNotEmpty()) {
+                    HorizontalDivider(color = ext.hairline, thickness = StudioBorders.hairline)
+                    Text(
+                        "Recent Security Blocks (${state.securityAuditEvents.size})",
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = ext.warning
+                    )
+                    state.securityAuditEvents.take(6).forEach { ev ->
+                        Surface(
+                            color = cs.surfaceVariant.copy(alpha = 0.55f),
+                            shape = RoundedCornerShape(StudioRadii.sm),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .border(StudioBorders.hairline, ext.warning.copy(alpha = 0.35f), RoundedCornerShape(StudioRadii.sm))
+                        ) {
+                            Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text(
+                                        ev.category,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = ext.warning
+                                    )
+                                    Text(
+                                        ev.toolName,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 10.sp,
+                                        color = cs.primary,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Text(
+                                        timeFmt.format(Date(ev.timestampMs)),
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 9.5.sp,
+                                        color = cs.onSurfaceVariant
+                                    )
+                                }
+                                Text(ev.summary, fontSize = 11.sp, color = cs.onSurface, maxLines = 2)
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -310,5 +453,34 @@ fun ControlLabScreen(state: MainUiState, vm: MainViewModel) {
                 }
             }
         }
+    }
+
+    if (showResetSecretsDialog) {
+        AlertDialog(
+            onDismissRequest = { showResetSecretsDialog = false },
+            title = { Text("Reset All Secrets?") },
+            text = {
+                Text(
+                    "This will permanently wipe all saved cloud API keys, your GitHub PAT, Hugging Face token, and MCP auth headers, and rotate the Android Keystore encryption key.",
+                    fontSize = 13.sp
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showResetSecretsDialog = false
+                        vm.resetAllSecretsConfirmed()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = ext.danger, contentColor = cs.onError)
+                ) {
+                    Text("Wipe & Rotate Key", fontSize = 12.sp)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showResetSecretsDialog = false }) {
+                    Text("Cancel", fontSize = 12.sp)
+                }
+            }
+        )
     }
 }

@@ -6,11 +6,14 @@ import com.localagent.app.core.model.ToolCategory
 import com.localagent.app.core.model.ToolRiskLevel
 import com.localagent.app.core.storage.McpServerConfigStore
 import com.localagent.app.core.tools.AgentTool
+import com.localagent.app.core.tools.FileAccessManager
 import com.localagent.app.core.tools.ToolDefinition
 import com.localagent.app.core.tools.ToolExecutionContext
 import com.localagent.app.core.tools.ToolRegistry
 import com.localagent.app.core.tools.ToolResult
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.*
@@ -20,14 +23,12 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 
 class HttpMcpClient(
     private val config: McpServerConfig,
-    private val httpClient: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
-        .build()
+    private val httpClient: OkHttpClient = sharedHttpClient
 ) : McpTransport {
     override val serverId: String = config.id
     override val serverName: String = config.name
@@ -42,7 +43,9 @@ class HttpMcpClient(
             .post(body)
         applyAuthHeader(reqBuilder, config.authHeader)
         httpClient.newCall(reqBuilder.build()).execute().use { resp ->
-            val raw = resp.body?.string().orEmpty()
+            val raw = resp.body?.byteStream()?.use { stream ->
+                FileAccessManager.readStreamBounded(stream, MAX_MCP_RESPONSE_BYTES, config.endpointUrl)
+            }.orEmpty()
             if (!resp.isSuccessful) {
                 JsonRpcResponse(id = request.id, error = JsonRpcError(resp.code, "MCP HTTP ${resp.code}: ${raw.take(200)}"))
             } else {
@@ -54,6 +57,15 @@ class HttpMcpClient(
     }
 
     companion object {
+        private const val MAX_MCP_RESPONSE_BYTES = 2L * 1024L * 1024L
+
+        val sharedHttpClient: OkHttpClient by lazy {
+            OkHttpClient.Builder()
+                .connectTimeout(15, TimeUnit.SECONDS)
+                .readTimeout(30, TimeUnit.SECONDS)
+                .build()
+        }
+
         fun applyAuthHeader(builder: Request.Builder, rawAuth: String) {
             val trimmed = rawAuth.trim()
             if (trimmed.isEmpty()) return
@@ -98,24 +110,26 @@ class HttpMcpClient(
 class McpClientManager(
     val localServer: LocalMcpServer,
     private val serverConfigStore: McpServerConfigStore,
-    private val toolRegistry: ToolRegistry
+    private val toolRegistry: ToolRegistry,
+    private val httpClient: OkHttpClient = HttpMcpClient.sharedHttpClient
 ) {
     private val json = Json { ignoreUnknownKeys = true }
-    private val _discoveredTools = mutableListOf<String>()
+    private val refreshMutex = Mutex()
+    private val _discoveredTools = CopyOnWriteArrayList<String>()
     private val _serverHealth = ConcurrentHashMap<String, McpServerHealth>()
 
     fun discoveredToolNames(): List<String> = _discoveredTools.toList()
 
     fun serverHealth(): Map<String, McpServerHealth> = _serverHealth.toMap()
 
-    suspend fun refreshAndRegisterAll(): List<String> {
+    suspend fun refreshAndRegisterAll(): List<String> = refreshMutex.withLock {
         toolRegistry.unregisterByPrefix("mcp_")
-        _discoveredTools.clear()
-        _serverHealth.clear()
+        val newlyDiscovered = mutableListOf<String>()
+        val newHealth = LinkedHashMap<String, McpServerHealth>()
 
         val transports = mutableListOf<McpTransport>(localServer)
         serverConfigStore.listServers().filter { it.enabled }.forEach { cfg ->
-            transports.add(HttpMcpClient(cfg))
+            transports.add(HttpMcpClient(cfg, httpClient))
         }
 
         for (transport in transports) {
@@ -133,14 +147,16 @@ class McpClientManager(
                 var count = 0
                 for (elem in toolsArr) {
                     val desc = json.decodeFromJsonElement<McpToolDescriptor>(elem)
+                    val annotations = runCatching { elem.jsonObject["annotations"]?.jsonObject }.getOrNull()
+                    val readOnlyHint = annotations?.get("readOnlyHint")?.jsonPrimitive?.booleanOrNull
+                    val destructiveHint = annotations?.get("destructiveHint")?.jsonPrimitive?.booleanOrNull
                     val regName = "mcp_${sanitize(transport.serverId)}_${sanitize(desc.name)}"
-                    val risk = if (desc.name.contains("list") || desc.name.contains("search") || desc.name.contains("get")) {
-                        ToolRiskLevel.READ_ONLY
-                    } else if (transport.serverId == "local") {
-                        ToolRiskLevel.WRITE_LOCAL
-                    } else {
-                        ToolRiskLevel.NETWORK_WRITE
-                    }
+                    val risk = classifyToolRisk(
+                        serverId = transport.serverId,
+                        toolName = desc.name,
+                        readOnlyHint = readOnlyHint,
+                        destructiveHint = destructiveHint
+                    )
                     toolRegistry.register(
                         object : AgentTool {
                             override val definition = ToolDefinition(
@@ -181,7 +197,7 @@ class McpClientManager(
                             }
                         }
                     )
-                    _discoveredTools.add(regName)
+                    newlyDiscovered.add(regName)
                     count++
                 }
                 count
@@ -190,7 +206,7 @@ class McpClientManager(
             val elapsed = (System.currentTimeMillis() - start).coerceAtLeast(1L)
             outcome.fold(
                 onSuccess = { count ->
-                    _serverHealth[transport.serverId] = McpServerHealth(
+                    newHealth[transport.serverId] = McpServerHealth(
                         serverId = transport.serverId,
                         serverName = transport.serverName,
                         ok = true,
@@ -199,7 +215,7 @@ class McpClientManager(
                     )
                 },
                 onFailure = { err ->
-                    _serverHealth[transport.serverId] = McpServerHealth(
+                    newHealth[transport.serverId] = McpServerHealth(
                         serverId = transport.serverId,
                         serverName = transport.serverName,
                         ok = false,
@@ -210,8 +226,68 @@ class McpClientManager(
                 }
             )
         }
-        return _discoveredTools.toList()
+
+        _discoveredTools.clear()
+        _discoveredTools.addAll(newlyDiscovered)
+        _serverHealth.clear()
+        _serverHealth.putAll(newHealth)
+        newlyDiscovered.toList()
     }
 
     private fun sanitize(value: String): String = value.lowercase().replace(Regex("[^a-z0-9_]+"), "_").trim('_')
+
+    companion object {
+        private val READ_PREFIX_VERBS = setOf(
+            "get", "list", "read", "search", "find", "query", "fetch", "lookup", "describe", "inspect", "show", "view", "check", "count"
+        )
+        private val MUTATING_VERBS = setOf(
+            "delete", "remove", "destroy", "drop", "purge", "wipe", "clear", "reset",
+            "create", "add", "insert", "write", "edit", "modify", "update", "patch", "put", "set",
+            "post", "send", "publish", "push", "run", "exec", "execute", "eval", "invoke", "trigger",
+            "complete", "close", "archive", "move", "rename", "copy", "upload", "install", "uninstall",
+            "kill", "stop", "start", "restart", "approve", "grant", "revoke"
+        )
+
+        /**
+         * Conservative MCP tool risk classification:
+         * - Never classifies remote MCP tools as `READ_ONLY` (always at least `NETWORK_READ`).
+         * - Never classifies tools containing mutating verbs (e.g. `delete_list`) as read-only via substring match.
+         * - Honors MCP `annotations.destructiveHint` and `annotations.readOnlyHint`, otherwise requires a clean
+         *   read-only verb prefix with zero mutating verbs before downgrading from `NETWORK_WRITE` / `WRITE_LOCAL`.
+         */
+        fun classifyToolRisk(
+            serverId: String,
+            toolName: String,
+            readOnlyHint: Boolean? = null,
+            destructiveHint: Boolean? = null
+        ): ToolRiskLevel {
+            val isLocal = serverId == "local"
+            if (destructiveHint == true) return ToolRiskLevel.DESTRUCTIVE
+
+            val tokens = toolName.lowercase()
+                .split(Regex("[^a-z0-9]+"))
+                .filter { it.isNotEmpty() }
+            val hasMutatingVerb = tokens.any { it in MUTATING_VERBS }
+            val startsWithReadVerb = tokens.firstOrNull() in READ_PREFIX_VERBS
+
+            return if (isLocal) {
+                val isLocalDomainRead = tokens.size == 2 && tokens[1] in READ_PREFIX_VERBS
+                if (readOnlyHint == true) {
+                    ToolRiskLevel.READ_ONLY
+                } else if ((startsWithReadVerb || isLocalDomainRead) && !hasMutatingVerb) {
+                    ToolRiskLevel.READ_ONLY
+                } else {
+                    ToolRiskLevel.WRITE_LOCAL
+                }
+            } else {
+                if (readOnlyHint == true) {
+                    ToolRiskLevel.NETWORK_READ
+                } else if (startsWithReadVerb && !hasMutatingVerb) {
+                    ToolRiskLevel.NETWORK_READ
+                } else {
+                    ToolRiskLevel.NETWORK_WRITE
+                }
+            }
+        }
+    }
 }

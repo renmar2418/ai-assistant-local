@@ -1,10 +1,19 @@
 package com.localagent.app.core.storage
 
+import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
+import com.localagent.app.core.model.AgentGraphState
+import com.localagent.app.core.model.ChatRole
+import java.io.File
 
 class LocalAgentDbHelper(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, DB_VERSION) {
+
+    private val appContext: Context = context.applicationContext ?: context
+
+    @Volatile
+    private var lastPrunedAtMs: Long = 0L
 
     override fun onConfigure(db: SQLiteDatabase) {
         super.onConfigure(db)
@@ -26,6 +35,21 @@ class LocalAgentDbHelper(context: Context) : SQLiteOpenHelper(context, DB_NAME, 
             """.trimIndent()
         )
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_checkpoints_thread ON checkpoints(thread_id, updated_at DESC)")
+
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS thread_summaries (
+                thread_id TEXT PRIMARY KEY,
+                user_prompt TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'COMPLETED',
+                step_count INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL DEFAULT 0,
+                message_count INTEGER NOT NULL DEFAULT 0,
+                last_preview TEXT NOT NULL DEFAULT ''
+            )
+            """.trimIndent()
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_thread_summaries_updated ON thread_summaries(updated_at DESC)")
 
         db.execSQL(
             """
@@ -57,6 +81,15 @@ class LocalAgentDbHelper(context: Context) : SQLiteOpenHelper(context, DB_NAME, 
 
         try {
             db.execSQL("CREATE VIRTUAL TABLE IF NOT EXISTS rag_chunks_fts USING fts5(chunk_id UNINDEXED, content)")
+            db.execSQL(
+                """
+                CREATE TRIGGER IF NOT EXISTS trg_rag_chunks_after_delete
+                AFTER DELETE ON rag_chunks
+                BEGIN
+                    DELETE FROM rag_chunks_fts WHERE chunk_id = OLD.chunk_id;
+                END
+                """.trimIndent()
+            )
         } catch (_: Throwable) {
             // Fallback handled gracefully in SqliteRagStore when FTS5 is unavailable on older builds
         }
@@ -113,6 +146,7 @@ class LocalAgentDbHelper(context: Context) : SQLiteOpenHelper(context, DB_NAME, 
             """.trimIndent()
         )
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_traces_thread ON traces(thread_id, start_ms DESC)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_traces_start ON traces(start_ms DESC)")
 
         db.execSQL(
             """
@@ -144,16 +178,204 @@ class LocalAgentDbHelper(context: Context) : SQLiteOpenHelper(context, DB_NAME, 
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        onCreate(db)
-        if (oldVersion < 2) {
-            runCatching {
-                db.execSQL("ALTER TABLE mcp_servers ADD COLUMN auth_header TEXT NOT NULL DEFAULT ''")
+        db.beginTransaction()
+        try {
+            onCreate(db)
+            if (oldVersion < 2) {
+                runCatching {
+                    db.execSQL("ALTER TABLE mcp_servers ADD COLUMN auth_header TEXT NOT NULL DEFAULT ''")
+                }
             }
+            if (oldVersion < 3) {
+                backfillThreadSummaries(db)
+                runCatching {
+                    db.execSQL("DELETE FROM rag_chunks_fts WHERE chunk_id NOT IN (SELECT chunk_id FROM rag_chunks)")
+                }
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
         }
     }
 
+    override fun onDowngrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        // Avoid uncaught SQLiteException on downgrade while preserving existing user data intact.
+        runCatching { onCreate(db) }
+    }
+
+    private fun backfillThreadSummaries(db: SQLiteDatabase) {
+        data class LatestRowRef(
+            val threadId: String,
+            val checkpointId: String,
+            val status: String,
+            val updatedAt: Long
+        )
+
+        val latestRefs = mutableListOf<LatestRowRef>()
+        db.rawQuery(
+            """
+            SELECT c.thread_id, c.checkpoint_id, c.status, c.updated_at
+            FROM checkpoints c
+            WHERE c.rowid = (
+                SELECT c2.rowid
+                FROM checkpoints c2
+                WHERE c2.thread_id = c.thread_id
+                ORDER BY c2.updated_at DESC, c2.rowid DESC
+                LIMIT 1
+            )
+            """.trimIndent(),
+            null
+        ).use { c ->
+            while (c.moveToNext()) {
+                latestRefs.add(
+                    LatestRowRef(
+                        threadId = c.getString(0),
+                        checkpointId = c.getString(1),
+                        status = c.getString(2),
+                        updatedAt = c.getLong(3)
+                    )
+                )
+            }
+        }
+
+        for (ref in latestRefs) {
+            var userPrompt = ""
+            var stepCount = 0
+            var messageCount = 0
+            var lastPreview = ""
+
+            runCatching {
+                val blobLen = db.rawQuery(
+                    "SELECT LENGTH(state_json) FROM checkpoints WHERE checkpoint_id = ?",
+                    arrayOf(ref.checkpointId)
+                ).use { c -> if (c.moveToFirst()) c.getLong(0) else 0L }
+
+                if (blobLen in 1..MAX_SAFE_MIGRATION_BLOB_BYTES) {
+                    val stateJson = db.rawQuery(
+                        "SELECT state_json FROM checkpoints WHERE checkpoint_id = ?",
+                        arrayOf(ref.checkpointId)
+                    ).use { c -> if (c.moveToFirst()) c.getString(0) else null }
+
+                    if (!stateJson.isNullOrBlank()) {
+                        val state = storeJson.decodeFromString<AgentGraphState>(stateJson)
+                        userPrompt = state.userPrompt
+                        stepCount = state.stepCount
+                        messageCount = state.messages.count { it.role != ChatRole.SYSTEM }
+                        lastPreview = extractLastPreview(state)
+                    }
+                }
+            }
+
+            val cv = ContentValues().apply {
+                put("thread_id", ref.threadId)
+                put("user_prompt", userPrompt)
+                put("status", ref.status)
+                put("step_count", stepCount)
+                put("updated_at", ref.updatedAt)
+                put("message_count", messageCount)
+                put("last_preview", lastPreview)
+            }
+            db.insertWithOnConflict("thread_summaries", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        }
+    }
+
+    fun getStorageHealthStats(): StorageHealthStats {
+        val db = readableDatabase
+        val dbFile = runCatching { appContext.getDatabasePath(DB_NAME) }.getOrNull()
+        val dbBytes = dbFile?.takeIf { it.exists() }?.length() ?: 0L
+        val walBytes = dbFile?.let { File("${it.path}-wal") }?.takeIf { it.exists() }?.length() ?: 0L
+
+        val checkpointCount = queryCount(db, "SELECT COUNT(*) FROM checkpoints")
+        val summaryCount = queryCount(db, "SELECT COUNT(*) FROM thread_summaries")
+        val threadCount = if (summaryCount > 0) summaryCount else queryCount(db, "SELECT COUNT(DISTINCT thread_id) FROM checkpoints")
+        val traceCount = queryCount(db, "SELECT COUNT(*) FROM traces")
+        val ragDocCount = queryCount(db, "SELECT COUNT(*) FROM rag_documents")
+        val ragChunkCount = queryCount(db, "SELECT COUNT(*) FROM rag_chunks")
+
+        return StorageHealthStats(
+            dbVersion = db.version,
+            dbSizeBytes = dbBytes,
+            walSizeBytes = walBytes,
+            checkpointCount = checkpointCount,
+            threadCount = threadCount,
+            traceCount = traceCount,
+            ragDocumentCount = ragDocCount,
+            ragChunkCount = ragChunkCount,
+            lastPrunedAtMs = lastPrunedAtMs
+        )
+    }
+
+    fun pruneAndVacuum(
+        maxCheckpointsPerThread: Int = SqliteCheckpointStore.MAX_CHECKPOINTS_PER_THREAD,
+        maxTraces: Int = SqliteTraceStore.MAX_TRACE_ROWS
+    ): StorageHealthStats {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val threadIds = mutableListOf<String>()
+            db.rawQuery("SELECT DISTINCT thread_id FROM checkpoints", null).use { c ->
+                while (c.moveToNext()) {
+                    threadIds.add(c.getString(0))
+                }
+            }
+            for (tid in threadIds) {
+                db.execSQL(
+                    """
+                    DELETE FROM checkpoints
+                    WHERE thread_id = ?
+                      AND rowid NOT IN (
+                          SELECT rowid FROM checkpoints
+                          WHERE thread_id = ?
+                          ORDER BY updated_at DESC, rowid DESC
+                          LIMIT ?
+                      )
+                    """.trimIndent(),
+                    arrayOf(tid, tid, maxCheckpointsPerThread.coerceAtLeast(1).toString())
+                )
+            }
+
+            db.execSQL(
+                """
+                DELETE FROM traces
+                WHERE rowid NOT IN (
+                    SELECT rowid FROM traces
+                    ORDER BY start_ms DESC, rowid DESC
+                    LIMIT ?
+                )
+                """.trimIndent(),
+                arrayOf(maxTraces.coerceAtLeast(1).toString())
+            )
+
+            db.execSQL(
+                "DELETE FROM thread_summaries WHERE thread_id NOT IN (SELECT DISTINCT thread_id FROM checkpoints)"
+            )
+            runCatching {
+                db.execSQL("DELETE FROM rag_chunks_fts WHERE chunk_id NOT IN (SELECT chunk_id FROM rag_chunks)")
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+
+        // WAL checkpoint & VACUUM must run outside any transaction
+        runCatching {
+            db.rawQuery("PRAGMA wal_checkpoint(TRUNCATE)", null).use { it.moveToFirst() }
+        }
+        runCatching {
+            db.execSQL("VACUUM")
+        }
+        lastPrunedAtMs = System.currentTimeMillis()
+        return getStorageHealthStats()
+    }
+
+    private fun queryCount(db: SQLiteDatabase, sql: String): Int =
+        runCatching {
+            db.rawQuery(sql, null).use { c -> if (c.moveToFirst()) c.getInt(0) else 0 }
+        }.getOrDefault(0)
+
     companion object {
         const val DB_NAME = "local_agent.db"
-        const val DB_VERSION = 2
+        const val DB_VERSION = 3
+        private const val MAX_SAFE_MIGRATION_BLOB_BYTES = 1_500_000L
     }
 }

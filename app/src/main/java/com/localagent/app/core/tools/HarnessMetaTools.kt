@@ -181,14 +181,18 @@ fun createHarnessMetaTools(
                 }
 
                 val childThread = "${context.threadId}_sub_${UUID.randomUUID().toString().take(6)}"
+                // Inherit planGateActive, allowedToolNames, toggles, mode & domain guardrails from parent policy
+                // so delegating to a subagent can never bypass `/plan` or read-only skill restrictions.
                 val subPolicy = context.policy.copy(
                     executionStyle = ExecutionStyle.FAST,
-                    planGateActive = false,
+                    planGateActive = context.policy.planGateActive,
+                    allowedToolNames = context.policy.allowedToolNames,
                     maxSteps = minOf(6, context.policy.maxSteps),
                     recursionLimit = minOf(12, context.policy.recursionLimit)
                 )
 
-                val events = graphEngineProvider().startRun(
+                val graphEngine = graphEngineProvider()
+                val events = graphEngine.startRun(
                     threadId = childThread,
                     userPrompt = effectiveTask,
                     policy = subPolicy,
@@ -199,28 +203,42 @@ fun createHarnessMetaTools(
                 ).toList()
 
                 val approval = events.filterIsInstance<GraphStreamEvent.ApprovalRequired>().lastOrNull()
+                val completed = events.filterIsInstance<GraphStreamEvent.RunCompleted>().lastOrNull()
+                val failed = events.filterIsInstance<GraphStreamEvent.RunFailed>().lastOrNull()
+                val childState = completed?.state ?: failed?.state ?: graphEngine.getLatestState(childThread)
+                val childUntrusted = childState?.untrustedTaint == true
+                val childPrivate = childState?.privateDataTaint == true
+                val childSnapshots = childState?.fileSnapshots.orEmpty()
+                if (childSnapshots.isNotEmpty()) {
+                    graphEngine.recordChildFileSnapshots(context.threadId, childSnapshots)
+                }
+
                 if (approval != null) {
                     return ToolResult(
                         success = false,
                         output = "",
                         errorMessage = "Subagent (${customSpec?.name ?: role.label}) paused for approval: ${approval.approval.reason}",
+                        untrustedContent = childUntrusted,
+                        containsPrivateData = childPrivate,
                         diagnosticHint = "Perform the gated action directly in the main thread so the user can approve it."
                     )
                 }
-                val completed = events.filterIsInstance<GraphStreamEvent.RunCompleted>().lastOrNull()
-                val failed = events.filterIsInstance<GraphStreamEvent.RunFailed>().lastOrNull()
                 val tag = customSpec?.name ?: role.label
                 val modelSuffix = overrideCfg?.modelName?.takeIf { it.isNotBlank() }?.let { " via $it" }.orEmpty()
                 return if (completed != null) {
                     ToolResult(
                         success = true,
-                        output = "[Subagent $tag$modelSuffix Result]\n${completed.state.finalAnswer.orEmpty().ifBlank { "Completed." }}"
+                        output = "[Subagent $tag$modelSuffix Result]\n${completed.state.finalAnswer.orEmpty().ifBlank { "Completed." }}",
+                        untrustedContent = childUntrusted,
+                        containsPrivateData = childPrivate
                     )
                 } else {
                     ToolResult(
                         success = false,
                         output = "",
-                        errorMessage = failed?.error ?: "Subagent produced no result"
+                        errorMessage = failed?.error ?: "Subagent produced no result",
+                        untrustedContent = childUntrusted,
+                        containsPrivateData = childPrivate
                     )
                 }
             }

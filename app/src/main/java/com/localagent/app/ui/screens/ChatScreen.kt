@@ -60,7 +60,8 @@ import java.util.Locale
 fun ChatScreen(
     state: MainUiState,
     vm: MainViewModel,
-    onNavigateTab: (AppTab) -> Unit = {}
+    onNavigateTab: (AppTab) -> Unit = {},
+    openFileSnapshotsToken: Int = 0
 ) {
     val cs = MaterialTheme.colorScheme
     val ext = LocalAgentColors
@@ -90,6 +91,14 @@ fun ChatScreen(
     var rewindDialogMsgId by remember { mutableStateOf<String?>(null) }
     var rewindDialogFiles by remember { mutableStateOf<List<String>>(emptyList()) }
     var rewindDialogEditPrefill by remember { mutableStateOf(false) }
+    var showFileSnapshotsSheet by remember { mutableStateOf(false) }
+
+    LaunchedEffect(openFileSnapshotsToken) {
+        if (openFileSnapshotsToken > 0) {
+            vm.refreshThreadSnapshots()
+            showFileSnapshotsSheet = true
+        }
+    }
 
     // Read-Aloud TextToSpeech engine (cleaned up cleanly on dispose)
     var speakingMessageId by remember { mutableStateOf<String?>(null) }
@@ -808,7 +817,23 @@ fun ChatScreen(
                 rewindDialogMsgId = null
                 vm.rewindToMessage(targetId, restoreFiles = false) { removed -> if (prefill) inputText = removed }
             },
+            onInspectSnapshots = {
+                rewindDialogMsgId = null
+                vm.refreshThreadSnapshots()
+                showFileSnapshotsSheet = true
+            },
             onDismiss = { rewindDialogMsgId = null }
+        )
+    }
+
+    if (showFileSnapshotsSheet) {
+        FileSnapshotsSheet(
+            snapshots = state.threadSnapshots,
+            isRunning = state.isRunning,
+            onLoadDiffPreview = { snapId -> vm.getSnapshotDiffPreview(snapId) },
+            onRestoreSnapshot = { snapId -> vm.restoreSingleSnapshot(snapId) },
+            onRefresh = { vm.refreshThreadSnapshots() },
+            onDismiss = { showFileSnapshotsSheet = false }
         )
     }
 }

@@ -39,6 +39,9 @@ fun BrowserScreen(
     DisposableEffect(Unit) {
         onDispose {
             vm.container.browserController.delegate = null
+            webViewRef?.stopLoading()
+            webViewRef?.destroy()
+            webViewRef = null
         }
     }
 

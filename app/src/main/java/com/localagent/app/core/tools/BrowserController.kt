@@ -1,6 +1,6 @@
 package com.localagent.app.core.tools
 
-import com.localagent.app.core.model.PermissionMode
+import com.localagent.app.core.guardrails.GuardrailsEngine
 import com.localagent.app.core.model.PermissionPolicy
 import com.localagent.app.core.model.ToolCategory
 import com.localagent.app.core.model.ToolRiskLevel
@@ -9,10 +9,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
-import java.net.URI
 
 data class BrowserUiState(
     val currentUrl: String = "https://example.com",
@@ -43,34 +44,28 @@ class BrowserController {
     private var pendingPageLoad: CompletableDeferred<Unit>? = null
 
     fun onPageStarted(url: String) {
-        _uiState.value = _uiState.value.copy(currentUrl = url, isLoading = true)
+        _uiState.update { it.copy(currentUrl = url, isLoading = true) }
     }
 
     fun onPageFinished(url: String, title: String) {
-        _uiState.value = _uiState.value.copy(currentUrl = url, title = title, isLoading = false)
+        _uiState.update { it.copy(currentUrl = url, title = title, isLoading = false) }
         pendingPageLoad?.complete(Unit)
     }
 
-    fun setAgentBanner(message: String?) {
-        _uiState.value = _uiState.value.copy(agentStatusBanner = message)
+    /**
+     * Records a headless/external URL visit (e.g. from `WebResearchTools`) for UI history/display
+     * WITHOUT touching [pendingPageLoad], so concurrent WebView `navigate()` awaits are never completed prematurely.
+     */
+    fun recordExternalUrlVisited(url: String, title: String) {
+        _uiState.update { it.copy(currentUrl = url, title = title) }
     }
 
-    fun checkEgressAllowed(url: String, policy: PermissionPolicy): Result<String> = runCatching {
-        val uri = URI(url.trim())
-        val scheme = uri.scheme?.lowercase().orEmpty()
-        if (scheme != "http" && scheme != "https") {
-            throw SecurityException("Blocked non-HTTP(S) scheme: $scheme")
-        }
-        val host = uri.host?.lowercase() ?: throw SecurityException("Invalid URL host: $url")
-        if (policy.blockedDomains.any { host == it.lowercase() || host.endsWith(".${it.lowercase()}") }) {
-            throw SecurityException("Blocked egress to restricted domain: $host")
-        }
-        if (policy.mode != PermissionMode.UNRESTRICTED && policy.allowedDomains.isNotEmpty()) {
-            val allowed = policy.allowedDomains.any { host == it.lowercase() || host.endsWith(".${it.lowercase()}") }
-            if (!allowed) throw SecurityException("Domain '$host' is not in allowedDomains list")
-        }
-        url.trim()
+    fun setAgentBanner(message: String?) {
+        _uiState.update { it.copy(agentStatusBanner = message) }
     }
+
+    fun checkEgressAllowed(url: String, policy: PermissionPolicy): Result<String> =
+        GuardrailsEngine.checkEgressAllowed(url, policy)
 
     private suspend fun <T> runOnMainOrDirect(block: suspend () -> T): T {
         return try {
@@ -89,7 +84,7 @@ class BrowserController {
         runOnMainOrDirect {
             d?.loadUrl(safeUrl)
         }
-        _uiState.value = _uiState.value.copy(currentUrl = safeUrl)
+        _uiState.update { it.copy(currentUrl = safeUrl) }
         if (deferred != null) {
             val loaded = withTimeoutOrNull(waitForLoadMs.coerceIn(500L, 25_000L)) { deferred.await() } != null
             if (pendingPageLoad === deferred) pendingPageLoad = null
@@ -118,7 +113,7 @@ class BrowserController {
             runOnMainOrDirect { d.evaluateJs(js) }
         } ?: error("Timed out reading page")
         val cleaned = unescapeJsString(raw)
-        _uiState.value = _uiState.value.copy(lastExtractedText = cleaned, agentStatusBanner = null)
+        _uiState.update { it.copy(lastExtractedText = cleaned, agentStatusBanner = null) }
         cleaned
     }
 
@@ -169,14 +164,22 @@ class BrowserController {
     fun goBack() { delegate?.goBack() }
     fun reload() { delegate?.reload() }
 
-    private fun unescapeJsString(raw: String): String {
-        val s = raw.trim().removeSurrounding("\"")
-        return s.replace("\\n", "\n")
-            .replace("\\t", "\t")
-            .replace("\\\"", "\"")
-            .replace("\\\\", "\\")
-            .replace("\\u003C", "<")
-            .replace("\\u003E", ">")
+    companion object {
+        private val json = Json { ignoreUnknownKeys = true }
+
+        /**
+         * Safely decodes a JSON-encoded string returned by Android `WebView.evaluateJavascript`
+         * so escape sequences like `\\n`, `\"`, `\\`, and `\uXXXX` are never corrupted.
+         */
+        fun unescapeJsString(raw: String): String {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty() || trimmed == "null" || trimmed == "undefined") return ""
+            if (trimmed.startsWith("\"") && trimmed.endsWith("\"") && trimmed.length >= 2) {
+                runCatching { return json.decodeFromString<String>(trimmed) }
+            }
+            // Safe fallback if evaluateJavascript returned a raw unquoted scalar or malformed string
+            return trimmed.removeSurrounding("\"")
+        }
     }
 }
 

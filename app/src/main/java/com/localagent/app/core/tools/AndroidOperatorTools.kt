@@ -11,12 +11,32 @@ import com.localagent.app.core.model.ToolCategory
 import com.localagent.app.core.model.ToolRiskLevel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.net.URI
+
+private val ALLOWED_OPEN_URL_SCHEMES = setOf("https", "http", "mailto")
+
+/**
+ * Validates that an `android_open_intent` `open_url` URI uses ONLY an allowlisted safe scheme
+ * (`https`, `http`, `mailto`), blocking `tel:`, `sms:`, `file:`, `content:`, `intent:`, etc.
+ */
+fun validateSafeIntentUri(rawUri: String): Result<String> = runCatching {
+    val trimmed = rawUri.trim()
+    if (trimmed.isBlank()) error("Missing 'uri'")
+    val parsed = URI(trimmed)
+    val scheme = parsed.scheme?.lowercase().orEmpty()
+    if (scheme !in ALLOWED_OPEN_URL_SCHEMES) {
+        throw SecurityException(
+            "Blocked unsafe URI scheme '${scheme.ifBlank { "(none)" }}' in android_open_intent (allowed: https, http, mailto)"
+        )
+    }
+    trimmed
+}
 
 /**
  * Native Android Personal Operator Tools:
  * - `clipboard_read` / `clipboard_write`: Interact cleanly with the device clipboard.
  * - `android_share`: Share text or a workspace file via the native Android Share Sheet.
- * - `android_open_intent`: Trigger phone actions (set alarm/timer, compose email, open URL/maps/dialer).
+ * - `android_open_intent`: Trigger phone actions (set alarm/timer, compose email, open https/http/mailto URL).
  */
 fun createAndroidOperatorTools(
     appContext: Context?,
@@ -120,22 +140,27 @@ fun createAndroidOperatorTools(
     object : AgentTool {
         override val definition = ToolDefinition(
             name = "android_open_intent",
-            description = "Launch an Android system action: open a URL/map/email, or set a timer/alarm.",
+            description = "Launch a safe Android system action: open an https/http/mailto URL, compose email, or set a timer/alarm.",
             category = ToolCategory.ANDROID,
             riskLevel = ToolRiskLevel.EXECUTE_COMMAND,
             parametersSchemaJson = """{"type":"object","properties":{"action":{"type":"string","enum":["open_url","set_timer","set_alarm","compose_email"]},"uri":{"type":"string"},"seconds":{"type":"integer"},"hour":{"type":"integer"},"minute":{"type":"integer"},"message":{"type":"string"},"to":{"type":"string"},"subject":{"type":"string"}},"required":["action"]}"""
         )
 
         override suspend fun execute(argumentsJson: String, context: ToolExecutionContext): ToolResult {
-            val ctx = appContext ?: return ToolResult(false, "", "Android Context unavailable in JVM test mode")
             val args = parseArgs(argumentsJson)
             val action = args["action"].orEmpty().lowercase()
+            if (action == "open_url") {
+                validateSafeIntentUri(args["uri"].orEmpty()).onFailure { err ->
+                    return ToolResult(false, "", "Android intent blocked: ${err.message}")
+                }
+            }
+            val ctx = appContext ?: return ToolResult(false, "", "Android Context unavailable in JVM test mode")
             return withContext(Dispatchers.Main) {
                 runCatching {
                     val intent = when (action) {
                         "open_url" -> {
-                            val uri = args["uri"].orEmpty().ifBlank { error("Missing 'uri'") }
-                            Intent(Intent.ACTION_VIEW, Uri.parse(uri))
+                            val safeUri = validateSafeIntentUri(args["uri"].orEmpty()).getOrThrow()
+                            Intent(Intent.ACTION_VIEW, Uri.parse(safeUri))
                         }
                         "set_timer" -> {
                             val secs = args["seconds"]?.toIntOrNull() ?: error("Missing integer 'seconds'")
@@ -155,7 +180,7 @@ fun createAndroidOperatorTools(
                             }
                         }
                         "compose_email" -> {
-                            val to = args["to"].orEmpty()
+                            val to = args["to"].orEmpty().replace(Regex("[\\r\\n]"), "").trim()
                             Intent(Intent.ACTION_SENDTO, Uri.parse("mailto:$to")).apply {
                                 putExtra(Intent.EXTRA_SUBJECT, args["subject"].orEmpty())
                                 putExtra(Intent.EXTRA_TEXT, args["message"].orEmpty())

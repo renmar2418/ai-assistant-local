@@ -1,6 +1,7 @@
 package com.localagent.app.core.llm
 
 import com.localagent.app.core.model.ModelProviderType
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
@@ -15,9 +16,10 @@ data class FailoverCandidate(
 
 /**
  * Smart Health-Aware Auto-Failover LLM Client:
- * - Uses [ProviderHealthTracker] to skip keys currently cooling down after HTTP 429 (`Retry-After`).
+ * - Uses [ProviderHealthTracker] keyed by `(profileId, modelName)` to skip cooling targets after HTTP 429 (`Retry-After`).
  * - Rotates cleanly through same-key fallback models, cross-provider healthy keys, and optional offline `.gguf`.
- * - In streaming mode, fails over cleanly before any visible tokens are emitted so responses never splice.
+ * - In streaming mode, fails over cleanly before any visible tokens are emitted, honors `Retry-After` on last-resort
+ *   retries, records health outcomes, and emits `onFailoverNotice` only once a healthy backup candidate actually responds.
  */
 class FailoverLlmClient(
     private val primaryClient: LlmClient,
@@ -34,6 +36,7 @@ class FailoverLlmClient(
 
         for ((idx, candidate) in chain.withIndex()) {
             val healthKey = healthTracker?.keyFor(candidate.config).orEmpty()
+            val isBackup = candidate.id != "primary" || idx > 0
             val start = System.currentTimeMillis()
             try {
                 val resp = candidate.client.generate(request.copy(config = candidate.config))
@@ -42,11 +45,13 @@ class FailoverLlmClient(
                     latencyMs = System.currentTimeMillis() - start,
                     estimatedTokens = resp.promptTokens + resp.completionTokens
                 )
-                if (idx > 0) {
+                if (isBackup) {
                     val reason = if (lastError != null) shortReason(lastError) else "cooldown skip"
                     onFailoverNotice("Switched to ${candidate.label} ($reason)")
                 }
                 return resp
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (err: Throwable) {
                 lastError = err
                 if (isRateLimitError(err)) {
@@ -58,12 +63,27 @@ class FailoverLlmClient(
                     continue
                 }
                 if (idx == chain.lastIndex && isRateLimitError(err)) {
-                    delay(1200L)
+                    val waitMs = computeRetryWaitMs(err.message)
+                    delay(waitMs)
+                    val retryStart = System.currentTimeMillis()
                     try {
                         val retryResp = candidate.client.generate(request.copy(config = candidate.config))
-                        healthTracker?.recordSuccess(healthKey, System.currentTimeMillis() - start, retryResp.promptTokens + retryResp.completionTokens)
+                        healthTracker?.recordSuccess(
+                            profileKey = healthKey,
+                            latencyMs = System.currentTimeMillis() - retryStart,
+                            estimatedTokens = retryResp.promptTokens + retryResp.completionTokens
+                        )
+                        if (isBackup) {
+                            val reason = shortReason(err)
+                            onFailoverNotice("Switched to ${candidate.label} ($reason)")
+                        }
                         return retryResp
+                    } catch (ce: CancellationException) {
+                        throw ce
                     } catch (retryErr: Throwable) {
+                        if (isRateLimitError(retryErr)) {
+                            healthTracker?.recordRateLimit(healthKey, ProviderHealthTracker.parseRetryAfterSeconds(retryErr.message))
+                        }
                         throw retryErr
                     }
                 }
@@ -79,15 +99,18 @@ class FailoverLlmClient(
 
         for ((idx, candidate) in chain.withIndex()) {
             val healthKey = healthTracker?.keyFor(candidate.config).orEmpty()
+            val isBackup = candidate.id != "primary" || idx > 0
             val start = System.currentTimeMillis()
             var emittedAnyVisible = false
+            var noticeEmitted = false
             var totalTokens = 0
             try {
-                if (idx > 0) {
-                    val reason = if (lastError != null) shortReason(lastError) else "cooldown skip"
-                    onFailoverNotice("Failover -> ${candidate.label} ($reason)")
-                }
                 candidate.client.streamGenerate(request.copy(config = candidate.config)).collect { chunk ->
+                    if (isBackup && !noticeEmitted) {
+                        noticeEmitted = true
+                        val reason = if (lastError != null) shortReason(lastError) else "cooldown skip"
+                        onFailoverNotice("Failover -> ${candidate.label} ($reason)")
+                    }
                     if (chunk.delta.isNotEmpty() || chunk.thinkingDelta.isNotEmpty() || chunk.toolCallDraftName != null) {
                         emittedAnyVisible = true
                     }
@@ -98,6 +121,8 @@ class FailoverLlmClient(
                 }
                 healthTracker?.recordSuccess(healthKey, System.currentTimeMillis() - start, totalTokens)
                 return@flow
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (err: Throwable) {
                 lastError = err
                 if (isRateLimitError(err)) {
@@ -109,9 +134,32 @@ class FailoverLlmClient(
                     continue
                 }
                 if (!emittedAnyVisible && idx == chain.lastIndex && isRateLimitError(err)) {
-                    delay(1200L)
-                    candidate.client.streamGenerate(request.copy(config = candidate.config)).collect { emit(it) }
-                    return@flow
+                    val waitMs = computeRetryWaitMs(err.message)
+                    delay(waitMs)
+                    val retryStart = System.currentTimeMillis()
+                    var retryTokens = 0
+                    var retryNoticeEmitted = noticeEmitted
+                    try {
+                        candidate.client.streamGenerate(request.copy(config = candidate.config)).collect { chunk ->
+                            if (isBackup && !retryNoticeEmitted) {
+                                retryNoticeEmitted = true
+                                onFailoverNotice("Failover -> ${candidate.label} (${shortReason(err)})")
+                            }
+                            chunk.finalResponse?.let { fr ->
+                                retryTokens = fr.promptTokens + fr.completionTokens
+                            }
+                            emit(chunk)
+                        }
+                        healthTracker?.recordSuccess(healthKey, System.currentTimeMillis() - retryStart, retryTokens)
+                        return@flow
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (retryErr: Throwable) {
+                        if (isRateLimitError(retryErr)) {
+                            healthTracker?.recordRateLimit(healthKey, ProviderHealthTracker.parseRetryAfterSeconds(retryErr.message))
+                        }
+                        throw retryErr
+                    }
                 }
                 throw err
             }
@@ -131,10 +179,19 @@ class FailoverLlmClient(
         }
         val combined = listOf(primary) + extras
         val tracker = healthTracker ?: return combined
-        // Prefer healthy (non-cooling) providers ahead of rate-limited keys!
+        // Prefer healthy (non-cooling) targets ahead of rate-limited (profileId, modelName) pairs!
         val healthy = combined.filterNot { tracker.isCoolingDown(tracker.keyFor(it.config)) }
         val cooling = combined.filter { tracker.isCoolingDown(tracker.keyFor(it.config)) }
         return if (healthy.isNotEmpty()) healthy + cooling else combined
+    }
+
+    private fun computeRetryWaitMs(errorMessage: String?): Long {
+        val explicitSec = ProviderHealthTracker.parseExplicitRetryAfterSeconds(errorMessage)
+        return if (explicitSec != null) {
+            explicitSec.coerceIn(1L, 30L) * 1000L
+        } else {
+            1200L
+        }
     }
 
     companion object {

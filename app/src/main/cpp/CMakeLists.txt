@@ -19,7 +19,8 @@ if(EXISTS "${LLAMA_CPP_DIR}/CMakeLists.txt")
     set(GGML_CPU_REPACK ON CACHE BOOL "" FORCE)
 
     if(ANDROID_ABI STREQUAL "arm64-v8a")
-        set(GGML_CPU_ARM_ARCH "armv8.2-a+dotprod+fp16" CACHE STRING "" FORCE)
+        set(LLAMA_ARM_ARCH "armv8.2-a+dotprod+fp16" CACHE STRING "Target ARM64 architecture flags for ggml (override via -DLLAMA_ARM_ARCH=armv8-a for legacy devices)")
+        set(GGML_CPU_ARM_ARCH "${LLAMA_ARM_ARCH}" CACHE STRING "" FORCE)
         message(STATUS "Enabling ARM64 SIMD for arm64-v8a: GGML_CPU_ARM_ARCH=${GGML_CPU_ARM_ARCH}")
     endif()
 

@@ -4,6 +4,31 @@ All notable changes to **AI Assistant Local** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and uses [Semantic Versioning](https://semver.org/).
 
+## [1.4.6] - 2026-12-27
+
+### Added
+- **Wave 1 Add-On Pack 1 — Security & Storage Health Card (`ControlLabScreen.kt`, `SecureSecretStore.kt`, `LocalAgentDbHelper.kt`, `GuardrailsEngine.kt`):**
+  - Added hardware-backed **Android Keystore AES-256-GCM** `SecureSecretStore` migrating and encrypting all cloud API keys, GitHub PAT, Hugging Face token, and SQLite MCP auth headers (never persisting raw secrets in SharedPreferences or SQLite checkpoints).
+  - Added Lab **Security & Storage Health** Studio card showing Keystore hardware status, Protected Harness Files guard status, live `SecurityAuditEvent` block log, SQLite v3 DB / WAL / `.harness/snapshots/` disk stats, 1-tap **Prune & Vacuum DB**, and confirmed **Reset All Secrets** with Keystore key rotation.
+- **Wave 1 Add-On Pack 2 — Smart GGUF RAM Estimator & Quick Benchmark (`ModelsScreen.kt`, `ModelHubRepository.kt`, `LlamaCppBridge.kt`, `MainActivity.kt`):**
+  - Added live `GgufRamEstimate` (`~X MB est. / Y MB free` with green/amber/red fit warnings) across Installed, Curated, and Hugging Face GGUF cards.
+  - Added 1-tap **Benchmark** button on the active loaded local GGUF reporting live `prefill tok/s`, `decode tok/s`, and `kvMode`, plus `onTrimMemory` / `onLowMemory` auto-unload protection with a calm recovery banner.
+- **Wave 1 Add-On Pack 3 — Granular File Rollback Inspector (`ChatScreen.kt`, `ChatSheetsAndDialogs.kt`, `LocalAgentApp.kt`, `AgentGraphEngine.kt`):**
+  - Offloaded rollback snapshots to `.harness/snapshots/<threadId>/` with `>512 KB` skip warnings surfaced on rewind.
+  - Added **File Snapshots** bottom sheet (accessible from Chat top bar `⋮` and the Rewind dialog) with per-file unified diff preview and 1-tap **Restore File** without rewinding the conversation.
+- **Full DocumentFile SAF Virtual Filesystem (`FileAccessManager.kt`, `FileTools.kt`):**
+  - Added `saf://<treeUriEncoded>/<relative/path>` resolution backed by `DocumentFile.fromTreeUri` across all 7 file tools (`file_list`, `file_glob`, `file_read`, `file_write`, `file_edit`, `file_search`, `file_delete`) with strict 2 MB read caps and traversal rejection.
+
+### Fixed
+- **SQLite v3 Scalability & Blob Crash Prevention (`LocalAgentDbHelper.kt`, `SqliteStores.kt`, `MainViewModel.kt`):**
+  - Migrated SQLite schema v2 → v3 with lightweight `thread_summaries` (preventing 2 MB `CursorWindow` `SQLiteBlobTooBigException`), `AFTER DELETE` FTS5 sync trigger on `rag_chunks`, transactional checkpoint pruning (15/thread) & trace pruning (2,000 rows), and full checkpoint hydration on `openThread` / `resumeThread`.
+- **Native `llama.cpp` JNI Stability & Local Inference Hardening (`llama_jni.cpp`, `LlamaCppBridge.kt`, `LlamaCppClient.kt`, `ToolSchemaParser.kt`):**
+  - Eliminated UI-thread mutex stalls with lock-free `@Volatile` status mirrors, fixed `llama_token_to_piece` buffer truncation, wired atomic `abort_callback` cancellation + KV cleanup, prevented double-BOS & UTF-8 boundary slicing, added multi-token stop-sequence lookahead and `min_p`/repeat penalties, clamped cloud `contextLength`/`maxTokens` bleed on GGUF load, and rejected split GGUF shards / low-storage downloads.
+- **Security Guardrails, SSRF & Network Transport Hardening (`GuardrailsEngine.kt`, `ControlsNode.kt`, `HookEngine.kt`, `WebResearchTools.kt`, `OpenAiCompatibleClient.kt`, `AnthropicMessagesClient.kt`, `GitHubClient.kt`, `AppUpdater.kt`, `AndroidOperatorTools.kt`, `CodeExecutionTool.kt`, `McpClientManager.kt`):**
+  - Blocked plaintext `http://` credential leaks to non-LAN hosts, restricted `android_open_intent` to `https`/`http`/`mailto`, enforced manual redirect SSRF/egress checks and `r.jina.ai` auth-leak guards, added Protected Harness Files gate (`.harness/hooks.json`, `AGENTS.md`, skills/agents), deny-wins JSON-decoded hook regex matching, Rhino JS heap OOM guard, conservative MCP tool risk classification, and `.sha256` verification + full SemVer 2.0.0 comparison in `AppUpdater`.
+- **Graph Engine, Multi-Agent, Terminal & Lifecycle Reliability (`AgentGraphEngine.kt`, `MultiAgentCoordinator.kt`, `TerminalSessionManager.kt`, `TermuxResultReceiver.kt`, `BrowserController.kt`, `BrowserScreen.kt`, `AgentRuntimeService.kt`, `MainViewModel.kt`, `MainActivity.kt`):**
+  - Fixed swallowed `CancellationException` across graph/LLM/ViewModel flows, healed orphaned/unanswered tool messages on HITL rejection, persisted `selectComparisonVariant` ("Keep This Answer"), queued multiple parallel Team HITL approvals, fixed terminal process pipe deadlocks and quoted command tokenization, decoupled headless `WebResearchTools` from live `BrowserController`, fixed `WebView` disposal, added Android 15 `onTimeout` FGS safety + Android 13+ `POST_NOTIFICATIONS` polite request, and cleared `AgentRuntimeService.onStopRequested` in `MainViewModel.onCleared()`.
+
 ## [1.4.5] - 2026-12-27
 
 ### Added

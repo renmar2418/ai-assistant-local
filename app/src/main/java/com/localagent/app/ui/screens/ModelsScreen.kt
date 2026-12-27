@@ -107,6 +107,29 @@ fun ModelsScreen(state: MainUiState, vm: MainViewModel) {
                 color = cs.onSurfaceVariant
             )
 
+            // Low-memory auto-unload notice banner (Wave 1 Pack 2)
+            state.lowMemoryNotice?.let { notice ->
+                Surface(
+                    color = ext.warning.copy(alpha = 0.12f),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(0.75.dp, ext.warning.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(Icons.Default.WarningAmber, contentDescription = null, tint = ext.warning, modifier = Modifier.size(16.dp))
+                        Text(notice, fontSize = 11.5.sp, color = cs.onSurface, modifier = Modifier.weight(1f))
+                        IconButton(onClick = { vm.dismissLowMemoryNotice() }, modifier = Modifier.size(24.dp)) {
+                            Icon(Icons.Default.Close, contentDescription = "Dismiss", tint = cs.onSurfaceVariant, modifier = Modifier.size(14.dp))
+                        }
+                    }
+                }
+            }
+
             // Active / Failed Download Card (with Pause / Retry / Dismiss)
             state.activeDownload?.let { prog ->
                 val isErr = prog.error != null
@@ -272,6 +295,15 @@ fun ModelsScreen(state: MainUiState, vm: MainViewModel) {
                         items(state.installedModels, key = { it.id }) { m ->
                             val isLoaded = state.loadedGgufPath == m.filePath
                             val isLoading = state.loadingModelId == m.id
+                            val localCtx = state.llmConfig.performancePreset.contextLength
+                            val ramEst = remember(m.sizeBytes, localCtx, state.availRamBytes) {
+                                vm.estimateGgufRam(m.sizeBytes, localCtx)
+                            }
+                            val ramBadgeColor = when {
+                                ramEst.totalMb > ramEst.availableRamMb && ramEst.availableRamMb > 0L -> ext.danger
+                                !ramEst.fitsComfortably -> ext.warning
+                                else -> ext.success
+                            }
                             Surface(
                                 color = cs.surface,
                                 shape = RoundedCornerShape(14.dp),
@@ -279,27 +311,86 @@ fun ModelsScreen(state: MainUiState, vm: MainViewModel) {
                                     .fillMaxWidth()
                                     .border(1.dp, if (isLoaded) ext.success else ext.hairline, RoundedCornerShape(14.dp))
                             ) {
-                                Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(m.name, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = cs.onSurface)
-                                        Text("${m.quant} · ${m.sizeBytes / (1024 * 1024)} MB", fontSize = 11.sp, color = cs.onSurfaceVariant)
-                                    }
-                                    if (isLoading) {
-                                        CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
-                                        Spacer(Modifier.width(8.dp))
-                                    } else if (isLoaded) {
-                                        TextButton(onClick = { vm.unloadGgufModel() }) {
-                                            Text("Unload", color = ext.warning, fontSize = 12.sp)
+                                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                            Text(m.name, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = cs.onSurface)
+                                            Text("${m.quant} · ${m.sizeBytes / (1024 * 1024)} MB", fontSize = 11.sp, color = cs.onSurfaceVariant)
+                                            StudioBadge(
+                                                label = "~${ramEst.totalMb} MB est. / ${ramEst.availableRamMb} MB free",
+                                                color = ramBadgeColor,
+                                                leadingDot = true
+                                            )
                                         }
-                                    } else {
-                                        Button(
-                                            onClick = { vm.loadGgufModel(m) },
-                                            shape = RoundedCornerShape(10.dp),
-                                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
-                                        ) { Text("Load", fontSize = 12.sp) }
+                                        if (isLoading) {
+                                            CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                                            Spacer(Modifier.width(8.dp))
+                                        } else if (isLoaded) {
+                                            TextButton(onClick = { vm.unloadGgufModel() }) {
+                                                Text("Unload", color = ext.warning, fontSize = 12.sp)
+                                            }
+                                        } else {
+                                            Button(
+                                                onClick = { vm.loadGgufModel(m) },
+                                                shape = RoundedCornerShape(10.dp),
+                                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                                            ) { Text("Load", fontSize = 12.sp) }
+                                        }
+                                        IconButton(onClick = { vm.deleteLocalModel(m) }) {
+                                            Icon(Icons.Default.Delete, contentDescription = "Delete", tint = ext.danger, modifier = Modifier.size(18.dp))
+                                        }
                                     }
-                                    IconButton(onClick = { vm.deleteLocalModel(m) }) {
-                                        Icon(Icons.Default.Delete, contentDescription = "Delete", tint = ext.danger, modifier = Modifier.size(18.dp))
+                                    ramEst.warning?.let { warn ->
+                                        Text(warn, fontSize = 11.sp, color = ramBadgeColor)
+                                    }
+                                    if (isLoaded) {
+                                        HorizontalDivider(color = ext.hairline)
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            FilledTonalButton(
+                                                onClick = { vm.benchmarkActiveLocalModel() },
+                                                enabled = !state.isBenchmarkingLocal && !state.isRunning,
+                                                shape = RoundedCornerShape(10.dp),
+                                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                                            ) {
+                                                if (state.isBenchmarkingLocal) {
+                                                    CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                                                    Spacer(Modifier.width(6.dp))
+                                                    Text("Benchmarking...", fontSize = 11.5.sp)
+                                                } else {
+                                                    Icon(Icons.Default.Speed, contentDescription = null, modifier = Modifier.size(15.dp))
+                                                    Spacer(Modifier.width(5.dp))
+                                                    Text("Benchmark", fontSize = 11.5.sp)
+                                                }
+                                            }
+                                            state.localBenchmarkResult?.let { bench ->
+                                                if (bench.success) {
+                                                    Column(modifier = Modifier.weight(1f)) {
+                                                        Text(
+                                                            "Prefill ${"%.1f".format(bench.prefillTps)} tok/s · Decode ${"%.1f".format(bench.decodeTps)} tok/s",
+                                                            fontSize = 11.sp,
+                                                            fontWeight = FontWeight.SemiBold,
+                                                            color = ext.success
+                                                        )
+                                                        Text(
+                                                            "KV: ${bench.kvMode.ifBlank { "default" }} · ${bench.totalMs} ms",
+                                                            fontSize = 10.sp,
+                                                            color = cs.onSurfaceVariant
+                                                        )
+                                                    }
+                                                } else {
+                                                    Text(
+                                                        bench.error ?: "Benchmark failed",
+                                                        fontSize = 11.sp,
+                                                        color = ext.danger,
+                                                        modifier = Modifier.weight(1f)
+                                                    )
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -399,26 +490,47 @@ fun ModelsScreen(state: MainUiState, vm: MainViewModel) {
                                 files?.take(10)?.forEach { f ->
                                     val isShard = f.fileName.contains(Regex("-\\d{5}-of-\\d{5}"))
                                     val isInstalled = f.downloadUrl in installedUrls
+                                    val localCtx = state.llmConfig.performancePreset.contextLength
+                                    val fRamEst = remember(f.downloadUrl, f.sizeBytes, localCtx, state.availRamBytes) {
+                                        if (f.sizeBytes > 0L) vm.estimateGgufRam(f.sizeBytes, localCtx) else null
+                                    }
+                                    val fRamColor = when {
+                                        fRamEst == null -> cs.onSurfaceVariant
+                                        fRamEst.totalMb > fRamEst.availableRamMb && fRamEst.availableRamMb > 0L -> ext.danger
+                                        !fRamEst.fitsComfortably -> ext.warning
+                                        else -> ext.success
+                                    }
                                     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                                        Text(
-                                            "${f.fileName.substringAfterLast('/')} (${f.sizeBytes / (1024 * 1024)} MB)${if (isShard) " [shard]" else ""}",
-                                            fontSize = 11.sp,
-                                            color = if (isShard) ext.warning else cs.onSurfaceVariant,
-                                            modifier = Modifier.weight(1f),
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                "${f.fileName.substringAfterLast('/')} (${f.sizeBytes / (1024 * 1024)} MB)${if (isShard) " [shard]" else ""}",
+                                                fontSize = 11.sp,
+                                                color = if (isShard) ext.warning else cs.onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            if (fRamEst != null) {
+                                                Text(
+                                                    "~${fRamEst.totalMb} MB est. / ${fRamEst.availableRamMb} MB free",
+                                                    fontSize = 10.sp,
+                                                    color = fRamColor
+                                                )
+                                            }
+                                        }
                                         if (isInstalled) {
                                             Text("Installed", fontSize = 11.sp, color = ext.success, fontWeight = FontWeight.SemiBold)
                                         } else {
-                                            TextButton(onClick = {
-                                                vm.downloadModel(
-                                                    "hf-${repo.repoId}-${f.fileName}",
-                                                    f.fileName.substringAfterLast('/').removeSuffix(".gguf"),
-                                                    f.fileName,
-                                                    f.downloadUrl
-                                                )
-                                            }) { Text("Get", fontSize = 11.sp, color = cs.primary) }
+                                            TextButton(
+                                                enabled = !isShard,
+                                                onClick = {
+                                                    vm.downloadModel(
+                                                        "hf-${repo.repoId}-${f.fileName}",
+                                                        f.fileName.substringAfterLast('/').removeSuffix(".gguf"),
+                                                        f.fileName,
+                                                        f.downloadUrl
+                                                    )
+                                                }
+                                            ) { Text(if (isShard) "Shard" else "Get", fontSize = 11.sp, color = if (isShard) ext.warning else cs.primary) }
                                         }
                                     }
                                 }
@@ -431,7 +543,16 @@ fun ModelsScreen(state: MainUiState, vm: MainViewModel) {
                         Text("Curated Starter Library (Verified)", style = MaterialTheme.typography.titleMedium, color = cs.onBackground)
                     }
                     items(state.curatedModels, key = { it.id }) { entry ->
-                        val ramWarn = entry.recommendedRamGb > totalGb.toInt() + 1
+                        val localCtx = state.llmConfig.performancePreset.contextLength
+                        val ramEst = remember(entry.id, localCtx, state.availRamBytes) {
+                            vm.estimateGgufRam((entry.approxSizeGb * 1024.0 * 1024.0 * 1024.0).toLong(), localCtx)
+                        }
+                        val ramBadgeColor = when {
+                            ramEst.totalMb > ramEst.availableRamMb && ramEst.availableRamMb > 0L -> ext.danger
+                            !ramEst.fitsComfortably -> ext.warning
+                            else -> ext.success
+                        }
+                        val ramWarn = entry.recommendedRamGb > totalGb.toInt() + 1 || !ramEst.fitsComfortably
                         val isInstalled = entry.id in installedIds || entry.downloadUrl in installedUrls
                         val isDownloading = state.activeDownload?.modelId == entry.id && state.activeDownload.isRunning
                         Surface(
@@ -439,9 +560,9 @@ fun ModelsScreen(state: MainUiState, vm: MainViewModel) {
                             shape = RoundedCornerShape(14.dp),
                             modifier = Modifier.fillMaxWidth().border(0.75.dp, if (isInstalled) ext.success.copy(alpha = 0.6f) else ext.hairline, RoundedCornerShape(14.dp))
                         ) {
-                            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                                         Text("${entry.displayName} (${entry.quant})", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = cs.onSurface)
                                         Row(
                                             verticalAlignment = Alignment.CenterVertically,
@@ -467,6 +588,11 @@ fun ModelsScreen(state: MainUiState, vm: MainViewModel) {
                                                 }
                                             }
                                         }
+                                        StudioBadge(
+                                            label = "~${ramEst.totalMb} MB est. / ${ramEst.availableRamMb} MB free",
+                                            color = ramBadgeColor,
+                                            leadingDot = true
+                                        )
                                     }
                                     when {
                                         isInstalled -> {
@@ -486,6 +612,9 @@ fun ModelsScreen(state: MainUiState, vm: MainViewModel) {
                                     }
                                 }
                                 Text(entry.description, fontSize = 12.sp, color = cs.onSurfaceVariant)
+                                ramEst.warning?.let { warn ->
+                                    Text(warn, fontSize = 10.5.sp, color = ramBadgeColor)
+                                }
                             }
                         }
                     }

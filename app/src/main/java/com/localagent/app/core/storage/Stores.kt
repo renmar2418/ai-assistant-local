@@ -3,12 +3,52 @@ package com.localagent.app.core.storage
 import com.localagent.app.core.model.*
 import java.util.concurrent.ConcurrentHashMap
 
+data class ThreadSummary(
+    val threadId: String,
+    val userPrompt: String,
+    val status: GraphRunStatus,
+    val stepCount: Int,
+    val updatedAtMs: Long,
+    val messageCount: Int = 0,
+    val lastPreview: String = ""
+)
+
+data class StorageHealthStats(
+    val dbVersion: Int,
+    val dbSizeBytes: Long,
+    val walSizeBytes: Long,
+    val checkpointCount: Int,
+    val threadCount: Int,
+    val traceCount: Int,
+    val ragDocumentCount: Int,
+    val ragChunkCount: Int,
+    val lastPrunedAtMs: Long = 0L
+)
+
 interface CheckpointStore {
     fun saveCheckpoint(record: CheckpointRecord)
     fun getLatestCheckpoint(threadId: String): CheckpointRecord?
     fun getCheckpoints(threadId: String): List<CheckpointRecord>
     fun listThreads(): List<CheckpointRecord>
+    fun listThreadSummaries(): List<ThreadSummary> = listThreads().map { cp ->
+        val preview = cp.state.messages
+            .lastOrNull { it.role != ChatRole.SYSTEM && it.content.isNotBlank() }
+            ?.content?.trim()?.take(160)
+            ?: cp.state.finalAnswer?.trim()?.take(160)
+            ?: ""
+        ThreadSummary(
+            threadId = cp.threadId,
+            userPrompt = cp.state.userPrompt,
+            status = cp.status,
+            stepCount = cp.state.stepCount,
+            updatedAtMs = cp.updatedAtMs,
+            messageCount = cp.state.messages.count { it.role != ChatRole.SYSTEM },
+            lastPreview = preview
+        )
+    }
     fun deleteThread(threadId: String)
+    fun getStorageHealthStats(): StorageHealthStats? = null
+    fun pruneAndVacuum(): StorageHealthStats? = null
 }
 
 interface RagStore {
@@ -55,13 +95,20 @@ interface McpServerConfigStore {
     fun deleteServer(id: String)
 }
 
-class InMemoryCheckpointStore : CheckpointStore {
+class InMemoryCheckpointStore(
+    private val maxCheckpointsPerThread: Int = 15
+) : CheckpointStore {
     private val map = ConcurrentHashMap<String, MutableList<CheckpointRecord>>()
 
     @Synchronized
     override fun saveCheckpoint(record: CheckpointRecord) {
         val list = map.getOrPut(record.threadId) { mutableListOf() }
+        list.removeAll { it.checkpointId == record.checkpointId }
         list.add(record)
+        if (maxCheckpointsPerThread > 0 && list.size > maxCheckpointsPerThread) {
+            val overflow = list.size - maxCheckpointsPerThread
+            repeat(overflow) { list.removeAt(0) }
+        }
     }
 
     @Synchronized
@@ -159,13 +206,15 @@ class InMemoryNotesTasksStore : NotesTasksStore {
     override fun listPreferences(): Map<String, String> = prefs.toMap()
 }
 
-class InMemoryTraceStore : TraceStore {
+class InMemoryTraceStore(
+    private val maxTraceRows: Int = 2_000
+) : TraceStore {
     private val spans = mutableListOf<TraceSpan>()
 
     @Synchronized
     override fun recordSpan(span: TraceSpan) {
         spans.add(span)
-        if (spans.size > 1000) spans.removeAt(0)
+        if (spans.size > maxTraceRows) spans.removeAt(0)
     }
 
     @Synchronized
@@ -183,12 +232,24 @@ class InMemoryTraceStore : TraceStore {
 class InMemoryModelRegistryStore : ModelRegistryStore {
     private val models = ConcurrentHashMap<String, LocalModelInfo>()
 
-    override fun upsertModel(model: LocalModelInfo) { models[model.id] = model }
+    @Synchronized
+    override fun upsertModel(model: LocalModelInfo) {
+        if (model.isActive) {
+            models.replaceAll { key, value ->
+                if (key != model.id && value.isActive) value.copy(isActive = false) else value
+            }
+        }
+        models[model.id] = model
+    }
+
     override fun listModels(): List<LocalModelInfo> = models.values.sortedBy { it.name }
     override fun getActiveModel(): LocalModelInfo? = models.values.firstOrNull { it.isActive }
+
+    @Synchronized
     override fun setActiveModel(id: String?) {
         models.replaceAll { key, value -> value.copy(isActive = key == id) }
     }
+
     override fun deleteModel(id: String) { models.remove(id) }
 }
 

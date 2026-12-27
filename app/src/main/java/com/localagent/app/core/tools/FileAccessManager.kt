@@ -1,12 +1,19 @@
 package com.localagent.app.core.tools
 
+import android.Manifest
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import androidx.core.content.ContextCompat
 import androidx.documentfile.provider.DocumentFile
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.InputStream
+import java.net.URLDecoder
+import java.net.URLEncoder
 
 data class SafFolderGrant(
     val uriString: String,
@@ -21,11 +28,27 @@ data class UnifiedFileEntry(
     val source: String
 )
 
+data class ParsedSafPath(
+    val treeUriString: String,
+    val relativeSegments: List<String>,
+    val isLegacyDirectUri: Boolean = false
+) {
+    val relativePath: String
+        get() = relativeSegments.joinToString("/")
+}
+
+data class FileWriteResult(
+    val displayPath: String,
+    val previousContent: String,
+    val bytesWritten: Int
+)
+
 /**
  * Manages unified file access across:
  * 1) App Workspace (always allowed, sandboxed)
- * 2) Authorized Android SAF folders (ACTION_OPEN_DOCUMENT_TREE, least privilege)
- * 3) Optional All Files Access (MANAGE_EXTERNAL_STORAGE) when granted & toggled on
+ * 2) Authorized Android SAF folders (ACTION_OPEN_DOCUMENT_TREE, least privilege) via
+ *    `saf://<treeUriEncoded>/<relative/path>` (and legacy `saf://<treeUri>`)
+ * 3) Optional All Files Access (MANAGE_EXTERNAL_STORAGE / legacy external storage) when granted & toggled on
  */
 class FileAccessManager(
     private val context: Context?,
@@ -38,11 +61,19 @@ class FileAccessManager(
     }
 
     fun isAllFilesAccessGranted(): Boolean {
-        return if (context == null) false
-        else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        val ctx = context ?: return false
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             Environment.isExternalStorageManager()
         } else {
-            true
+            val readGranted = ContextCompat.checkSelfPermission(
+                ctx,
+                Manifest.permission.READ_EXTERNAL_STORAGE
+            ) == PackageManager.PERMISSION_GRANTED
+            val writeGranted = ContextCompat.checkSelfPermission(
+                ctx,
+                Manifest.permission.WRITE_EXTERNAL_STORAGE
+            ) == PackageManager.PERMISSION_GRANTED
+            readGranted && writeGranted
         }
     }
 
@@ -83,12 +114,20 @@ class FileAccessManager(
         prefs?.edit()?.putStringSet("saf_uris", current)?.apply()
     }
 
+    fun parseSafPath(path: String): Result<ParsedSafPath> {
+        val grantedUris = prefs?.getStringSet("saf_uris", emptySet()).orEmpty()
+        return Companion.parseSafPath(path, grantedUris)
+    }
+
     /**
-     * Resolves a user/agent-supplied path strictly within authorized roots.
+     * Resolves a user/agent-supplied local path strictly within authorized roots.
      * Blocks path traversal outside the sandbox unless All Files Access is BOTH granted & enabled.
      */
     fun resolveLocalFile(requestedPath: String, allFilesEnabled: Boolean): Result<File> = runCatching {
         val trimmed = requestedPath.trim().ifBlank { "." }
+        if (isSafPath(trimmed)) {
+            throw IllegalArgumentException("Path '$requestedPath' is a SAF virtual URI; use SAF-aware file operations.")
+        }
         val allowFullStorage = allFilesEnabled && isAllFilesAccessGranted()
         val workspaceCanonical = workspaceDir.canonicalFile
 
@@ -117,11 +156,43 @@ class FileAccessManager(
     }
 
     fun listEntries(relativePath: String, allFilesEnabled: Boolean): Result<List<UnifiedFileEntry>> = runCatching {
-        val dir = resolveLocalFile(relativePath, allFilesEnabled).getOrThrow()
+        val trimmed = relativePath.trim().ifBlank { "." }
+        if (isSafPath(trimmed)) {
+            val parsed = parseSafPath(trimmed).getOrThrow()
+            val doc = resolveSafDocument(parsed) ?: throw IllegalArgumentException("SAF path does not exist: $trimmed")
+            if (!doc.exists()) throw IllegalArgumentException("SAF path does not exist: $trimmed")
+            if (!doc.isDirectory) {
+                return@runCatching listOf(
+                    UnifiedFileEntry(
+                        name = doc.name ?: parsed.relativeSegments.lastOrNull() ?: "file",
+                        path = buildSafPath(parsed.treeUriString, parsed.relativePath),
+                        isDirectory = false,
+                        sizeBytes = doc.length().coerceAtLeast(0L),
+                        source = "saf"
+                    )
+                )
+            }
+            val basePrefix = parsed.relativePath
+            return@runCatching doc.listFiles()
+                .sortedWith(compareBy<DocumentFile> { !it.isDirectory }.thenBy { (it.name ?: "").lowercase() })
+                .mapNotNull { child ->
+                    val childName = child.name?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                    val childRel = if (basePrefix.isEmpty()) childName else "$basePrefix/$childName"
+                    UnifiedFileEntry(
+                        name = childName,
+                        path = buildSafPath(parsed.treeUriString, childRel),
+                        isDirectory = child.isDirectory,
+                        sizeBytes = if (child.isDirectory) 0L else child.length().coerceAtLeast(0L),
+                        source = "saf"
+                    )
+                }
+        }
+
+        val dir = resolveLocalFile(trimmed, allFilesEnabled).getOrThrow()
         if (!dir.exists()) throw IllegalArgumentException("Directory does not exist: ${dir.path}")
         if (!dir.isDirectory) {
             return@runCatching listOf(
-                UnifiedFileEntry(dir.name, dir.path, false, dir.length(), "workspace")
+                UnifiedFileEntry(dir.name, relativizeIfWorkspace(dir), false, dir.length(), "workspace")
             )
         }
         val entries = dir.listFiles().orEmpty().sortedWith(
@@ -137,12 +208,12 @@ class FileAccessManager(
         }.toMutableList()
 
         // Include SAF granted folder roots when listing "."
-        if (relativePath.isBlank() || relativePath == ".") {
+        if (trimmed == ".") {
             for (grant in listSafGrants()) {
                 entries.add(
                     UnifiedFileEntry(
                         name = "[SAF] ${grant.displayName}",
-                        path = "saf://${grant.uriString}",
+                        path = buildSafPath(grant.uriString),
                         isDirectory = true,
                         sizeBytes = 0L,
                         source = "saf"
@@ -153,23 +224,404 @@ class FileAccessManager(
         entries
     }
 
-    fun readTextFromSafOrLocal(path: String, allFilesEnabled: Boolean): Result<String> = runCatching {
-        if (path.startsWith("saf://")) {
+    fun readTextFromSafOrLocal(
+        path: String,
+        allFilesEnabled: Boolean,
+        maxBytes: Long = MAX_READ_BYTES
+    ): Result<String> = runCatching {
+        val trimmed = path.trim()
+        if (isSafPath(trimmed)) {
             val ctx = context ?: error("Android Context required for SAF reads")
-            val rawUri = Uri.parse(path.removePrefix("saf://"))
-            ctx.contentResolver.openInputStream(rawUri)?.bufferedReader()?.use { it.readText() }
-                ?: error("Unable to open SAF URI: $rawUri")
+            val parsed = parseSafPath(trimmed).getOrThrow()
+            val doc = resolveSafDocument(parsed)
+            if (doc != null) {
+                if (!doc.exists()) error("File not found: $trimmed")
+                if (doc.isDirectory) error("Path is a directory: $trimmed")
+                val declaredLen = doc.length()
+                if (declaredLen > maxBytes) {
+                    error("File '$trimmed' exceeds maximum read limit of ${maxBytes / (1024 * 1024)} MB ($declaredLen bytes)")
+                }
+                ctx.contentResolver.openInputStream(doc.uri)?.use { stream ->
+                    readStreamBounded(stream, maxBytes, trimmed)
+                } ?: error("Unable to open SAF file stream: $trimmed")
+            } else if (parsed.isLegacyDirectUri) {
+                val granted = prefs?.getStringSet("saf_uris", emptySet()).orEmpty()
+                if (granted.none { parsed.treeUriString == it || parsed.treeUriString.startsWith(it) }) {
+                    throw SecurityException("SAF URI is not authorized: $trimmed")
+                }
+                val rawUri = Uri.parse(parsed.treeUriString)
+                ctx.contentResolver.openInputStream(rawUri)?.use { stream ->
+                    readStreamBounded(stream, maxBytes, trimmed)
+                } ?: error("Unable to open SAF URI: $rawUri")
+            } else {
+                error("File not found: $trimmed")
+            }
         } else {
-            val file = resolveLocalFile(path, allFilesEnabled).getOrThrow()
+            val file = resolveLocalFile(trimmed, allFilesEnabled).getOrThrow()
             if (!file.exists()) error("File not found: $path")
             if (file.isDirectory) error("Path is a directory: $path")
-            file.readText(Charsets.UTF_8)
+            val len = file.length()
+            if (len > maxBytes) {
+                error("File '$path' exceeds maximum read limit of ${maxBytes / (1024 * 1024)} MB ($len bytes)")
+            }
+            file.inputStream().use { stream ->
+                readStreamBounded(stream, maxBytes, path)
+            }
         }
+    }
+
+    fun writeText(
+        path: String,
+        content: String,
+        allFilesEnabled: Boolean
+    ): Result<FileWriteResult> = runCatching {
+        val trimmed = path.trim()
+        val bytes = content.toByteArray(Charsets.UTF_8)
+        if (isSafPath(trimmed)) {
+            val ctx = context ?: error("Android Context required for SAF writes")
+            val parsed = parseSafPath(trimmed).getOrThrow()
+            if (parsed.relativeSegments.isEmpty()) {
+                throw IllegalArgumentException("Cannot overwrite SAF root folder as a file: $trimmed")
+            }
+            val (parentDoc, fileName) = resolveSafParent(parsed, createMissingDirs = true)
+            val existing = parentDoc.findFile(fileName)
+            if (existing != null && existing.isDirectory) {
+                throw IllegalArgumentException("Cannot overwrite SAF directory as a file: $trimmed")
+            }
+            val before = if (existing != null && existing.exists() && existing.length() <= MAX_READ_BYTES) {
+                runCatching {
+                    ctx.contentResolver.openInputStream(existing.uri)?.use { readStreamBounded(it, MAX_READ_BYTES, trimmed) }
+                }.getOrNull().orEmpty()
+            } else ""
+
+            val target = existing ?: parentDoc.createFile(guessMimeType(fileName), fileName)
+                ?: error("Failed to create SAF file '$fileName' inside authorized folder")
+
+            val outStream = runCatching { ctx.contentResolver.openOutputStream(target.uri, "wt") }.getOrNull()
+                ?: ctx.contentResolver.openOutputStream(target.uri, "w")
+                ?: error("Unable to open SAF output stream for '$trimmed'")
+            outStream.use { os ->
+                os.write(bytes)
+                os.flush()
+            }
+            FileWriteResult(
+                displayPath = buildSafPath(parsed.treeUriString, parsed.relativePath),
+                previousContent = before,
+                bytesWritten = bytes.size
+            )
+        } else {
+            val file = resolveLocalFile(trimmed, allFilesEnabled).getOrThrow()
+            if (file.exists() && file.isDirectory) {
+                throw IllegalArgumentException("Cannot overwrite directory as a file: $path")
+            }
+            val before = if (file.exists() && file.isFile && file.length() <= MAX_READ_BYTES) {
+                runCatching {
+                    file.inputStream().use { readStreamBounded(it, MAX_READ_BYTES, path) }
+                }.getOrDefault("")
+            } else ""
+            file.parentFile?.mkdirs()
+            file.writeBytes(bytes)
+            FileWriteResult(
+                displayPath = relativizeIfWorkspace(file),
+                previousContent = before,
+                bytesWritten = bytes.size
+            )
+        }
+    }
+
+    fun deletePath(path: String, allFilesEnabled: Boolean): Result<String> = runCatching {
+        val trimmed = path.trim()
+        if (isSafPath(trimmed)) {
+            val parsed = parseSafPath(trimmed).getOrThrow()
+            if (parsed.relativeSegments.isEmpty()) {
+                throw SecurityException("Refusing to delete SAF root folder")
+            }
+            val doc = resolveSafDocument(parsed) ?: error("File not found: $trimmed")
+            if (!doc.exists()) error("File not found: $trimmed")
+            if (!doc.delete()) error("Failed to delete $trimmed")
+            "Deleted ${buildSafPath(parsed.treeUriString, parsed.relativePath)}"
+        } else {
+            val file = resolveLocalFile(trimmed, allFilesEnabled).getOrThrow()
+            if (!file.exists()) error("File not found: $path")
+            if (file.canonicalFile == workspaceDir.canonicalFile) {
+                throw SecurityException("Refusing to delete workspace root directory")
+            }
+            val ok = if (file.isDirectory) file.deleteRecursively() else file.delete()
+            if (!ok) error("Failed to delete $path")
+            "Deleted $path"
+        }
+    }
+
+    fun globFiles(
+        path: String,
+        patternRegex: Regex,
+        allFilesEnabled: Boolean,
+        maxDepth: Int = 8,
+        maxResults: Int = 80
+    ): Result<List<String>> = runCatching {
+        val trimmed = path.trim().ifBlank { "." }
+        if (isSafPath(trimmed)) {
+            val parsed = parseSafPath(trimmed).getOrThrow()
+            val rootDoc = resolveSafDocument(parsed) ?: error("Path not found: $trimmed")
+            if (!rootDoc.exists()) error("Path not found: $trimmed")
+            val hits = mutableListOf<String>()
+
+            fun walk(doc: DocumentFile, relPath: String, depth: Int) {
+                if (hits.size >= maxResults || depth > maxDepth) return
+                if (!doc.isDirectory) {
+                    val name = doc.name ?: relPath.substringAfterLast('/')
+                    if (patternRegex.matches(relPath) || patternRegex.matches(name)) {
+                        hits.add(buildSafPath(parsed.treeUriString, relPath))
+                    }
+                    return
+                }
+                for (child in doc.listFiles()) {
+                    if (hits.size >= maxResults) break
+                    val childName = child.name?.takeIf { it.isNotBlank() } ?: continue
+                    val childRel = if (relPath.isEmpty()) childName else "$relPath/$childName"
+                    walk(child, childRel, depth + 1)
+                }
+            }
+
+            walk(rootDoc, parsed.relativePath, 0)
+            hits
+        } else {
+            val root = resolveLocalFile(trimmed, allFilesEnabled).getOrThrow()
+            if (!root.exists()) error("Path not found: $path")
+            root.walkTopDown()
+                .maxDepth(maxDepth)
+                .filter { it.isFile }
+                .map { relativizeIfWorkspace(it).replace('\\', '/') }
+                .filter { rel ->
+                    val name = rel.substringAfterLast('/')
+                    patternRegex.matches(rel) || patternRegex.matches(name)
+                }
+                .take(maxResults)
+                .toList()
+        }
+    }
+
+    fun searchFiles(
+        path: String,
+        query: String,
+        allFilesEnabled: Boolean,
+        maxDepth: Int = 5,
+        maxMatches: Int = 40,
+        maxFileBytes: Long = 512_000L
+    ): Result<List<String>> = runCatching {
+        val trimmed = path.trim().ifBlank { "." }
+        val matches = mutableListOf<String>()
+        if (isSafPath(trimmed)) {
+            val ctx = context ?: error("Android Context required for SAF search")
+            val parsed = parseSafPath(trimmed).getOrThrow()
+            val rootDoc = resolveSafDocument(parsed) ?: error("Path not found: $trimmed")
+            if (!rootDoc.exists()) error("Path not found: $trimmed")
+
+            fun walk(doc: DocumentFile, relPath: String, depth: Int) {
+                if (matches.size >= maxMatches || depth > maxDepth) return
+                if (!doc.isDirectory) {
+                    val len = doc.length()
+                    if (len in 0..maxFileBytes) {
+                        runCatching {
+                            val text = ctx.contentResolver.openInputStream(doc.uri)?.use {
+                                readStreamBounded(it, maxFileBytes, relPath)
+                            }.orEmpty()
+                            val display = buildSafPath(parsed.treeUriString, relPath)
+                            text.lineSequence().forEachIndexed { idx, line ->
+                                if (matches.size < maxMatches && line.contains(query, ignoreCase = true)) {
+                                    matches.add("$display:${idx + 1}: ${line.trim().take(160)}")
+                                }
+                            }
+                        }
+                    }
+                    return
+                }
+                for (child in doc.listFiles()) {
+                    if (matches.size >= maxMatches) break
+                    val childName = child.name?.takeIf { it.isNotBlank() } ?: continue
+                    val childRel = if (relPath.isEmpty()) childName else "$relPath/$childName"
+                    walk(child, childRel, depth + 1)
+                }
+            }
+
+            walk(rootDoc, parsed.relativePath, 0)
+            matches
+        } else {
+            val root = resolveLocalFile(trimmed, allFilesEnabled).getOrThrow()
+            if (!root.exists()) error("Path not found: $path")
+            root.walkTopDown()
+                .maxDepth(maxDepth)
+                .filter { it.isFile && it.length() < maxFileBytes }
+                .forEach { f ->
+                    if (matches.size >= maxMatches) return@forEach
+                    val rel = relativizeIfWorkspace(f)
+                    runCatching {
+                        f.inputStream().use { stream ->
+                            readStreamBounded(stream, maxFileBytes, rel)
+                        }.lineSequence().forEachIndexed { idx, line ->
+                            if (line.contains(query, ignoreCase = true) && matches.size < maxMatches) {
+                                matches.add("$rel:${idx + 1}: ${line.trim().take(160)}")
+                            }
+                        }
+                    }
+                }
+            matches
+        }
+    }
+
+    private fun resolveSafTreeRoot(treeUriString: String): DocumentFile {
+        val ctx = context ?: error("Android Context required for SAF access")
+        val granted = prefs?.getStringSet("saf_uris", emptySet()).orEmpty()
+        if (treeUriString !in granted) {
+            throw SecurityException("SAF folder is not authorized: '$treeUriString'. Grant folder access in Files & RAG first.")
+        }
+        return DocumentFile.fromTreeUri(ctx, Uri.parse(treeUriString))
+            ?: error("Unable to access SAF tree root: $treeUriString")
+    }
+
+    private fun resolveSafDocument(parsed: ParsedSafPath): DocumentFile? {
+        val root = runCatching { resolveSafTreeRoot(parsed.treeUriString) }.getOrElse { err ->
+            if (parsed.isLegacyDirectUri) return null
+            throw err
+        }
+        var current: DocumentFile = root
+        for (segment in parsed.relativeSegments) {
+            if (!current.isDirectory) return null
+            current = current.findFile(segment) ?: return null
+        }
+        return current
+    }
+
+    private fun resolveSafParent(parsed: ParsedSafPath, createMissingDirs: Boolean): Pair<DocumentFile, String> {
+        val root = resolveSafTreeRoot(parsed.treeUriString)
+        val segments = parsed.relativeSegments
+        require(segments.isNotEmpty()) { "SAF path must include a file name" }
+        var current: DocumentFile = root
+        for (i in 0 until segments.lastIndex) {
+            val seg = segments[i]
+            if (!current.isDirectory) {
+                throw IllegalArgumentException("Parent segment '${current.name}' is not a directory")
+            }
+            val next = current.findFile(seg) ?: if (createMissingDirs) {
+                current.createDirectory(seg) ?: error("Failed to create SAF directory '$seg'")
+            } else {
+                error("SAF directory not found: '$seg'")
+            }
+            if (!next.isDirectory) {
+                throw IllegalArgumentException("Path segment '$seg' is a file, not a directory")
+            }
+            current = next
+        }
+        return current to segments.last()
     }
 
     fun relativizeIfWorkspace(file: File): String {
         val ws = workspaceDir.canonicalFile.path
         val fp = file.canonicalFile.path
         return if (fp == ws) "." else if (fp.startsWith(ws + File.separator)) fp.removePrefix(ws + File.separator) else fp
+    }
+
+    companion object {
+        const val SAF_PREFIX = "saf://"
+        const val MAX_READ_BYTES: Long = 2L * 1024L * 1024L
+
+        fun isSafPath(path: String): Boolean = path.trim().startsWith(SAF_PREFIX, ignoreCase = true)
+
+        fun buildSafPath(treeUriString: String, relativePath: String = ""): String {
+            val encodedTree = URLEncoder.encode(treeUriString, "UTF-8")
+            val cleanRel = relativePath.replace('\\', '/').trim('/')
+            return if (cleanRel.isEmpty()) "$SAF_PREFIX$encodedTree" else "$SAF_PREFIX$encodedTree/$cleanRel"
+        }
+
+        fun parseSafPath(path: String, grantedUris: Set<String> = emptySet()): Result<ParsedSafPath> = runCatching {
+            val trimmed = path.trim()
+            if (!isSafPath(trimmed)) {
+                throw IllegalArgumentException("Not a SAF virtual path: '$path'")
+            }
+            val body = trimmed.substring(SAF_PREFIX.length)
+            if (body.isBlank()) {
+                throw IllegalArgumentException("Empty SAF path")
+            }
+
+            val treeUri: String
+            val relRaw: String
+            var isLegacyDirect = false
+
+            if (body.startsWith("content://", ignoreCase = true) || body.startsWith("file://", ignoreCase = true)) {
+                // Legacy unencoded format: saf://content://.../tree/... or saf://content://.../tree/.../sub/file.txt
+                val matchedGrant = grantedUris
+                    .sortedByDescending { it.length }
+                    .firstOrNull { g -> body == g || body.startsWith("$g/") }
+                if (matchedGrant != null) {
+                    treeUri = matchedGrant
+                    relRaw = if (body.length > matchedGrant.length) body.substring(matchedGrant.length + 1) else ""
+                } else {
+                    if (body.contains("/..") || body.contains("\\..") || body.lowercase().contains("%2e%2e")) {
+                        throw SecurityException("Blocked path traversal in SAF virtual path: '$path'")
+                    }
+                    treeUri = body
+                    relRaw = ""
+                    isLegacyDirect = true
+                }
+            } else {
+                val slashIdx = body.indexOf('/')
+                val encodedTree = if (slashIdx >= 0) body.substring(0, slashIdx) else body
+                relRaw = if (slashIdx >= 0) body.substring(slashIdx + 1) else ""
+                treeUri = URLDecoder.decode(encodedTree, "UTF-8")
+                if (treeUri.isBlank()) {
+                    throw IllegalArgumentException("Invalid encoded SAF tree URI in '$path'")
+                }
+            }
+
+            val segments = mutableListOf<String>()
+            if (relRaw.isNotBlank()) {
+                for (rawSeg in relRaw.split('/', '\\')) {
+                    if (rawSeg.isEmpty() || rawSeg == ".") continue
+                    val decoded = runCatching { URLDecoder.decode(rawSeg, "UTF-8") }.getOrDefault(rawSeg)
+                    if (rawSeg == ".." ||
+                        decoded == ".." ||
+                        rawSeg.contains('\u0000') ||
+                        decoded.contains('\u0000') ||
+                        decoded.contains('/') ||
+                        decoded.contains('\\')
+                    ) {
+                        throw SecurityException("Blocked path traversal segment '$rawSeg' in SAF virtual path: '$path'")
+                    }
+                    segments.add(rawSeg)
+                }
+            }
+            ParsedSafPath(treeUriString = treeUri, relativeSegments = segments, isLegacyDirectUri = isLegacyDirect)
+        }
+
+        internal fun readStreamBounded(
+            input: InputStream,
+            maxBytes: Long = MAX_READ_BYTES,
+            label: String = "stream"
+        ): String {
+            val out = ByteArrayOutputStream()
+            val buf = ByteArray(8192)
+            var total = 0L
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                total += n
+                if (total > maxBytes) {
+                    throw IllegalStateException(
+                        "File '$label' exceeds maximum read limit of ${maxBytes / (1024 * 1024)} MB ($maxBytes bytes)"
+                    )
+                }
+                out.write(buf, 0, n)
+            }
+            return out.toString(Charsets.UTF_8.name())
+        }
+
+        private fun guessMimeType(fileName: String): String = when (fileName.substringAfterLast('.', "").lowercase()) {
+            "txt", "log" -> "text/plain"
+            "md", "markdown" -> "text/markdown"
+            "json" -> "application/json"
+            "html", "htm" -> "text/html"
+            "csv" -> "text/csv"
+            else -> "application/octet-stream"
+        }
     }
 }

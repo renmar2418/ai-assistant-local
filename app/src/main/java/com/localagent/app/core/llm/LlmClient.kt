@@ -4,6 +4,7 @@ import com.localagent.app.core.model.ChatMessage
 import com.localagent.app.core.model.ModelProviderType
 import com.localagent.app.core.model.ToolCallRequest
 import com.localagent.app.core.tools.ToolDefinition
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
@@ -111,6 +112,8 @@ class RetryingLlmClient(
                     continue
                 }
                 return resp
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (t: Throwable) {
                 lastError = t
                 if (attempt < maxRetries) {

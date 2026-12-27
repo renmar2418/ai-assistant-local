@@ -1,7 +1,10 @@
 package com.localagent.app.ui.screens.chat
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -9,7 +12,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
-import androidx.compose.runtime.Composable
+import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -21,6 +24,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.localagent.app.core.model.AgentMode
 import com.localagent.app.core.model.ExecutionStyle
+import com.localagent.app.core.model.FileRollbackSnapshot
 import com.localagent.app.core.model.PermissionMode
 import com.localagent.app.core.model.ToolCategory
 import com.localagent.app.core.skills.HarnessSkill
@@ -28,11 +32,15 @@ import com.localagent.app.ui.AppTab
 import com.localagent.app.ui.MainUiState
 import com.localagent.app.ui.MainViewModel
 import com.localagent.app.ui.components.InChatOverlayTool
+import com.localagent.app.ui.designsystem.StudioBadge
 import com.localagent.app.ui.designsystem.StudioBorders
 import com.localagent.app.ui.designsystem.StudioRadii
 import com.localagent.app.ui.designsystem.StudioSectionHeader
 import com.localagent.app.ui.designsystem.StudioSheetHeader
 import com.localagent.app.ui.theme.LocalAgentColors
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 @Composable
 fun SlashCommandPalette(
@@ -383,6 +391,7 @@ fun RewindRollbackDialog(
     modifiedFiles: List<String>,
     onRewindWithFiles: () -> Unit,
     onRewindChatOnly: () -> Unit,
+    onInspectSnapshots: (() -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
     val cs = MaterialTheme.colorScheme
@@ -404,6 +413,16 @@ fun RewindRollbackDialog(
                     fontSize = 12.sp,
                     color = cs.onSurfaceVariant
                 )
+                if (onInspectSnapshots != null) {
+                    TextButton(
+                        onClick = onInspectSnapshots,
+                        contentPadding = PaddingValues(0.dp)
+                    ) {
+                        Icon(Icons.Default.History, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(5.dp))
+                        Text("Inspect File Snapshots Individually", fontSize = 12.sp)
+                    }
+                }
             }
         },
         confirmButton = {
@@ -416,4 +435,221 @@ fun RewindRollbackDialog(
             }
         }
     )
+}
+
+/**
+ * Wave 1 Add-On Pack 3: Granular File Rollback Inspector Sheet.
+ * Lists pre-edit snapshots for the active thread with >512 KB warning badges,
+ * expandable unified diff preview, and 1-tap single-file restore without rewinding chat.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun FileSnapshotsSheet(
+    snapshots: List<FileRollbackSnapshot>,
+    isRunning: Boolean,
+    onLoadDiffPreview: (String) -> String,
+    onRestoreSnapshot: (String) -> Unit,
+    onRefresh: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val cs = MaterialTheme.colorScheme
+    val ext = LocalAgentColors
+    val timeFmt = remember { SimpleDateFormat("MMM d · HH:mm:ss", Locale.US) }
+    var expandedSnapshotId by remember { mutableStateOf<String?>(null) }
+    var diffCache by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
+
+    LaunchedEffect(Unit) {
+        onRefresh()
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = cs.surface,
+        dragHandle = null
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+        ) {
+            StudioSheetHeader(
+                title = "File Snapshots",
+                subtitle = "${snapshots.size} pre-edit rollback point(s) in this chat",
+                icon = Icons.Default.History,
+                onDismiss = onDismiss
+            )
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 520.dp)
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                if (snapshots.isEmpty()) {
+                    Surface(
+                        color = cs.surfaceVariant.copy(alpha = 0.45f),
+                        shape = RoundedCornerShape(StudioRadii.md),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(20.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(Icons.Default.History, contentDescription = null, tint = cs.onSurfaceVariant, modifier = Modifier.size(28.dp))
+                            Text("No file snapshots in this chat yet", fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = cs.onSurface)
+                            Text(
+                                "When the agent edits, creates, or deletes workspace files, pre-edit snapshots appear here for 1-tap single-file restore.",
+                                fontSize = 11.5.sp,
+                                color = cs.onSurfaceVariant
+                            )
+                        }
+                    }
+                } else {
+                    snapshots.forEach { snap ->
+                        val skipped = !snap.skippedReason.isNullOrBlank()
+                        val expanded = expandedSnapshotId == snap.id
+                        val diffText = diffCache[snap.id]
+                        Surface(
+                            color = cs.surfaceVariant.copy(alpha = 0.35f),
+                            shape = RoundedCornerShape(StudioRadii.md),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .border(
+                                    StudioBorders.hairline,
+                                    if (skipped) ext.warning.copy(alpha = 0.45f) else ext.hairline,
+                                    RoundedCornerShape(StudioRadii.md)
+                                )
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Text(
+                                            snap.path,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontSize = 12.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = cs.onSurface,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            buildString {
+                                                append(timeFmt.format(Date(snap.timestampMs)))
+                                                append(" · ")
+                                                append(if (snap.existedBefore) "Pre-edit backup" else "Created in turn")
+                                                if (snap.turnUserMessageId.isNotBlank()) {
+                                                    append(" · turn ${snap.turnUserMessageId.take(8)}")
+                                                }
+                                            },
+                                            fontSize = 10.5.sp,
+                                            color = cs.onSurfaceVariant
+                                        )
+                                    }
+                                    if (skipped) {
+                                        StudioBadge(
+                                            label = ">512 KB skipped",
+                                            color = ext.warning,
+                                            leadingDot = true
+                                        )
+                                    }
+                                }
+
+                                if (skipped) {
+                                    Text(
+                                        snap.skippedReason.orEmpty(),
+                                        fontSize = 11.sp,
+                                        color = ext.warning
+                                    )
+                                }
+
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            if (expanded) {
+                                                expandedSnapshotId = null
+                                            } else {
+                                                expandedSnapshotId = snap.id
+                                                diffCache = diffCache + (snap.id to onLoadDiffPreview(snap.id))
+                                            }
+                                        },
+                                        shape = RoundedCornerShape(StudioRadii.sm),
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Icon(
+                                            if (expanded) Icons.Default.ExpandLess else Icons.Default.Difference,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                        Spacer(Modifier.width(5.dp))
+                                        Text(if (expanded) "Hide Diff" else "Preview Diff", fontSize = 11.5.sp)
+                                    }
+                                    Button(
+                                        onClick = {
+                                            onRestoreSnapshot(snap.id)
+                                            diffCache = diffCache - snap.id
+                                        },
+                                        enabled = !skipped && !isRunning,
+                                        shape = RoundedCornerShape(StudioRadii.sm),
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Icon(Icons.Default.Restore, contentDescription = null, modifier = Modifier.size(15.dp))
+                                        Spacer(Modifier.width(5.dp))
+                                        Text("Restore File", fontSize = 11.5.sp)
+                                    }
+                                }
+
+                                AnimatedVisibility(visible = expanded && diffText != null) {
+                                    Surface(
+                                        color = cs.background,
+                                        shape = RoundedCornerShape(StudioRadii.sm),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .border(StudioBorders.hairline, ext.hairline, RoundedCornerShape(StudioRadii.sm))
+                                    ) {
+                                        Column(
+                                            modifier = Modifier
+                                                .horizontalScroll(rememberScrollState())
+                                                .padding(8.dp)
+                                        ) {
+                                            (diffText ?: "").lines().take(120).forEach { line ->
+                                                val lineColor = when {
+                                                    line.startsWith("+") && !line.startsWith("+++") -> ext.success
+                                                    line.startsWith("-") && !line.startsWith("---") -> ext.danger
+                                                    line.startsWith("@@") -> cs.primary
+                                                    else -> cs.onSurfaceVariant
+                                                }
+                                                Text(
+                                                    text = line,
+                                                    fontFamily = FontFamily.Monospace,
+                                                    fontSize = 10.5.sp,
+                                                    lineHeight = 15.sp,
+                                                    color = lineColor
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+            }
+        }
+    }
 }

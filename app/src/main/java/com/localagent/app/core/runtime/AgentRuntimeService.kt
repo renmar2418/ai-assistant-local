@@ -9,14 +9,18 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import androidx.core.app.NotificationCompat
 import com.localagent.app.core.llm.LlamaCppBridge
 import com.localagent.app.ui.MainActivity
+import java.lang.ref.WeakReference
 
 /**
  * Android Foreground Service that keeps multi-step on-device GGUF / tool / Termux runs alive
  * when the user switches apps or locks the screen, with a live status & Stop notification.
+ * Android 15 (API 35) `dataSync` FGS compliant with [onTimeout] and race-free [finish].
  */
 class AgentRuntimeService : Service() {
 
@@ -24,21 +28,23 @@ class AgentRuntimeService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        activeInstance = WeakReference(this)
         ensureChannel()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        activeInstance = WeakReference(this)
         when (intent?.action) {
             ACTION_STOP_RUN -> {
+                pendingFinish = false
                 LlamaCppBridge.cancel()
                 onStopRequested?.invoke()
-                stopForegroundCompat()
-                stopSelf()
+                stopForegroundAndSelf()
                 return START_NOT_STICKY
             }
             ACTION_FINISH -> {
-                stopForegroundCompat()
-                stopSelf()
+                pendingFinish = false
+                stopForegroundAndSelf()
                 return START_NOT_STICKY
             }
             else -> {
@@ -53,9 +59,47 @@ class AgentRuntimeService : Service() {
                 } else {
                     startForeground(NOTIFICATION_ID, notification)
                 }
+                if (pendingFinish) {
+                    pendingFinish = false
+                    stopForegroundAndSelf()
+                }
             }
         }
         return START_NOT_STICKY
+    }
+
+    /**
+     * Android 15 (API 35) FGS `dataSync` timeout handler: gracefully stop inference and end the service
+     * before the system raises RemoteServiceException.
+     */
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        pendingFinish = false
+        LlamaCppBridge.cancel()
+        onStopRequested?.invoke()
+        stopForegroundAndSelf()
+    }
+
+    override fun onDestroy() {
+        if (activeInstance?.get() === this) {
+            activeInstance = null
+        }
+        super.onDestroy()
+    }
+
+    fun stopForegroundAndSelf() {
+        val stopAction = Runnable {
+            runCatching { stopForegroundCompat() }
+            runCatching {
+                val nm = getSystemService(NotificationManager::class.java)
+                nm?.cancel(NOTIFICATION_ID)
+            }
+            runCatching { stopSelf() }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            stopAction.run()
+        } else {
+            Handler(Looper.getMainLooper()).post(stopAction)
+        }
     }
 
     private fun stopForegroundCompat() {
@@ -121,9 +165,16 @@ class AgentRuntimeService : Service() {
         const val EXTRA_STATUS = "extra_status"
 
         @Volatile
+        private var activeInstance: WeakReference<AgentRuntimeService>? = null
+
+        @Volatile
+        private var pendingFinish: Boolean = false
+
+        @Volatile
         var onStopRequested: (() -> Unit)? = null
 
         fun startOrUpdate(context: Context, status: String) {
+            pendingFinish = false
             runCatching {
                 val intent = Intent(context, AgentRuntimeService::class.java).apply {
                     action = ACTION_START_OR_UPDATE
@@ -138,6 +189,14 @@ class AgentRuntimeService : Service() {
         }
 
         fun finish(context: Context) {
+            pendingFinish = true
+            val instance = activeInstance?.get()
+            if (instance != null) {
+                activeInstance = null
+                pendingFinish = false
+                instance.stopForegroundAndSelf()
+                return
+            }
             runCatching {
                 val intent = Intent(context, AgentRuntimeService::class.java).apply {
                     action = ACTION_FINISH

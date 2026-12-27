@@ -4,5 +4,4 @@
     <files-path name="models" path="models/" />
     <files-path name="traces" path="traces/" />
     <cache-path name="apk_updates" path="updates/" />
-    <cache-path name="cache" path="." />
 </paths>

@@ -8,14 +8,18 @@ import com.localagent.app.core.model.ToolCategory
 import com.localagent.app.core.model.ToolRiskLevel
 import com.localagent.app.core.runtime.TermuxCommandResult
 import com.localagent.app.core.runtime.TermuxResultReceiver
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
@@ -42,15 +46,27 @@ class TerminalSessionManager(
     )
     val lines: StateFlow<List<TerminalLine>> = _lines.asStateFlow()
 
+    private val dirLock = Any()
     private var currentDir: File = workspaceDir
-    private var seq = 2L
+    private val seq = AtomicLong(2L)
 
     init {
         if (!workspaceDir.exists()) workspaceDir.mkdirs()
-        currentDir = workspaceDir
+        synchronized(dirLock) {
+            currentDir = workspaceDir
+        }
     }
 
-    fun cwd(): String = currentDir.absolutePath
+    private fun getCurrentDir(): File = synchronized(dirLock) { currentDir }
+
+    private fun setCurrentDir(dir: File) {
+        synchronized(dirLock) { currentDir = dir }
+    }
+
+    fun cwd(): String = getCurrentDir().absolutePath
+
+    fun isSafeUtilityCommand(command: String): Boolean =
+        Companion.isSafeUtilityCommand(command, workspaceDir = workspaceDir, currentDir = getCurrentDir())
 
     fun clear() {
         _lines.value = emptyList()
@@ -91,45 +107,52 @@ class TerminalSessionManager(
         }
         appendLine("$ [termux] $command", isCommand = true, source = "agent")
         val (execId, deferred) = TermuxResultReceiver.registerPending()
-        val resultIntent = Intent(ctx, TermuxResultReceiver::class.java).apply {
-            putExtra(TermuxResultReceiver.EXTRA_EXEC_ID, execId)
-        }
-        val flags = PendingIntent.FLAG_ONE_SHOT or PendingIntent.FLAG_UPDATE_CURRENT or
-            (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0)
-        val pendingIntent = PendingIntent.getBroadcast(ctx, execId, resultIntent, flags)
-
-        val runIntent = Intent("com.termux.RUN_COMMAND").apply {
-            setClassName("com.termux", "com.termux.app.RunCommandService")
-            putExtra("com.termux.RUN_COMMAND_PATH", "/data/data/com.termux/files/usr/bin/bash")
-            putExtra("com.termux.RUN_COMMAND_ARGUMENTS", arrayOf("-lc", command))
-            putExtra("com.termux.RUN_COMMAND_BACKGROUND", true)
-            putExtra("com.termux.RUN_COMMAND_PENDING_INTENT", pendingIntent)
-        }
-
-        val dispatch = runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                ctx.startForegroundService(runIntent)
-            } else {
-                ctx.startService(runIntent)
+        try {
+            val resultIntent = Intent(ctx, TermuxResultReceiver::class.java).apply {
+                putExtra(TermuxResultReceiver.EXTRA_EXEC_ID, execId)
             }
-        }
-        if (dispatch.isFailure) {
-            TermuxResultReceiver.cancelPending(execId)
-            return@withContext Result.failure(
-                IllegalStateException("Failed to start Termux RunCommandService (enable 'allow-external-apps=true' in ~/.termux/termux.properties): ${dispatch.exceptionOrNull()?.message}")
+            val flags = PendingIntent.FLAG_ONE_SHOT or PendingIntent.FLAG_UPDATE_CURRENT or
+                (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0)
+            val pendingIntent = PendingIntent.getBroadcast(
+                ctx,
+                TermuxResultReceiver.nextRequestCode(),
+                resultIntent,
+                flags
             )
-        }
 
-        val res = withTimeoutOrNull(timeoutSec * 1000L) { deferred.await() }
-        if (res == null) {
+            val runIntent = Intent("com.termux.RUN_COMMAND").apply {
+                setClassName("com.termux", "com.termux.app.RunCommandService")
+                putExtra("com.termux.RUN_COMMAND_PATH", "/data/data/com.termux/files/usr/bin/bash")
+                putExtra("com.termux.RUN_COMMAND_ARGUMENTS", arrayOf("-lc", command))
+                putExtra("com.termux.RUN_COMMAND_BACKGROUND", true)
+                putExtra("com.termux.RUN_COMMAND_PENDING_INTENT", pendingIntent)
+            }
+
+            val dispatch = runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    ctx.startForegroundService(runIntent)
+                } else {
+                    ctx.startService(runIntent)
+                }
+            }
+            if (dispatch.isFailure) {
+                return@withContext Result.failure(
+                    IllegalStateException("Failed to start Termux RunCommandService (enable 'allow-external-apps=true' in ~/.termux/termux.properties): ${dispatch.exceptionOrNull()?.message}")
+                )
+            }
+
+            val res = withTimeoutOrNull(timeoutSec * 1000L) { deferred.await() }
+            if (res == null) {
+                val msg = "Termux command timed out after ${timeoutSec}s (ensure allow-external-apps=true in ~/.termux/termux.properties)."
+                appendLine(msg, isError = true, source = "agent")
+                return@withContext Result.failure(IllegalStateException(msg))
+            }
+            val combined = listOf(res.stdout.trimEnd(), res.stderr.trimEnd()).filter { it.isNotEmpty() }.joinToString("\n")
+            if (combined.isNotEmpty()) appendLine(combined, isError = res.exitCode != 0, source = "agent")
+            Result.success(res)
+        } finally {
             TermuxResultReceiver.cancelPending(execId)
-            val msg = "Termux command timed out after ${timeoutSec}s (ensure allow-external-apps=true in ~/.termux/termux.properties)."
-            appendLine(msg, isError = true, source = "agent")
-            return@withContext Result.failure(IllegalStateException(msg))
         }
-        val combined = listOf(res.stdout.trimEnd(), res.stderr.trimEnd()).filter { it.isNotEmpty() }.joinToString("\n")
-        if (combined.isNotEmpty()) appendLine(combined, isError = res.exitCode != 0, source = "agent")
-        Result.success(res)
     }
 
     suspend fun runCommand(
@@ -154,9 +177,10 @@ class TerminalSessionManager(
             val isWindows = System.getProperty("os.name").orEmpty().lowercase().contains("win")
             val procCmd = if (isWindows) listOf("cmd", "/c", trimmed) else listOf("/system/bin/sh", "-c", trimmed)
 
-            runCatching {
+            var proc: Process? = null
+            try {
                 val pb = ProcessBuilder(procCmd)
-                    .directory(currentDir)
+                    .directory(getCurrentDir())
                     .redirectErrorStream(true)
                 // Scrub sensitive credentials from child shell environment
                 val env = pb.environment()
@@ -165,31 +189,81 @@ class TerminalSessionManager(
                     u.contains("API_KEY") || u.contains("SECRET") || u.contains("TOKEN") || u.contains("PASSWORD")
                 }
                 sensitiveKeys.forEach { env.remove(it) }
-                val proc = pb.start()
-                val finished = proc.waitFor(timeoutSec, TimeUnit.SECONDS)
+                val started = pb.start()
+                proc = started
+
+                // Drain combined stdout/stderr concurrently BEFORE waitFor() to prevent OS pipe buffer deadlocks,
+                // bounding retained bytes in memory while continuing to drain any excess output.
+                val outputBuffer = ByteArrayOutputStream()
+                var truncated = false
+                val drainThread = Thread {
+                    runCatching {
+                        started.inputStream.use { stream ->
+                            val buf = ByteArray(8192)
+                            var retained = 0
+                            while (true) {
+                                val n = stream.read(buf)
+                                if (n < 0) break
+                                if (retained < MAX_PROCESS_OUTPUT_BYTES) {
+                                    val toKeep = minOf(n, MAX_PROCESS_OUTPUT_BYTES - retained)
+                                    outputBuffer.write(buf, 0, toKeep)
+                                    retained += toKeep
+                                    if (toKeep < n) truncated = true
+                                } else {
+                                    truncated = true
+                                }
+                            }
+                        }
+                    }
+                }.apply {
+                    name = "localagent-proc-drain"
+                    isDaemon = true
+                    start()
+                }
+
+                val finished = started.waitFor(timeoutSec, TimeUnit.SECONDS)
                 if (!finished) {
-                    proc.destroyForcibly()
+                    started.destroyForcibly()
+                    runCatching { drainThread.join(1_000L) }
                     val msg = "Command timed out after ${timeoutSec}s"
                     appendLine(msg, isError = true, source = source)
                     return@withContext false to msg
                 }
-                val out = proc.inputStream.bufferedReader().readText().trimEnd().take(12_000)
-                val ok = proc.exitValue() == 0
+                runCatching { drainThread.join(2_000L) }
+                val rawOut = outputBuffer.toString(Charsets.UTF_8.name()).trimEnd()
+                val out = if (rawOut.length > MAX_DISPLAY_CHARS || truncated) {
+                    rawOut.take(MAX_DISPLAY_CHARS) + if (truncated && rawOut.length <= MAX_DISPLAY_CHARS) "\n...[output truncated]" else ""
+                } else {
+                    rawOut
+                }
+                val ok = started.exitValue() == 0
                 if (out.isNotEmpty()) appendLine(out, isError = !ok, source = source)
                 ok to out
-            }.getOrElse { err ->
+            } catch (ce: CancellationException) {
+                proc?.destroyForcibly()
+                throw ce
+            } catch (err: Throwable) {
                 val msg = "Shell error: ${err.message}"
                 appendLine(msg, isError = true, source = source)
                 false to msg
+            } finally {
+                if (proc?.isAlive == true) {
+                    proc.destroyForcibly()
+                }
             }
         }
 
     private fun tryBuiltInCommand(raw: String, allowOutsideWorkspace: Boolean = false): Pair<Boolean, String>? {
         // Never treat commands containing shell metacharacters as pure built-ins
         if (containsShellMetacharacters(raw)) return null
-        val parts = raw.split(Regex("\\s+"))
+        val parts = runCatching { tokenizeCommand(raw) }.getOrElse { err ->
+            return false to (err.message ?: "Invalid command syntax")
+        }
+        if (parts.isEmpty()) return true to ""
         val cmd = parts[0].lowercase()
+        val args = parts.drop(1)
         val rest = raw.substringAfter(parts[0], "").trim()
+        val cwd = getCurrentDir()
 
         return runCatching {
             when (cmd) {
@@ -199,10 +273,10 @@ class TerminalSessionManager(
                     "unzip <file.zip> [dest], clear. Other commands run via device shell."
                 ).joinToString("\n")
                 "clear" -> { clear(); true to "" }
-                "pwd" -> true to currentDir.absolutePath
+                "pwd" -> true to cwd.absolutePath
                 "ls" -> {
-                    val target = if (rest.isBlank()) currentDir else resolveChild(rest, allowOutsideWorkspace)
-                    if (!target.exists()) false to "ls: not found: $rest"
+                    val target = if (args.isEmpty()) cwd else resolveChild(args[0], allowOutsideWorkspace)
+                    if (!target.exists()) false to "ls: not found: ${args.firstOrNull().orEmpty()}"
                     else if (target.isFile) true to "${target.name} (${target.length()}B)"
                     else {
                         val items = target.listFiles().orEmpty().sortedBy { it.name.lowercase() }
@@ -212,36 +286,38 @@ class TerminalSessionManager(
                     }
                 }
                 "cd" -> {
-                    val target = if (rest.isBlank() || rest == "~") workspaceDir.canonicalFile else resolveChild(rest, allowOutsideWorkspace)
+                    val targetArg = args.firstOrNull().orEmpty()
+                    val target = if (targetArg.isBlank() || targetArg == "~") workspaceDir.canonicalFile else resolveChild(targetArg, allowOutsideWorkspace)
                     if (target.exists() && target.isDirectory) {
-                        currentDir = target.canonicalFile
-                        true to currentDir.absolutePath
-                    } else false to "cd: directory not found: $rest"
+                        val canon = target.canonicalFile
+                        setCurrentDir(canon)
+                        true to canon.absolutePath
+                    } else false to "cd: directory not found: $targetArg"
                 }
                 "cat" -> {
-                    if (rest.isBlank()) return false to "Usage: cat <file>"
-                    val f = resolveChild(rest, allowOutsideWorkspace)
-                    if (!f.exists() || f.isDirectory) false to "cat: file not found: $rest"
-                    else true to f.readText(Charsets.UTF_8).take(12_000)
+                    if (args.isEmpty()) return false to "Usage: cat <file>"
+                    val f = resolveChild(args[0], allowOutsideWorkspace)
+                    if (!f.exists() || f.isDirectory) false to "cat: file not found: ${args[0]}"
+                    else true to readFileBounded(f).take(MAX_DISPLAY_CHARS)
                 }
                 "head" -> {
-                    if (rest.isBlank()) return false to "Usage: head <file>"
-                    val f = resolveChild(rest, allowOutsideWorkspace)
-                    if (!f.exists() || f.isDirectory) false to "head: file not found: $rest"
-                    else true to f.readLines().take(20).joinToString("\n")
+                    if (args.isEmpty()) return false to "Usage: head <file>"
+                    val f = resolveChild(args[0], allowOutsideWorkspace)
+                    if (!f.exists() || f.isDirectory) false to "head: file not found: ${args[0]}"
+                    else true to readFileBounded(f).lines().take(20).joinToString("\n")
                 }
                 "tail" -> {
-                    if (rest.isBlank()) return false to "Usage: tail <file>"
-                    val f = resolveChild(rest, allowOutsideWorkspace)
-                    if (!f.exists() || f.isDirectory) false to "tail: file not found: $rest"
-                    else true to f.readLines().takeLast(20).joinToString("\n")
+                    if (args.isEmpty()) return false to "Usage: tail <file>"
+                    val f = resolveChild(args[0], allowOutsideWorkspace)
+                    if (!f.exists() || f.isDirectory) false to "tail: file not found: ${args[0]}"
+                    else true to readFileBounded(f).lines().takeLast(20).joinToString("\n")
                 }
                 "wc" -> {
-                    if (rest.isBlank()) return false to "Usage: wc <file>"
-                    val f = resolveChild(rest, allowOutsideWorkspace)
-                    if (!f.exists() || f.isDirectory) false to "wc: file not found: $rest"
+                    if (args.isEmpty()) return false to "Usage: wc <file>"
+                    val f = resolveChild(args[0], allowOutsideWorkspace)
+                    if (!f.exists() || f.isDirectory) false to "wc: file not found: ${args[0]}"
                     else {
-                        val text = f.readText(Charsets.UTF_8)
+                        val text = readFileBounded(f)
                         val lines = if (text.isEmpty()) 0 else text.lines().size
                         val words = text.trim().split(Regex("\\s+")).count { it.isNotEmpty() }
                         true to "$lines lines, $words words, ${text.toByteArray().size} bytes"
@@ -259,29 +335,29 @@ class TerminalSessionManager(
                             if (f.isDirectory) walk(f, prefix + if (last) "    " else "│   ", depth + 1)
                         }
                     }
-                    sb.append(currentDir.name).append("/\n")
-                    walk(currentDir, "", 0)
+                    sb.append(cwd.name).append("/\n")
+                    walk(cwd, "", 0)
                     true to sb.toString().trimEnd()
                 }
                 "find" -> {
-                    val needle = rest.lowercase()
-                    val matches = currentDir.walkTopDown().maxDepth(5)
-                        .filter { it != currentDir && (needle.isEmpty() || it.name.lowercase().contains(needle)) }
+                    val needle = args.firstOrNull().orEmpty().lowercase()
+                    val matches = cwd.walkTopDown().maxDepth(5)
+                        .filter { it != cwd && (needle.isEmpty() || it.name.lowercase().contains(needle)) }
                         .take(80)
-                        .map { it.relativeTo(currentDir).path }
+                        .map { it.relativeTo(cwd).path }
                         .toList()
                     true to if (matches.isEmpty()) "(no matches)" else matches.joinToString("\n")
                 }
                 "grep" -> {
-                    if (parts.size < 2) return false to "Usage: grep <pattern> [path]"
-                    val pattern = parts[1]
-                    val target = if (parts.size >= 3) resolveChild(parts[2], allowOutsideWorkspace) else currentDir
+                    if (args.isEmpty()) return false to "Usage: grep <pattern> [path]"
+                    val pattern = args[0]
+                    val target = if (args.size >= 2) resolveChild(args[1], allowOutsideWorkspace) else cwd
                     val out = mutableListOf<String>()
                     target.walkTopDown().maxDepth(4).filter { it.isFile && it.length() < 512_000 }.forEach { f ->
                         runCatching {
                             f.readLines().forEachIndexed { idx, line ->
                                 if (line.contains(pattern, ignoreCase = true) && out.size < 50) {
-                                    out.add("${f.relativeToOrSelf(currentDir).path}:${idx + 1}: ${line.trim()}")
+                                    out.add("${f.relativeToOrSelf(cwd).path}:${idx + 1}: ${line.trim()}")
                                 }
                             }
                         }
@@ -293,12 +369,12 @@ class TerminalSessionManager(
                     evalSimpleMath(rest)
                 }
                 "zip" -> {
-                    if (parts.size < 3) return false to "Usage: zip <archive.zip> <source>"
-                    zipPath(resolveChild(parts[1], allowOutsideWorkspace), resolveChild(parts[2], allowOutsideWorkspace))
+                    if (args.size < 2) return false to "Usage: zip <archive.zip> <source>"
+                    zipPath(resolveChild(args[0], allowOutsideWorkspace), resolveChild(args[1], allowOutsideWorkspace))
                 }
                 "unzip" -> {
-                    if (parts.size < 2) return false to "Usage: unzip <archive.zip> [dest]"
-                    unzipPath(resolveChild(parts[1], allowOutsideWorkspace), if (parts.size >= 3) resolveChild(parts[2], allowOutsideWorkspace) else currentDir)
+                    if (args.isEmpty()) return false to "Usage: unzip <archive.zip> [dest]"
+                    unzipPath(resolveChild(args[0], allowOutsideWorkspace), if (args.size >= 2) resolveChild(args[1], allowOutsideWorkspace) else cwd)
                 }
                 else -> null
             }
@@ -307,9 +383,17 @@ class TerminalSessionManager(
         }
     }
 
+    private fun readFileBounded(file: File): String {
+        if (file.length() > FileAccessManager.MAX_READ_BYTES) {
+            throw IllegalStateException("File '${file.name}' exceeds ${FileAccessManager.MAX_READ_BYTES / (1024 * 1024)} MB read limit")
+        }
+        return file.inputStream().use { FileAccessManager.readStreamBounded(it, FileAccessManager.MAX_READ_BYTES, file.name) }
+    }
+
     private fun resolveChild(path: String, allowOutsideWorkspace: Boolean = false): File {
+        val cwd = getCurrentDir()
         val f = File(path)
-        val candidate = if (f.isAbsolute) f.canonicalFile else File(currentDir, path).canonicalFile
+        val candidate = if (f.isAbsolute) f.canonicalFile else File(cwd, path).canonicalFile
         if (!allowOutsideWorkspace) {
             val ws = workspaceDir.canonicalFile
             val inside = candidate.path == ws.path || candidate.path.startsWith(ws.path + File.separator)
@@ -400,37 +484,143 @@ class TerminalSessionManager(
     }.getOrElse { false to "unzip error: ${it.message}" }
 
     private fun appendLine(text: String, isError: Boolean = false, isCommand: Boolean = false, source: String = "user") {
-        val current = _lines.value.toMutableList()
-        current.add(TerminalLine(seq++, text, isError, isCommand, source))
-        if (current.size > 500) {
-            _lines.value = current.takeLast(500)
-        } else {
-            _lines.value = current
+        val nextId = seq.getAndIncrement()
+        val line = TerminalLine(nextId, text, isError, isCommand, source)
+        _lines.update { current ->
+            if (current.size >= 500) current.takeLast(499) + line else current + line
         }
     }
 
     companion object {
+        private const val MAX_PROCESS_OUTPUT_BYTES = 64 * 1024
+        private const val MAX_DISPLAY_CHARS = 12_000
         private val SHELL_METACHAR_REGEX = Regex("[;&|`><\\n\\r]|\\$\\(")
         private val SAFE_UTILITIES = setOf("help", "pwd", "ls", "cat", "head", "tail", "wc", "tree", "find", "grep", "calc")
+        private val NON_PRIVATE_UTILITIES = setOf("calc", "help", "clear")
 
         fun containsShellMetacharacters(command: String): Boolean =
             SHELL_METACHAR_REGEX.containsMatchIn(command)
 
-        fun isSafeUtilityCommand(command: String): Boolean {
+        /**
+         * Tokenizes a terminal command respecting single quotes, double quotes, and escaped quotes/spaces
+         * so commands like `cat "my file.txt"` or `grep "hello \"world\"" notes.txt` work properly.
+         */
+        fun tokenizeCommand(raw: String): List<String> {
+            val tokens = mutableListOf<String>()
+            val current = StringBuilder()
+            var inSingle = false
+            var inDouble = false
+            var hasToken = false
+            var i = 0
+
+            while (i < raw.length) {
+                val c = raw[i]
+                when {
+                    inSingle -> {
+                        if (c == '\'') {
+                            inSingle = false
+                        } else {
+                            current.append(c)
+                        }
+                    }
+                    inDouble -> {
+                        if (c == '\\' && i + 1 < raw.length && (raw[i + 1] == '"' || raw[i + 1] == '\\')) {
+                            current.append(raw[i + 1])
+                            i++
+                        } else if (c == '"') {
+                            inDouble = false
+                        } else {
+                            current.append(c)
+                        }
+                    }
+                    c == '\'' -> {
+                        inSingle = true
+                        hasToken = true
+                    }
+                    c == '"' -> {
+                        inDouble = true
+                        hasToken = true
+                    }
+                    c == '\\' && i + 1 < raw.length && raw[i + 1] in charArrayOf(' ', '\t', '"', '\'', '\\') -> {
+                        current.append(raw[i + 1])
+                        hasToken = true
+                        i++
+                    }
+                    c.isWhitespace() -> {
+                        if (hasToken) {
+                            tokens.add(current.toString())
+                            current.clear()
+                            hasToken = false
+                        }
+                    }
+                    else -> {
+                        current.append(c)
+                        hasToken = true
+                    }
+                }
+                i++
+            }
+            if (inSingle || inDouble) {
+                throw IllegalArgumentException("Unclosed quote in terminal command")
+            }
+            if (hasToken) {
+                tokens.add(current.toString())
+            }
+            return tokens
+        }
+
+        fun isSafeUtilityCommand(
+            command: String,
+            workspaceDir: File? = null,
+            currentDir: File? = workspaceDir
+        ): Boolean {
             val trimmed = command.trim()
             if (trimmed.isEmpty()) return false
             if (containsShellMetacharacters(trimmed)) return false
-            val parts = trimmed.split(Regex("\\s+"))
+            val parts = runCatching { tokenizeCommand(trimmed) }.getOrNull() ?: return false
             val first = parts.firstOrNull()?.lowercase().orEmpty()
             if (first !in SAFE_UTILITIES) return false
-            // Block absolute paths or parent-directory traversal from bypassing Balanced-mode approval
-            if (first != "calc" && parts.drop(1).any { arg ->
-                    arg.startsWith("/") || arg.startsWith("\\") || arg.startsWith("~") || arg.contains("..")
+            if (first == "calc" || first == "help" || first == "pwd" || first == "tree") return true
+
+            val rawArgs = parts.drop(1)
+            // Block absolute paths, drive letters, home paths, or parent-directory traversal
+            if (rawArgs.any { arg ->
+                    arg.startsWith("/") ||
+                        arg.startsWith("\\") ||
+                        arg.startsWith("~") ||
+                        arg.contains("..") ||
+                        (arg.length >= 2 && arg[0].isLetter() && arg[1] == ':')
                 }
             ) {
                 return false
             }
+
+            // Guard against symlinks inside workspace resolving outside workspaceDir
+            if (workspaceDir != null) {
+                val pathArgs = when (first) {
+                    "grep" -> rawArgs.drop(1)
+                    "find" -> emptyList()
+                    else -> rawArgs
+                }
+                val wsCanonical = runCatching { workspaceDir.canonicalFile }.getOrNull() ?: return false
+                val baseDir = runCatching { (currentDir ?: workspaceDir).canonicalFile }.getOrNull() ?: return false
+                for (arg in pathArgs) {
+                    if (arg.isBlank() || arg.startsWith("-")) continue
+                    val resolved = runCatching { File(baseDir, arg).canonicalFile }.getOrNull() ?: return false
+                    val inside = resolved.path == wsCanonical.path ||
+                        resolved.path.startsWith(wsCanonical.path + File.separator)
+                    if (!inside) return false
+                }
+            }
             return true
+        }
+
+        internal fun readsLocalDataOrEnv(command: String): Boolean {
+            val trimmed = command.trim()
+            if (trimmed.isEmpty()) return false
+            if (containsShellMetacharacters(trimmed)) return true
+            val first = runCatching { tokenizeCommand(trimmed).firstOrNull()?.lowercase() }.getOrNull() ?: return true
+            return first !in NON_PRIVATE_UTILITIES
         }
     }
 }
@@ -452,7 +642,13 @@ fun createTerminalTools(terminal: TerminalSessionManager): List<AgentTool> = lis
                 source = "agent",
                 allowOutsideWorkspace = context.policy.allFilesAccessEnabled
             )
-            return ToolResult(success = ok, output = output, errorMessage = if (ok) null else output)
+            val readsPrivate = TerminalSessionManager.readsLocalDataOrEnv(cmd)
+            return ToolResult(
+                success = ok,
+                output = output,
+                errorMessage = if (ok) null else output,
+                containsPrivateData = readsPrivate
+            )
         }
     },
     object : AgentTool {
@@ -492,7 +688,8 @@ fun createTerminalTools(terminal: TerminalSessionManager): List<AgentTool> = lis
                     ToolResult(
                         success = ok,
                         output = body,
-                        errorMessage = if (ok) null else (res.errorMessage ?: res.stderr.ifBlank { "Termux exited with code ${res.exitCode}" })
+                        errorMessage = if (ok) null else (res.errorMessage ?: res.stderr.ifBlank { "Termux exited with code ${res.exitCode}" }),
+                        containsPrivateData = true
                     )
                 },
                 onFailure = { err ->

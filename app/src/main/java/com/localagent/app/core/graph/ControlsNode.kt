@@ -114,9 +114,14 @@ class ControlsNode(
             }
         }
 
-        // 5) Lethal Trifecta (Untrusted + Private + Side-effect sink) — ALWAYS gates unless Unrestricted
+        // 5) Lethal Trifecta (Untrusted + Private + Side-effect/Network sink) — gates unless Unrestricted or session-allowed
         val trifecta = GuardrailsEngine.checkLethalTrifecta(state, def)
         if (trifecta.flagged && policy.mode != PermissionMode.UNRESTRICTED) {
+            GuardrailsEngine.recordSecurityEvent(
+                category = "LETHAL_TRIFECTA",
+                toolName = toolCall.name,
+                summary = trifecta.reason
+            )
             return ControlsDecision.RequireApproval(
                 PendingApproval(
                     approvalId = "apr-${UUID.randomUUID().toString().take(8)}",
@@ -153,6 +158,35 @@ class ControlsNode(
                     diffPreview = diffPreview
                 )
             )
+        }
+
+        // 5c) Protected Harness Files Gate: in BALANCED & SANDBOXED modes, always require explicit HITL approval
+        // before modifying hooks, AGENTS.md, skills, or custom agent configs (never bypassed by sessionAllowedTools).
+        if (policy.mode != PermissionMode.UNRESTRICTED &&
+            def.riskLevel in setOf(ToolRiskLevel.WRITE_LOCAL, ToolRiskLevel.DESTRUCTIVE)
+        ) {
+            val protectedTarget = detectProtectedHarnessTarget(toolCall, policy)
+            if (protectedTarget != null) {
+                val reason = "Protected harness file '$protectedTarget' requires explicit approval before modifying via '${def.name}'."
+                GuardrailsEngine.recordSecurityEvent(
+                    category = "PROTECTED_HARNESS_FILE",
+                    toolName = toolCall.name,
+                    summary = reason
+                )
+                return ControlsDecision.RequireApproval(
+                    PendingApproval(
+                        approvalId = "apr-${UUID.randomUUID().toString().take(8)}",
+                        threadId = state.threadId,
+                        toolCall = toolCall.copy(idempotencyKey = idemKey),
+                        category = def.category,
+                        riskLevel = def.riskLevel,
+                        reason = reason,
+                        lethalTrifectaFlagged = trifecta.flagged,
+                        whoMayResume = policy.ownerActorId,
+                        diffPreview = diffPreview
+                    )
+                )
+            }
         }
 
         // 6) Session-level allow ("Allow <tool> for this chat") — applies to non-destructive tools
@@ -219,6 +253,38 @@ class ControlsNode(
         ToolRiskLevel.DESTRUCTIVE -> "Sandboxed mode requires approval for destructive operation '${def.name}'."
     }
 
+    private fun detectProtectedHarnessTarget(toolCall: ToolCallRequest, policy: PermissionPolicy): String? {
+        val obj = runCatching { json.parseToJsonElement(toolCall.argumentsJson).jsonObject }.getOrNull()
+            ?: return null
+
+        val rawCandidates = mutableListOf<String>()
+        if (toolCall.name == "memory_save") {
+            val target = obj["target"]?.jsonPrimitive?.contentOrNull?.trim()
+            if (target.equals("agents", ignoreCase = true)) {
+                rawCandidates.add("AGENTS.md")
+            }
+        }
+        listOf("path", "filePath", "file", "targetPath").forEach { key ->
+            obj[key]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }?.let { rawCandidates.add(it) }
+        }
+        if (rawCandidates.isEmpty()) return null
+
+        for (raw in rawCandidates) {
+            val normalizedRaw = normalizePath(raw)
+            if (isProtectedHarnessPath(normalizedRaw)) {
+                return normalizedRaw
+            }
+            val resolvedRel = fileAccessManager
+                ?.resolveLocalFile(raw, policy.allFilesAccessEnabled)
+                ?.getOrNull()
+                ?.let { normalizePath(fileAccessManager.relativizeIfWorkspace(it)) }
+            if (resolvedRel != null && isProtectedHarnessPath(resolvedRel)) {
+                return resolvedRel
+            }
+        }
+        return null
+    }
+
     private fun evaluateBalanced(def: ToolDefinition, argsJson: String): String? = when (def.riskLevel) {
         ToolRiskLevel.READ_ONLY, ToolRiskLevel.NETWORK_READ, ToolRiskLevel.WRITE_LOCAL -> null
         ToolRiskLevel.EXECUTE_COMMAND -> {
@@ -234,5 +300,32 @@ class ControlsNode(
         }
         ToolRiskLevel.NETWORK_WRITE -> "Balanced mode requires approval for interactive web/remote write '${def.name}'."
         ToolRiskLevel.DESTRUCTIVE -> "Balanced mode requires approval for destructive action '${def.name}'."
+    }
+
+    companion object {
+        internal fun normalizePath(raw: String): String {
+            val unified = raw.trim().replace('\\', '/')
+            val segments = ArrayDeque<String>()
+            for (part in unified.split('/')) {
+                when (part) {
+                    "", "." -> continue
+                    ".." -> if (segments.isNotEmpty()) segments.removeLast()
+                    else -> segments.addLast(part)
+                }
+            }
+            return segments.joinToString("/")
+        }
+
+        fun isProtectedHarnessPath(path: String): Boolean {
+            val p = normalizePath(path).lowercase()
+            if (p.isEmpty()) return false
+            if (p == ".harness/hooks.json" || p.endsWith("/.harness/hooks.json")) return true
+            if (p == "agents.md" || p.endsWith("/agents.md")) return true
+            if (p == ".harness/skills" || p.startsWith(".harness/skills/") || p.contains("/.harness/skills/")) return true
+            if (p == ".harness/agents" || p.startsWith(".harness/agents/") || p.contains("/.harness/agents/")) return true
+            if (p == ".claude" || p.startsWith(".claude/") || p.contains("/.claude/")) return true
+            if (p == ".agents" || p.startsWith(".agents/") || p.contains("/.agents/")) return true
+            return false
+        }
     }
 }

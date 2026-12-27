@@ -63,10 +63,10 @@ fun createFileTools(fileManager: FileAccessManager): List<AgentTool> = listOf(
     object : AgentTool {
         override val definition = ToolDefinition(
             name = "file_list",
-            description = "List files and directories inside the authorized workspace, SAF folders, or internal storage (if enabled).",
+            description = "List files and directories inside the authorized workspace, SAF folders (`saf://...`), or internal storage (if enabled).",
             category = ToolCategory.FILES,
             riskLevel = ToolRiskLevel.READ_ONLY,
-            parametersSchemaJson = """{"type":"object","properties":{"path":{"type":"string","description":"Relative workspace path or absolute path if permitted"}}}"""
+            parametersSchemaJson = """{"type":"object","properties":{"path":{"type":"string","description":"Relative workspace path, saf:// virtual path, or absolute path if permitted"}}}"""
         )
         override suspend fun execute(argumentsJson: String, context: ToolExecutionContext): ToolResult {
             val path = parseArgs(argumentsJson)["path"] ?: "."
@@ -85,7 +85,7 @@ fun createFileTools(fileManager: FileAccessManager): List<AgentTool> = listOf(
     object : AgentTool {
         override val definition = ToolDefinition(
             name = "file_glob",
-            description = "Find workspace files matching a glob pattern (e.g. '**/*.kt', '*.md', 'src/**/Main*').",
+            description = "Find workspace or SAF (`saf://...`) files matching a glob pattern (e.g. '**/*.kt', '*.md', 'src/**/Main*').",
             category = ToolCategory.FILES,
             riskLevel = ToolRiskLevel.READ_ONLY,
             parametersSchemaJson = """{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"}},"required":["pattern"]}"""
@@ -97,19 +97,8 @@ fun createFileTools(fileManager: FileAccessManager): List<AgentTool> = listOf(
             if (pattern.isBlank()) return ToolResult(false, "", "Missing required 'pattern'")
 
             val regex = globToRegex(pattern)
-            return fileManager.resolveLocalFile(path, context.policy.allFilesAccessEnabled).fold(
-                onSuccess = { root ->
-                    if (!root.exists()) return ToolResult(false, "", "Path not found: $path")
-                    val hits = root.walkTopDown()
-                        .maxDepth(8)
-                        .filter { it.isFile }
-                        .map { fileManager.relativizeIfWorkspace(it).replace('\\', '/') }
-                        .filter { rel ->
-                            val name = rel.substringAfterLast('/')
-                            regex.matches(rel) || regex.matches(name)
-                        }
-                        .take(80)
-                        .toList()
+            return fileManager.globFiles(path, regex, context.policy.allFilesAccessEnabled).fold(
+                onSuccess = { hits ->
                     val out = if (hits.isEmpty()) "No files matched '$pattern'" else hits.joinToString("\n")
                     ToolResult(success = true, output = out, containsPrivateData = true)
                 },
@@ -120,7 +109,7 @@ fun createFileTools(fileManager: FileAccessManager): List<AgentTool> = listOf(
     object : AgentTool {
         override val definition = ToolDefinition(
             name = "file_read",
-            description = "Read UTF-8 file contents with line numbers. Supports optional 1-indexed startLine and endLine ranges.",
+            description = "Read UTF-8 file contents (workspace, SAF `saf://...`, or storage) with line numbers and a 2 MB safety cap. Supports optional 1-indexed startLine and endLine ranges.",
             category = ToolCategory.FILES,
             riskLevel = ToolRiskLevel.READ_ONLY,
             parametersSchemaJson = """{"type":"object","properties":{"path":{"type":"string"},"startLine":{"type":"integer"},"endLine":{"type":"integer"}},"required":["path"]}"""
@@ -160,7 +149,7 @@ fun createFileTools(fileManager: FileAccessManager): List<AgentTool> = listOf(
     object : AgentTool {
         override val definition = ToolDefinition(
             name = "file_write",
-            description = "Create or overwrite a text file inside an authorized folder and return a unified diff.",
+            description = "Create or overwrite a text file inside an authorized workspace or SAF (`saf://...`) folder and return a unified diff.",
             category = ToolCategory.FILES,
             riskLevel = ToolRiskLevel.WRITE_LOCAL,
             parametersSchemaJson = """{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}"""
@@ -170,16 +159,12 @@ fun createFileTools(fileManager: FileAccessManager): List<AgentTool> = listOf(
             val path = args["path"].orEmpty()
             val content = args["content"] ?: ""
             if (path.isBlank()) return ToolResult(false, "", "Missing required 'path' argument")
-            return fileManager.resolveLocalFile(path, context.policy.allFilesAccessEnabled).fold(
-                onSuccess = { file ->
-                    val before = if (file.exists() && file.isFile) runCatching { file.readText(Charsets.UTF_8) }.getOrDefault("") else ""
-                    file.parentFile?.mkdirs()
-                    file.writeText(content, Charsets.UTF_8)
-                    val rel = fileManager.relativizeIfWorkspace(file)
-                    val diff = UnifiedDiffGenerator.diff(rel, before, content)
+            return fileManager.writeText(path, content, context.policy.allFilesAccessEnabled).fold(
+                onSuccess = { res ->
+                    val diff = UnifiedDiffGenerator.diff(res.displayPath, res.previousContent, content)
                     ToolResult(
                         success = true,
-                        output = "Wrote ${content.toByteArray().size} bytes to $rel",
+                        output = "Wrote ${res.bytesWritten} bytes to ${res.displayPath}",
                         diffPreview = diff.takeIf { it.isNotBlank() }
                     )
                 },
@@ -190,7 +175,7 @@ fun createFileTools(fileManager: FileAccessManager): List<AgentTool> = listOf(
     object : AgentTool {
         override val definition = ToolDefinition(
             name = "file_edit",
-            description = "Surgically replace exact target text inside an existing file and return a unified diff. Set replaceAll=true if target occurs multiple times.",
+            description = "Surgically replace exact target text inside an existing workspace or SAF (`saf://...`) file and return a unified diff. Set replaceAll=true if target occurs multiple times.",
             category = ToolCategory.FILES,
             riskLevel = ToolRiskLevel.WRITE_LOCAL,
             parametersSchemaJson = """{"type":"object","properties":{"path":{"type":"string"},"target":{"type":"string"},"replacement":{"type":"string"},"replaceAll":{"type":"boolean"}},"required":["path","target","replacement"]}"""
@@ -202,34 +187,34 @@ fun createFileTools(fileManager: FileAccessManager): List<AgentTool> = listOf(
             val replacement = args["replacement"] ?: ""
             val replaceAll = args["replaceAll"]?.toBooleanStrictOrNull() == true
             if (path.isBlank() || target.isEmpty()) return ToolResult(false, "", "Missing 'path' or 'target'")
-            return fileManager.resolveLocalFile(path, context.policy.allFilesAccessEnabled).fold(
-                onSuccess = { file ->
-                    if (!file.exists()) return ToolResult(false, "", "File not found: $path")
-                    val orig = file.readText(Charsets.UTF_8)
-                    if (!orig.contains(target)) {
-                        return ToolResult(
-                            success = false,
-                            output = "",
-                            errorMessage = "Target text not found in $path",
-                            diagnosticHint = "Call file_read(path=\"$path\") to verify exact text and whitespace before retrying file_edit."
-                        )
-                    }
-                    val occurrences = countOccurrences(orig, target)
-                    if (occurrences > 1 && !replaceAll) {
-                        return ToolResult(
-                            success = false,
-                            output = "",
-                            errorMessage = "Target text matched multiple ($occurrences) locations in $path",
-                            diagnosticHint = "Include 2-3 surrounding lines in 'target' to make it unique, or set replaceAll=true."
-                        )
-                    }
-                    val updated = if (replaceAll) orig.replace(target, replacement) else orig.replaceFirst(target, replacement)
-                    file.writeText(updated, Charsets.UTF_8)
-                    val rel = fileManager.relativizeIfWorkspace(file)
-                    val diff = UnifiedDiffGenerator.diff(rel, orig, updated)
+
+            val orig = fileManager.readTextFromSafOrLocal(path, context.policy.allFilesAccessEnabled).getOrElse { err ->
+                return ToolResult(false, "", err.message)
+            }
+            if (!orig.contains(target)) {
+                return ToolResult(
+                    success = false,
+                    output = "",
+                    errorMessage = "Target text not found in $path",
+                    diagnosticHint = "Call file_read(path=\"$path\") to verify exact text and whitespace before retrying file_edit."
+                )
+            }
+            val occurrences = countOccurrences(orig, target)
+            if (occurrences > 1 && !replaceAll) {
+                return ToolResult(
+                    success = false,
+                    output = "",
+                    errorMessage = "Target text matched multiple ($occurrences) locations in $path",
+                    diagnosticHint = "Include 2-3 surrounding lines in 'target' to make it unique, or set replaceAll=true."
+                )
+            }
+            val updated = if (replaceAll) orig.replace(target, replacement) else orig.replaceFirst(target, replacement)
+            return fileManager.writeText(path, updated, context.policy.allFilesAccessEnabled).fold(
+                onSuccess = { res ->
+                    val diff = UnifiedDiffGenerator.diff(res.displayPath, orig, updated)
                     ToolResult(
                         success = true,
-                        output = "Updated $rel ($occurrences replacement${if (occurrences == 1) "" else "s"}):\n$diff",
+                        output = "Updated ${res.displayPath} ($occurrences replacement${if (occurrences == 1) "" else "s"}):\n$diff",
                         diffPreview = diff.takeIf { it.isNotBlank() }
                     )
                 },
@@ -240,7 +225,7 @@ fun createFileTools(fileManager: FileAccessManager): List<AgentTool> = listOf(
     object : AgentTool {
         override val definition = ToolDefinition(
             name = "file_search",
-            description = "Search for text across files in the authorized workspace directory.",
+            description = "Search for text across files in the authorized workspace or SAF (`saf://...`) directory.",
             category = ToolCategory.FILES,
             riskLevel = ToolRiskLevel.READ_ONLY,
             parametersSchemaJson = """{"type":"object","properties":{"query":{"type":"string"},"path":{"type":"string"}},"required":["query"]}"""
@@ -250,19 +235,8 @@ fun createFileTools(fileManager: FileAccessManager): List<AgentTool> = listOf(
             val query = args["query"].orEmpty()
             val path = args["path"] ?: "."
             if (query.isBlank()) return ToolResult(false, "", "Missing 'query'")
-            return fileManager.resolveLocalFile(path, context.policy.allFilesAccessEnabled).fold(
-                onSuccess = { root ->
-                    val matches = mutableListOf<String>()
-                    root.walkTopDown().maxDepth(5).filter { it.isFile && it.length() < 512_000 }.forEach { f ->
-                        val rel = fileManager.relativizeIfWorkspace(f)
-                        runCatching {
-                            f.readLines().forEachIndexed { idx, line ->
-                                if (line.contains(query, ignoreCase = true) && matches.size < 40) {
-                                    matches.add("$rel:${idx + 1}: ${line.trim().take(160)}")
-                                }
-                            }
-                        }
-                    }
+            return fileManager.searchFiles(path, query, context.policy.allFilesAccessEnabled).fold(
+                onSuccess = { matches ->
                     ToolResult(
                         success = true,
                         output = if (matches.isEmpty()) "No matches for '$query'" else matches.joinToString("\n"),
@@ -277,7 +251,7 @@ fun createFileTools(fileManager: FileAccessManager): List<AgentTool> = listOf(
     object : AgentTool {
         override val definition = ToolDefinition(
             name = "file_delete",
-            description = "Delete a file inside an authorized folder.",
+            description = "Delete a file or folder inside an authorized workspace or SAF (`saf://...`) folder.",
             category = ToolCategory.FILES,
             riskLevel = ToolRiskLevel.DESTRUCTIVE,
             parametersSchemaJson = """{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}"""
@@ -285,16 +259,9 @@ fun createFileTools(fileManager: FileAccessManager): List<AgentTool> = listOf(
         override suspend fun execute(argumentsJson: String, context: ToolExecutionContext): ToolResult {
             val path = parseArgs(argumentsJson)["path"].orEmpty()
             if (path.isBlank()) return ToolResult(false, "", "Missing 'path'")
-            return fileManager.resolveLocalFile(path, context.policy.allFilesAccessEnabled).fold(
-                onSuccess = { file ->
-                    if (!file.exists()) return ToolResult(false, "", "File not found: $path")
-                    if (file.canonicalFile == fileManager.workspaceDir.canonicalFile) {
-                        return ToolResult(false, "", "Refusing to delete workspace root directory")
-                    }
-                    val ok = if (file.isDirectory) file.deleteRecursively() else file.delete()
-                    if (ok) ToolResult(true, "Deleted $path") else ToolResult(false, "", "Failed to delete $path")
-                },
-                onFailure = { ToolResult(false, "", it.message) }
+            return fileManager.deletePath(path, context.policy.allFilesAccessEnabled).fold(
+                onSuccess = { msg -> ToolResult(true, msg) },
+                onFailure = { err -> ToolResult(false, "", err.message) }
             )
         }
     }

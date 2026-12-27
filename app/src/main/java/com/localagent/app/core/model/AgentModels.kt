@@ -3,6 +3,21 @@ package com.localagent.app.core.model
 import com.localagent.app.core.llm.LlmConfig
 import kotlinx.serialization.Serializable
 
+/**
+ * Strips credential secrets (e.g. cloud API keys) from [LlmConfig] before persisting
+ * checkpoints or team assignments to SQLite.
+ */
+fun LlmConfig.withoutSecrets(): LlmConfig = copy(apiKey = "")
+
+@Serializable
+data class SecurityAuditEvent(
+    val id: String,
+    val timestampMs: Long,
+    val category: String,
+    val toolName: String,
+    val summary: String
+)
+
 @Serializable
 enum class ChatRole {
     SYSTEM, USER, ASSISTANT, TOOL
@@ -141,7 +156,9 @@ data class FileRollbackSnapshot(
     val existedBefore: Boolean,
     val previousContent: String? = null,
     val turnUserMessageId: String = "",
-    val timestampMs: Long = System.currentTimeMillis()
+    val timestampMs: Long = System.currentTimeMillis(),
+    val snapshotFilePath: String? = null,
+    val skippedReason: String? = null
 )
 
 @Serializable
@@ -189,6 +206,14 @@ data class PendingTeamAssignment(
 )
 
 @Serializable
+data class PendingTeamApproval(
+    val role: SpecialistRole,
+    val childThreadId: String,
+    val modelBadge: String,
+    val approval: PendingApproval
+)
+
+@Serializable
 data class PendingTeamSession(
     val parentThreadId: String,
     val traceId: String,
@@ -198,7 +223,8 @@ data class PendingTeamSession(
     val pausedModelBadge: String,
     val completedReports: List<TeamWorkerReport> = emptyList(),
     val remainingAssignments: List<PendingTeamAssignment> = emptyList(),
-    val modeLabel: String = "parallel"
+    val modeLabel: String = "parallel",
+    val queuedPausedApprovals: List<PendingTeamApproval> = emptyList()
 )
 
 @Serializable
@@ -249,6 +275,7 @@ data class AgentGraphState(
     val completionVerifyRetries: Int = 0,
     val subagentDepth: Int = 0,
     val activeLlmConfigOverride: LlmConfig? = null,
+    val activeSpecialistRole: String? = null,
     val pendingTeamSession: PendingTeamSession? = null,
     val updatedAtMs: Long = System.currentTimeMillis()
 )

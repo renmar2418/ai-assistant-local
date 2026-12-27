@@ -17,7 +17,8 @@ data class JsExecutionResult(
     val returnValue: String,
     val errorMessage: String? = null,
     val durationMs: Long = 0L,
-    val instructionsUsed: Int = 0
+    val instructionsUsed: Int = 0,
+    val accessedPrivateData: Boolean = false
 )
 
 /**
@@ -25,11 +26,120 @@ data class JsExecutionResult(
  * Runs offline on both Android (Dalvik/ART via Rhino interpreted mode) and JVM unit tests with:
  * - Zero Java reflection / OS / network / ProcessBuilder access (`initSafeStandardObjects` + deny-all `ClassShutter`)
  * - Hard instruction-count ceiling & wall-clock timeout via `observeInstructionCount` (blocks `while(true){}`)
- * - Safe stdout capture (`print`, `console.log`, `console.error`) + sandboxed workspace read helpers.
+ * - Heap OOM DoS guards on `String.prototype.repeat`/`padStart`/`padEnd`/`concat` & `Array.prototype.join`/`fill`
+ * - Safe stdout capture (`print`, `console.log`, `console.error`) + sandboxed workspace read helpers with private-data taint tracking.
  */
 object SandboxedJsRuntime {
     private const val MAX_STDOUT_CHARS = 16_000
-    private const val OBSERVER_STEP = 5_000
+    private const val MAX_CODE_CHARS = 200_000
+    private const val MAX_STRING_ALLOC_CHARS = 1_000_000
+    private const val MAX_ARRAY_ALLOC_LEN = 200_000
+    private const val OBSERVER_STEP = 1_000
+
+    private val SANDBOX_MEMORY_GUARD_JS = """
+        (function() {
+            var MAX_STR = $MAX_STRING_ALLOC_CHARS;
+            var MAX_ARR = $MAX_ARRAY_ALLOC_LEN;
+
+            function lockProp(obj, name, fn) {
+                try {
+                    Object.defineProperty(obj, name, {
+                        value: fn,
+                        writable: false,
+                        configurable: false,
+                        enumerable: false
+                    });
+                } catch (_e) {
+                    obj[name] = fn;
+                }
+            }
+
+            var origRepeat = String.prototype.repeat;
+            lockProp(String.prototype, 'repeat', function(count) {
+                var str = String(this);
+                var n = Number(count);
+                if (isNaN(n)) n = 0;
+                if (n < 0 || !isFinite(n)) {
+                    throw new RangeError('Invalid count value for String.prototype.repeat');
+                }
+                n = Math.floor(n);
+                if (str.length > 0 && n > Math.floor(MAX_STR / str.length)) {
+                    throw new RangeError('Sandbox memory limit: String.prototype.repeat exceeds ' + MAX_STR + ' chars');
+                }
+                return origRepeat ? origRepeat.call(str, n) : (n === 0 ? '' : new Array(n + 1).join(str));
+            });
+
+            if (typeof String.prototype.padStart === 'function') {
+                var origPadStart = String.prototype.padStart;
+                lockProp(String.prototype, 'padStart', function(targetLength, padString) {
+                    if (Number(targetLength) > MAX_STR) {
+                        throw new RangeError('Sandbox memory limit: String.prototype.padStart exceeds ' + MAX_STR + ' chars');
+                    }
+                    return origPadStart.call(this, targetLength, padString);
+                });
+            }
+
+            if (typeof String.prototype.padEnd === 'function') {
+                var origPadEnd = String.prototype.padEnd;
+                lockProp(String.prototype, 'padEnd', function(targetLength, padString) {
+                    if (Number(targetLength) > MAX_STR) {
+                        throw new RangeError('Sandbox memory limit: String.prototype.padEnd exceeds ' + MAX_STR + ' chars');
+                    }
+                    return origPadEnd.call(this, targetLength, padString);
+                });
+            }
+
+            if (typeof String.prototype.concat === 'function') {
+                var origConcat = String.prototype.concat;
+                lockProp(String.prototype, 'concat', function() {
+                    var total = String(this).length;
+                    for (var i = 0; i < arguments.length; i++) {
+                        total += String(arguments[i]).length;
+                        if (total > MAX_STR) {
+                            throw new RangeError('Sandbox memory limit: String.prototype.concat exceeds ' + MAX_STR + ' chars');
+                        }
+                    }
+                    return origConcat.apply(this, arguments);
+                });
+            }
+
+            if (typeof Array.prototype.join === 'function') {
+                var origJoin = Array.prototype.join;
+                lockProp(Array.prototype, 'join', function(sep) {
+                    var len = Number(this.length) || 0;
+                    if (len > MAX_ARR) {
+                        throw new RangeError('Sandbox memory limit: Array.prototype.join exceeds ' + MAX_ARR + ' elements');
+                    }
+                    var sepLen = sep === undefined ? 1 : String(sep).length;
+                    if (len > 1 && (len - 1) * sepLen > MAX_STR) {
+                        throw new RangeError('Sandbox memory limit: Array.prototype.join exceeds ' + MAX_STR + ' chars');
+                    }
+                    var total = (len > 1) ? (len - 1) * sepLen : 0;
+                    for (var i = 0; i < len; i++) {
+                        var v = this[i];
+                        if (v !== null && v !== undefined) {
+                            total += String(v).length;
+                            if (total > MAX_STR) {
+                                throw new RangeError('Sandbox memory limit: Array.prototype.join exceeds ' + MAX_STR + ' chars');
+                            }
+                        }
+                    }
+                    return origJoin.call(this, sep);
+                });
+            }
+
+            if (typeof Array.prototype.fill === 'function') {
+                var origFill = Array.prototype.fill;
+                lockProp(Array.prototype, 'fill', function(val, start, end) {
+                    var len = Number(this.length) || 0;
+                    if (len > MAX_ARR) {
+                        throw new RangeError('Sandbox memory limit: Array.prototype.fill exceeds ' + MAX_ARR + ' elements');
+                    }
+                    return origFill.apply(this, arguments);
+                });
+            }
+        })();
+    """.trimIndent()
 
     private class SandboxAbortException(message: String) : Error(message)
 
@@ -75,10 +185,19 @@ object SandboxedJsRuntime {
         timeoutMs: Long = 3_000L,
         maxInstructions: Int = 200_000
     ): JsExecutionResult {
+        if (code.length > MAX_CODE_CHARS) {
+            return JsExecutionResult(
+                success = false,
+                stdout = "",
+                returnValue = "",
+                errorMessage = "Script exceeds maximum allowed length ($MAX_CODE_CHARS chars)"
+            )
+        }
         val safeTimeout = timeoutMs.coerceIn(200L, 10_000L)
         val safeMaxInstr = maxInstructions.coerceIn(10_000, 1_000_000)
         val startMs = System.currentTimeMillis()
         val stdout = StringBuilder()
+        var privateDataAccessed = false
 
         fun appendLog(prefix: String, args: Array<out Any?>) {
             if (stdout.length >= MAX_STDOUT_CHARS) return
@@ -100,6 +219,10 @@ object SandboxedJsRuntime {
             // Remove any residual Java host bridges defensively
             listOf("Packages", "java", "javax", "org", "com", "edu", "net", "JavaAdapter", "JavaImporter", "importClass", "importPackage")
                 .forEach { scope.delete(it) }
+
+            // Harden built-in prototypes against heap OOM DoS (String.repeat, Array.join, etc.)
+            cx.evaluateString(scope, SANDBOX_MEMORY_GUARD_JS, "sandbox-guard.js", 1, null)
+            cx.executedInstructions = 0
 
             val printFn = object : org.mozilla.javascript.BaseFunction() {
                 override fun call(cx: Context, scope: Scriptable, thisObj: Scriptable?, args: Array<out Any?>): Any {
@@ -126,12 +249,13 @@ object SandboxedJsRuntime {
             })
             ScriptableObject.putProperty(scope, "console", consoleObj)
 
-            // Read-only workspace helpers (strictly enforced by FileAccessManager)
+            // Read-only workspace helpers (strictly enforced by FileAccessManager; taints privateDataAccessed)
             if (fileAccessManager != null) {
                 ScriptableObject.putProperty(scope, "readWorkspaceFile", object : org.mozilla.javascript.BaseFunction() {
                     override fun call(cx: Context, scope: Scriptable, thisObj: Scriptable?, args: Array<out Any?>): Any {
                         val path = args.firstOrNull()?.let { Context.toString(it) }.orEmpty()
                         if (path.isBlank()) throw Context.reportRuntimeError("readWorkspaceFile(path) requires a non-empty path")
+                        privateDataAccessed = true
                         return fileAccessManager.readTextFromSafOrLocal(path, allFilesAccessEnabled).getOrElse { err ->
                             throw Context.reportRuntimeError("readWorkspaceFile failed: ${err.message}")
                         }
@@ -140,6 +264,7 @@ object SandboxedJsRuntime {
                 ScriptableObject.putProperty(scope, "listWorkspaceFiles", object : org.mozilla.javascript.BaseFunction() {
                     override fun call(cx: Context, scope: Scriptable, thisObj: Scriptable?, args: Array<out Any?>): Any {
                         val path = args.firstOrNull()?.let { Context.toString(it) } ?: "."
+                        privateDataAccessed = true
                         val entries = fileAccessManager.listEntries(path, allFilesAccessEnabled).getOrElse { err ->
                             throw Context.reportRuntimeError("listWorkspaceFiles failed: ${err.message}")
                         }
@@ -159,7 +284,8 @@ object SandboxedJsRuntime {
                 stdout = stdout.toString().trimEnd(),
                 returnValue = formattedResult,
                 durationMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L),
-                instructionsUsed = cx.executedInstructions
+                instructionsUsed = cx.executedInstructions,
+                accessedPrivateData = privateDataAccessed
             )
         } catch (abort: SandboxAbortException) {
             JsExecutionResult(
@@ -168,7 +294,18 @@ object SandboxedJsRuntime {
                 returnValue = "",
                 errorMessage = abort.message ?: "Sandbox limit exceeded",
                 durationMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L),
-                instructionsUsed = cx.executedInstructions
+                instructionsUsed = cx.executedInstructions,
+                accessedPrivateData = privateDataAccessed
+            )
+        } catch (_: OutOfMemoryError) {
+            JsExecutionResult(
+                success = false,
+                stdout = stdout.toString().take(4_000).trimEnd(),
+                returnValue = "",
+                errorMessage = "Execution aborted: JavaScript sandbox exceeded memory limit (OutOfMemoryError)",
+                durationMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L),
+                instructionsUsed = cx.executedInstructions,
+                accessedPrivateData = privateDataAccessed
             )
         } catch (t: Throwable) {
             JsExecutionResult(
@@ -177,7 +314,8 @@ object SandboxedJsRuntime {
                 returnValue = "",
                 errorMessage = t.message ?: t::class.java.simpleName,
                 durationMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L),
-                instructionsUsed = cx.executedInstructions
+                instructionsUsed = cx.executedInstructions,
+                accessedPrivateData = privateDataAccessed
             )
         } finally {
             Context.exit()
@@ -237,12 +375,17 @@ fun createCodeExecutionTools(fileAccessManager: FileAccessManager): List<AgentTo
             }.trimEnd()
 
             return if (res.success) {
-                ToolResult(success = true, output = body)
+                ToolResult(
+                    success = true,
+                    output = body,
+                    containsPrivateData = res.accessedPrivateData
+                )
             } else {
                 ToolResult(
                     success = false,
                     output = body,
                     errorMessage = res.errorMessage ?: "JavaScript sandbox error",
+                    containsPrivateData = res.accessedPrivateData,
                     diagnosticHint = "Fix the JS syntax/logic error or stay within the sandbox (no Java/Node/fs imports; use built-in ES6 + readWorkspaceFile/listWorkspaceFiles)."
                 )
             }
