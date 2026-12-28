@@ -273,6 +273,13 @@ fun SettingsScreen(
                                         if (cat.description.isNotBlank()) {
                                             Text(cat.description, fontSize = 11.sp, color = cs.onSurfaceVariant)
                                         }
+                                        if (cat == ToolCategory.TERMINAL && enabled && !state.policy.toggles.filesEnabled) {
+                                            Text(
+                                                "Shell commands are paused while Files access is off (sandboxed JS compute still runs).",
+                                                fontSize = 10.5.sp,
+                                                color = ext.warning
+                                            )
+                                        }
                                     }
                                     Switch(
                                         checked = enabled,

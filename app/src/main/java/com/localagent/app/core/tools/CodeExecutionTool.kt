@@ -182,6 +182,7 @@ object SandboxedJsRuntime {
         code: String,
         fileAccessManager: FileAccessManager? = null,
         allFilesAccessEnabled: Boolean = false,
+        filesAccessEnabled: Boolean = true,
         timeoutMs: Long = 3_000L,
         maxInstructions: Int = 200_000
     ): JsExecutionResult {
@@ -249,10 +250,13 @@ object SandboxedJsRuntime {
             })
             ScriptableObject.putProperty(scope, "console", consoleObj)
 
-            // Read-only workspace helpers (strictly enforced by FileAccessManager; taints privateDataAccessed)
+            // Read-only workspace helpers (strictly enforced by Files toggle & FileAccessManager; taints privateDataAccessed)
             if (fileAccessManager != null) {
                 ScriptableObject.putProperty(scope, "readWorkspaceFile", object : org.mozilla.javascript.BaseFunction() {
                     override fun call(cx: Context, scope: Scriptable, thisObj: Scriptable?, args: Array<out Any?>): Any {
+                        if (!filesAccessEnabled) {
+                            throw Context.reportRuntimeError("Access denied: Files access is turned off in Settings -> Permissions.")
+                        }
                         val path = args.firstOrNull()?.let { Context.toString(it) }.orEmpty()
                         if (path.isBlank()) throw Context.reportRuntimeError("readWorkspaceFile(path) requires a non-empty path")
                         privateDataAccessed = true
@@ -263,6 +267,9 @@ object SandboxedJsRuntime {
                 })
                 ScriptableObject.putProperty(scope, "listWorkspaceFiles", object : org.mozilla.javascript.BaseFunction() {
                     override fun call(cx: Context, scope: Scriptable, thisObj: Scriptable?, args: Array<out Any?>): Any {
+                        if (!filesAccessEnabled) {
+                            throw Context.reportRuntimeError("Access denied: Files access is turned off in Settings -> Permissions.")
+                        }
                         val path = args.firstOrNull()?.let { Context.toString(it) } ?: "."
                         privateDataAccessed = true
                         val entries = fileAccessManager.listEntries(path, allFilesAccessEnabled).getOrElse { err ->
@@ -357,6 +364,7 @@ fun createCodeExecutionTools(fileAccessManager: FileAccessManager): List<AgentTo
                     code = code,
                     fileAccessManager = fileAccessManager,
                     allFilesAccessEnabled = context.policy.allFilesAccessEnabled,
+                    filesAccessEnabled = context.policy.toggles.filesEnabled,
                     timeoutMs = timeoutMs
                 )
             }

@@ -172,7 +172,7 @@ fun createFileTools(fileManager: FileAccessManager): List<AgentTool> = listOf(
                     }
                     ToolResult(success = true, output = text, containsPrivateData = true)
                 },
-                onFailure = { ToolResult(success = false, output = "", errorMessage = it.message) }
+                onFailure = { buildFileToolError(path, it) }
             )
         }
     },
@@ -196,7 +196,7 @@ fun createFileTools(fileManager: FileAccessManager): List<AgentTool> = listOf(
                     val out = if (hits.isEmpty()) "No files matched '$pattern'" else hits.joinToString("\n")
                     ToolResult(success = true, output = out, containsPrivateData = true)
                 },
-                onFailure = { ToolResult(false, "", it.message) }
+                onFailure = { buildFileToolError(path, it) }
             )
         }
     },
@@ -236,7 +236,7 @@ fun createFileTools(fileManager: FileAccessManager): List<AgentTool> = listOf(
                     }.trimEnd()
                     ToolResult(success = true, output = numbered, untrustedContent = true, containsPrivateData = true)
                 },
-                onFailure = { ToolResult(false, "", it.message) }
+                onFailure = { buildFileToolError(path, it) }
             )
         }
     },
@@ -262,7 +262,7 @@ fun createFileTools(fileManager: FileAccessManager): List<AgentTool> = listOf(
                         diffPreview = diff.takeIf { it.isNotBlank() }
                     )
                 },
-                onFailure = { ToolResult(false, "", it.message) }
+                onFailure = { buildFileToolError(path, it) }
             )
         }
     },
@@ -283,7 +283,7 @@ fun createFileTools(fileManager: FileAccessManager): List<AgentTool> = listOf(
             if (path.isBlank() || target.isEmpty()) return ToolResult(false, "", "Missing 'path' or 'target'")
 
             val orig = fileManager.readTextFromSafOrLocal(path, context.policy.allFilesAccessEnabled).getOrElse { err ->
-                return ToolResult(false, "", err.message)
+                return buildFileToolError(path, err)
             }
             if (!orig.contains(target)) {
                 return ToolResult(
@@ -312,7 +312,7 @@ fun createFileTools(fileManager: FileAccessManager): List<AgentTool> = listOf(
                         diffPreview = diff.takeIf { it.isNotBlank() }
                     )
                 },
-                onFailure = { ToolResult(false, "", it.message) }
+                onFailure = { buildFileToolError(path, it) }
             )
         }
     },
@@ -352,7 +352,7 @@ fun createFileTools(fileManager: FileAccessManager): List<AgentTool> = listOf(
                         containsPrivateData = true
                     )
                 },
-                onFailure = { ToolResult(false, "", it.message) }
+                onFailure = { buildFileToolError(path, it) }
             )
         }
     },
@@ -369,11 +369,32 @@ fun createFileTools(fileManager: FileAccessManager): List<AgentTool> = listOf(
             if (path.isBlank()) return ToolResult(false, "", "Missing 'path'")
             return fileManager.deletePath(path, context.policy.allFilesAccessEnabled).fold(
                 onSuccess = { msg -> ToolResult(true, msg) },
-                onFailure = { err -> ToolResult(false, "", err.message) }
+                onFailure = { err -> buildFileToolError(path, err) }
             )
         }
     }
 )
+
+private fun buildFileToolError(path: String, err: Throwable): ToolResult {
+    val msg = err.message ?: err::class.java.simpleName
+    val lower = msg.lowercase()
+    val isAccessDenied = err is SecurityException ||
+        lower.contains("access denied") ||
+        lower.contains("outside authorized workspace") ||
+        lower.contains("not authorized")
+    val hint = if (isAccessDenied) {
+        val trimmed = path.trim()
+        val leadingSlashTip = if (trimmed.startsWith("/") && !trimmed.startsWith("//")) {
+            val rel = trimmed.trimStart('/')
+            "If '$rel' is inside the authorized workspace, use the relative path '$rel' (without a leading '/'). "
+        } else ""
+        leadingSlashTip +
+            "Do NOT bypass sandbox restrictions (e.g. via terminal commands or path traversal). " +
+            "If the file remains inaccessible, explicitly report it as inaccessible—never claim to have read or inspected it, " +
+            "and clearly distinguish verified contents, inferred information, and inaccessible files."
+    } else null
+    return ToolResult(success = false, output = "", errorMessage = msg, diagnosticHint = hint)
+}
 
 private fun countOccurrences(haystack: String, needle: String): Int {
     if (needle.isEmpty()) return 0

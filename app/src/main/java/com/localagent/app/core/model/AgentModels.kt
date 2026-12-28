@@ -178,7 +178,20 @@ data class FileRollbackSnapshot(
 data class ThreadMetadata(
     val threadId: String,
     val customTitle: String = "",
-    val pinned: Boolean = false
+    val pinned: Boolean = false,
+    val archived: Boolean = false,
+    val projectId: String? = null,
+    val createdAtMs: Long = 0L
+)
+
+@Serializable
+data class ProjectFolder(
+    val id: String,
+    val name: String,
+    val rootPath: String,
+    val isSaf: Boolean = false,
+    val createdAtMs: Long = System.currentTimeMillis(),
+    val updatedAtMs: Long = System.currentTimeMillis()
 )
 
 @Serializable

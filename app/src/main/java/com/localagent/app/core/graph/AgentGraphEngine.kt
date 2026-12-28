@@ -736,7 +736,8 @@ class AgentGraphEngine(
                         val preVerify = VerifyNode.verifyBeforeCompletion(
                             state = state.copy(runTokensUsed = nextRunTokens),
                             workspaceDir = workspaceDir,
-                            hookEngine = hookEngine
+                            hookEngine = hookEngine,
+                            draftResponse = resp.content
                         )
                         if (!preVerify.passed && !preVerify.diagnosticHint.isNullOrBlank()) {
                             val gateMsg = ChatMessage(
@@ -1216,11 +1217,12 @@ class AgentGraphEngine(
         toolRegistry.listDefinitions(policy).filter { def ->
             val roleOk = specialistRole == null || def.category in specialistRole.categories || def.category == ToolCategory.HARNESS
             val depthOk = subagentDepth < MAX_SUBAGENT_DEPTH || def.name != "delegate_subagent"
+            val filesBoundaryOk = policy.toggles.filesEnabled || def.name !in ControlsNode.SHELL_AND_WORKSPACE_TOOLS
             val allowlistActive = policy.toolAllowlistEnforced || policy.allowedToolNames.isNotEmpty()
             val allowlistOk = !allowlistActive ||
                 def.name in policy.allowedToolNames ||
                 def.name in ControlsNode.READ_ONLY_META_TOOLS
-            roleOk && depthOk && allowlistOk
+            roleOk && depthOk && filesBoundaryOk && allowlistOk
         }
 
     private fun saveCheckpoint(state: AgentGraphState, parentId: String?): String {

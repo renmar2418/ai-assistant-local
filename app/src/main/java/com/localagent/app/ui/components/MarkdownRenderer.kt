@@ -7,6 +7,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
@@ -170,7 +171,17 @@ fun MarkdownRenderer(
             modifier = modifier.fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(StudioSpacing.sm)
         ) {
-            segments.forEach { seg ->
+            segments.forEachIndexed { segIdx, seg ->
+                if (segIdx > 0) {
+                    // Preserves clean newline separation when drag-selecting across prose, code, quote, or table blocks
+                    Text(
+                        text = "\n",
+                        fontSize = 1.sp,
+                        lineHeight = 1.sp,
+                        color = Color.Transparent,
+                        modifier = Modifier.height(1.dp)
+                    )
+                }
                 when (seg) {
                     is RenderSegment.TextFlow -> {
                         val flowAnnotated = remember(
@@ -237,47 +248,49 @@ fun MarkdownRenderer(
                                     .border(StudioBorders.hairline, ext.hairline, RoundedCornerShape(StudioRadii.md))
                             ) {
                                 Column {
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .background(cs.surfaceVariant.copy(alpha = 0.55f))
-                                            .padding(horizontal = 10.dp, vertical = 6.dp),
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Text(
-                                            block.lang.ifBlank { "code" },
-                                            fontSize = 10.5.sp,
-                                            fontFamily = FontFamily.Monospace,
-                                            color = cs.onSurfaceVariant,
-                                            modifier = Modifier.weight(1f)
-                                        )
-                                        if (onExpandCode != null) {
+                                    DisableSelection {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .background(cs.surfaceVariant.copy(alpha = 0.55f))
+                                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
                                             Text(
-                                                "Expand",
+                                                block.lang.ifBlank { "code" },
+                                                fontSize = 10.5.sp,
+                                                fontFamily = FontFamily.Monospace,
+                                                color = cs.onSurfaceVariant,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            if (onExpandCode != null) {
+                                                Text(
+                                                    "Expand",
+                                                    fontSize = 10.5.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = ext.linkAccent,
+                                                    modifier = Modifier
+                                                        .padding(end = 12.dp)
+                                                        .clickable {
+                                                            onExpandCode(
+                                                                CodeArtifactPreview(
+                                                                    title = block.lang.ifBlank { "snippet" },
+                                                                    language = block.lang.ifBlank { "text" },
+                                                                    content = block.code,
+                                                                    isDiff = false
+                                                                )
+                                                            )
+                                                        }
+                                                )
+                                            }
+                                            Text(
+                                                "Copy",
                                                 fontSize = 10.5.sp,
                                                 fontWeight = FontWeight.SemiBold,
-                                                color = ext.linkAccent,
-                                                modifier = Modifier
-                                                    .padding(end = 12.dp)
-                                                    .clickable {
-                                                        onExpandCode(
-                                                            CodeArtifactPreview(
-                                                                title = block.lang.ifBlank { "snippet" },
-                                                                language = block.lang.ifBlank { "text" },
-                                                                content = block.code,
-                                                                isDiff = false
-                                                            )
-                                                        )
-                                                    }
+                                                color = cs.primary,
+                                                modifier = Modifier.clickable { onCopy(block.code) }
                                             )
                                         }
-                                        Text(
-                                            "Copy",
-                                            fontSize = 10.5.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                            color = cs.primary,
-                                            modifier = Modifier.clickable { onCopy(block.code) }
-                                        )
                                     }
                                     Text(
                                         block.code,
@@ -313,34 +326,37 @@ fun MarkdownRenderer(
                                 .border(StudioBorders.hairline, ext.hairline, RoundedCornerShape(StudioRadii.sm))
                         ) {
                             Column {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .background(cs.surfaceVariant.copy(alpha = 0.45f))
-                                        .padding(horizontal = 10.dp, vertical = 4.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text(
-                                        "Table · ${block.rows.size} row${if (block.rows.size == 1) "" else "s"}",
-                                        fontSize = 10.5.sp,
-                                        color = cs.onSurfaceVariant,
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                    Text(
-                                        "Copy",
-                                        fontSize = 10.5.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = cs.primary,
-                                        modifier = Modifier.clickable {
-                                            val mdTable = buildString {
-                                                appendLine("| ${block.headers.joinToString(" | ")} |")
-                                                appendLine("| ${block.headers.joinToString(" | ") { "---" }} |")
-                                                block.rows.forEach { r -> appendLine("| ${r.joinToString(" | ")} |") }
-                                            }.trimEnd()
-                                            if (onCopyTable != null) onCopyTable(mdTable)
-                                            else onCopy(ClipboardFormatter.formatTablePlainText(block))
-                                        }
-                                    )
+                                DisableSelection {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .background(cs.surfaceVariant.copy(alpha = 0.45f))
+                                            .padding(horizontal = 10.dp, vertical = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            "Table · ${block.rows.size} row${if (block.rows.size == 1) "" else "s"}",
+                                            fontSize = 10.5.sp,
+                                            color = cs.onSurfaceVariant,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        Text(
+                                            "Copy",
+                                            fontSize = 10.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = cs.primary,
+                                            modifier = Modifier.clickable {
+                                                val escapeCell = { s: String -> s.replace("|", "\\|") }
+                                                val mdTable = buildString {
+                                                    appendLine("| ${block.headers.joinToString(" | ") { escapeCell(it) }} |")
+                                                    appendLine("| ${block.headers.joinToString(" | ") { "---" }} |")
+                                                    block.rows.forEach { r -> appendLine("| ${r.joinToString(" | ") { escapeCell(it) }} |") }
+                                                }.trimEnd()
+                                                if (onCopyTable != null) onCopyTable(mdTable)
+                                                else onCopy(ClipboardFormatter.formatTablePlainText(block))
+                                            }
+                                        )
+                                    }
                                 }
                                 HorizontalDivider(color = ext.hairline, thickness = StudioBorders.hairline)
                                 Column(modifier = Modifier.horizontalScroll(rememberScrollState())) {
@@ -522,8 +538,29 @@ private fun isTableSeparator(line: String): Boolean {
     return stripped.isEmpty()
 }
 
-private fun splitTableRow(line: String): List<String> =
-    line.trim().removePrefix("|").removeSuffix("|").split("|").map { it.trim() }
+internal fun splitTableRow(line: String): List<String> {
+    val trimmed = line.trim().removePrefix("|")
+    val inner = if (trimmed.endsWith("|") && !trimmed.endsWith("\\|")) trimmed.dropLast(1) else trimmed
+    val cells = mutableListOf<String>()
+    val current = StringBuilder()
+    var i = 0
+    while (i < inner.length) {
+        val ch = inner[i]
+        if (ch == '\\' && i + 1 < inner.length && inner[i + 1] == '|') {
+            current.append('|')
+            i += 2
+        } else if (ch == '|') {
+            cells.add(current.toString().trim())
+            current.clear()
+            i++
+        } else {
+            current.append(ch)
+            i++
+        }
+    }
+    cells.add(current.toString().trim())
+    return cells
+}
 
 fun parseInlineSpans(
     text: String,

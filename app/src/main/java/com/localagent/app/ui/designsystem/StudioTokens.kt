@@ -4,8 +4,78 @@ import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.runtime.Immutable
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+
+enum class StudioWindowSize {
+    COMPACT_NARROW, // < 360dp (high-DPI / compact phones / large display-size scaling)
+    COMPACT,        // 360dp..599dp (standard phones)
+    EXPANDED        // >= 600dp (foldables, tablets, desktop DeX)
+}
+
+@Immutable
+data class StudioAdaptiveLayout(
+    val windowSize: StudioWindowSize = StudioWindowSize.COMPACT,
+    val screenWidthDp: Int = 392,
+    val drawerWidth: Dp = 304.dp,
+    val maxContentWidth: Dp = 860.dp,
+    val horizontalPadding: Dp = 12.dp,
+    val composerOuterHorizontal: Dp = 12.dp,
+    val composerButtonSize: Dp = 36.dp,
+    val composerSendSize: Dp = 38.dp,
+    val composerPillHeight: Dp = 34.dp,
+    val isNarrow: Boolean = false,
+    val isExpanded: Boolean = false
+) {
+    companion object {
+        fun fromScreenWidthDp(widthDp: Int): StudioAdaptiveLayout {
+            val safeW = widthDp.coerceAtLeast(280)
+            return when {
+                safeW < 360 -> StudioAdaptiveLayout(
+                    windowSize = StudioWindowSize.COMPACT_NARROW,
+                    screenWidthDp = safeW,
+                    drawerWidth = (safeW * 0.84f).coerceIn(248f, 296f).dp,
+                    maxContentWidth = 860.dp,
+                    horizontalPadding = 10.dp,
+                    composerOuterHorizontal = 8.dp,
+                    composerButtonSize = 32.dp,
+                    composerSendSize = 34.dp,
+                    composerPillHeight = 30.dp,
+                    isNarrow = true,
+                    isExpanded = false
+                )
+                safeW >= 600 -> StudioAdaptiveLayout(
+                    windowSize = StudioWindowSize.EXPANDED,
+                    screenWidthDp = safeW,
+                    drawerWidth = 332.dp,
+                    maxContentWidth = 860.dp,
+                    horizontalPadding = 20.dp,
+                    composerOuterHorizontal = 20.dp,
+                    composerButtonSize = 38.dp,
+                    composerSendSize = 40.dp,
+                    composerPillHeight = 36.dp,
+                    isNarrow = false,
+                    isExpanded = true
+                )
+                else -> StudioAdaptiveLayout(
+                    windowSize = StudioWindowSize.COMPACT,
+                    screenWidthDp = safeW,
+                    drawerWidth = (safeW * 0.82f).coerceIn(280f, 316f).dp,
+                    maxContentWidth = 860.dp,
+                    horizontalPadding = 14.dp,
+                    composerOuterHorizontal = 12.dp,
+                    composerButtonSize = 36.dp,
+                    composerSendSize = 38.dp,
+                    composerPillHeight = 34.dp,
+                    isNarrow = false,
+                    isExpanded = false
+                )
+            }
+        }
+    }
+}
 
 /**
  * Editorial Minimalist Studio Design Tokens (v1.4.5):

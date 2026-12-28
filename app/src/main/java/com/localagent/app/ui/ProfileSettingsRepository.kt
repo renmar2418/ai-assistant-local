@@ -610,10 +610,84 @@ class ProfileSettingsRepository(
         saveThreadMetadataMap(map)
     }
 
+    fun toggleArchiveThread(threadId: String): Boolean {
+        val map = listThreadMetadata().toMutableMap()
+        val cur = map[threadId] ?: ThreadMetadata(threadId)
+        val next = !cur.archived
+        map[threadId] = cur.copy(archived = next)
+        saveThreadMetadataMap(map)
+        return next
+    }
+
+    fun setThreadProject(threadId: String, projectId: String?, createdAtMs: Long? = null) {
+        val map = listThreadMetadata().toMutableMap()
+        val cur = map[threadId] ?: ThreadMetadata(threadId, createdAtMs = createdAtMs ?: System.currentTimeMillis())
+        val effectiveCreated = if (cur.createdAtMs > 0L) cur.createdAtMs else (createdAtMs ?: System.currentTimeMillis())
+        map[threadId] = cur.copy(projectId = projectId, createdAtMs = effectiveCreated)
+        saveThreadMetadataMap(map)
+    }
+
+    fun ensureThreadCreatedAt(threadId: String, fallbackMs: Long = System.currentTimeMillis()) {
+        val map = listThreadMetadata().toMutableMap()
+        val cur = map[threadId]
+        if (cur == null) {
+            map[threadId] = ThreadMetadata(threadId = threadId, createdAtMs = fallbackMs)
+            saveThreadMetadataMap(map)
+        } else if (cur.createdAtMs <= 0L) {
+            map[threadId] = cur.copy(createdAtMs = fallbackMs)
+            saveThreadMetadataMap(map)
+        }
+    }
+
     fun deleteThreadMetadata(threadId: String) {
         val map = listThreadMetadata().toMutableMap()
         if (map.remove(threadId) != null) saveThreadMetadataMap(map)
         removeBookmarksForThread(threadId)
+    }
+
+    // --- Projects (Antigravity Project Folders + SAF Links) ---
+    fun listProjects(): List<ProjectFolder> {
+        val raw = llmPrefs.getString(PREF_KEY_PROJECTS, null) ?: return emptyList()
+        return runCatching {
+            prefsJson.decodeFromString<List<ProjectFolder>>(raw)
+                .sortedByDescending { it.updatedAtMs }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun saveProjectsList(projects: List<ProjectFolder>) {
+        runCatching {
+            llmPrefs.edit().putString(PREF_KEY_PROJECTS, prefsJson.encodeToString(projects)).apply()
+        }
+    }
+
+    fun upsertProject(project: ProjectFolder) {
+        val list = listProjects().toMutableList()
+        val idx = list.indexOfFirst { it.id == project.id }
+        if (idx >= 0) list[idx] = project else list.add(0, project)
+        saveProjectsList(list)
+    }
+
+    fun renameProject(projectId: String, newName: String) {
+        val clean = newName.trim()
+        if (clean.isEmpty()) return
+        val updated = listProjects().map {
+            if (it.id == projectId) it.copy(name = clean, updatedAtMs = System.currentTimeMillis()) else it
+        }
+        saveProjectsList(updated)
+    }
+
+    fun deleteProject(projectId: String) {
+        val remaining = listProjects().filterNot { it.id == projectId }
+        saveProjectsList(remaining)
+        val map = listThreadMetadata().toMutableMap()
+        var changed = false
+        for ((tid, meta) in map) {
+            if (meta.projectId == projectId) {
+                map[tid] = meta.copy(projectId = null)
+                changed = true
+            }
+        }
+        if (changed) saveThreadMetadataMap(map)
     }
 
     // --- Wave 2 Add-On: Message Bookmarks ---
@@ -659,6 +733,7 @@ class ProfileSettingsRepository(
         const val SECRET_KEY_HF_TOKEN = "hf_token"
         const val SECRET_KEY_ACTIVE_LLM_API_KEY = "active_llm_api_key"
         const val PREF_KEY_PERMISSION_POLICY = "permission_policy_v1"
+        const val PREF_KEY_PROJECTS = "antigravity_projects_v1"
         fun cloudProfileSecretKey(profileId: String): String = "cloud_api_key_$profileId"
     }
 }

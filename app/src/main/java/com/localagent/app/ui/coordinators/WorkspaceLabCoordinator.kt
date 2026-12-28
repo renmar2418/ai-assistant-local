@@ -45,6 +45,7 @@ data class AppStateSnapshot(
     val resumableThreads: List<CheckpointRecord>,
     val allThreads: List<CheckpointRecord>,
     val threadMetadata: Map<String, ThreadMetadata>,
+    val projects: List<ProjectFolder>,
     val availableSkills: List<HarnessSkill>,
     val availablePersonas: List<StudioPersona>,
     val activePersonaId: String,
@@ -89,7 +90,8 @@ class WorkspaceLabCoordinator(
                 compareByDescending<CheckpointRecord> { meta[it.threadId]?.pinned == true }
                     .thenByDescending { it.updatedAtMs }
             )
-            .take(50)
+            .take(100)
+        val projects = container.listProjects()
 
         return AppStateSnapshot(
             llmConfig = cfg,
@@ -121,6 +123,7 @@ class WorkspaceLabCoordinator(
             resumableThreads = resumable,
             allThreads = sortedAll,
             threadMetadata = meta,
+            projects = projects,
             availableSkills = container.skillEngine.listSkills(),
             availablePersonas = container.personaEngine.listPersonas(),
             activePersonaId = container.getActivePersonaId(),

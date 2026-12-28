@@ -12,14 +12,19 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
+import com.localagent.app.ui.designsystem.StudioAdaptiveLayout
 import com.localagent.app.ui.designsystem.StudioPalette
 
 enum class ThemePreference(val label: String) {
@@ -103,10 +108,15 @@ private val PaperExtended = ExtendedColors(
 )
 
 val LocalExtendedColors = staticCompositionLocalOf { ObsidianExtended }
+val LocalStudioAdaptiveLayout = staticCompositionLocalOf { StudioAdaptiveLayout() }
 
 val LocalAgentColors: ExtendedColors
     @Composable
     get() = LocalExtendedColors.current
+
+val LocalAdaptiveLayout: StudioAdaptiveLayout
+    @Composable
+    get() = LocalStudioAdaptiveLayout.current
 
 private val ObsidianColors = darkColorScheme(
     primary = StudioPalette.ObsidianAccent,
@@ -230,7 +240,25 @@ fun LocalAgentTheme(
         }
     }
 
-    CompositionLocalProvider(LocalExtendedColors provides extended) {
+    val config = LocalConfiguration.current
+    val baseDensity = LocalDensity.current
+    val adaptiveLayout = remember(config.screenWidthDp) {
+        StudioAdaptiveLayout.fromScreenWidthDp(config.screenWidthDp)
+    }
+    // Responsive DPI & Accessibility clamp: keeps text legible across display/font scaling without clipping single-line pills
+    val clampedDensity = remember(baseDensity.density, baseDensity.fontScale, adaptiveLayout.isNarrow) {
+        val maxScale = if (adaptiveLayout.isNarrow) 1.08f else 1.16f
+        Density(
+            density = baseDensity.density,
+            fontScale = baseDensity.fontScale.coerceIn(0.85f, maxScale)
+        )
+    }
+
+    CompositionLocalProvider(
+        LocalExtendedColors provides extended,
+        LocalStudioAdaptiveLayout provides adaptiveLayout,
+        LocalDensity provides clampedDensity
+    ) {
         MaterialTheme(
             colorScheme = colors,
             typography = StudioTypography,

@@ -1,16 +1,33 @@
-# AI Assistant Local — R8 / ProGuard Keep Rules (v1.4.9)
+# AI Assistant Local — R8 / ProGuard Keep Rules (v1.4.10)
 
 # Keep readable crash stack traces
 -keepattributes SourceFile,LineNumberTable
 -keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod
 
 # AndroidX Room / WorkManager / Startup (R8 Full Mode reflection keep rules)
-# Prevents NoSuchMethodException: androidx.work.impl.WorkDatabase_Impl.<init>() on app launch
+# room-runtime:2.6.1's consumer rules keep `* extends RoomDatabase` without `<init>()`,
+# allowing R8 Full Mode to strip WorkDatabase_Impl.<init>() and crash InitializationProvider.
+-keep class androidx.room.RoomDatabase {
+    public <init>();
+    <init>();
+}
 -keep class * extends androidx.room.RoomDatabase {
     public <init>();
     <init>();
 }
--keep class androidx.work.impl.WorkDatabase_Impl { *; }
+-keep class androidx.work.impl.WorkDatabase {
+    public <init>();
+    <init>();
+}
+-keep class androidx.work.impl.WorkDatabase_Impl {
+    public <init>();
+    <init>();
+    *;
+}
+-keep class * implements androidx.room.migration.AutoMigrationSpec {
+    public <init>();
+    <init>();
+}
 -keep class * extends androidx.work.ListenableWorker {
     public <init>(android.content.Context, androidx.work.WorkerParameters);
 }

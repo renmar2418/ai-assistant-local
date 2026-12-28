@@ -90,7 +90,7 @@ class AutomationWorker(
     private fun runWorkspaceRagSync(): String {
         val ws = File(applicationContext.filesDir, "workspace")
         if (!ws.exists()) return "Workspace empty; 0 files indexed."
-        val dbHelper = LocalAgentDbHelper(applicationContext)
+        val dbHelper = LocalAgentDbHelper.getInstance(applicationContext)
         val rag = HybridRagEngine(SqliteRagStore(dbHelper))
         var count = 0
         ws.listFiles { f -> f.isFile && f.extension.lowercase() in setOf("md", "txt") && f.length() <= 512_000L }

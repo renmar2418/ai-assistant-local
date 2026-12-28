@@ -33,7 +33,7 @@ import java.io.File
  * Role Routing + Studio Personas + Custom Subagents & Lifecycle Hooks.
  */
 class AppContainer(val context: Context) {
-    private val dbHelper = LocalAgentDbHelper(context)
+    private val dbHelper = LocalAgentDbHelper.getInstance(context)
     val secretStore = SecureSecretStore(context)
     private val githubPrefs = context.getSharedPreferences("local_agent_github", Context.MODE_PRIVATE)
     private val llmPrefs = context.getSharedPreferences("local_agent_llm_prefs", Context.MODE_PRIVATE)
@@ -182,7 +182,17 @@ class AppContainer(val context: Context) {
     fun listThreadMetadata(): Map<String, ThreadMetadata> = profileSettings.listThreadMetadata()
     fun renameThread(threadId: String, newTitle: String) = profileSettings.renameThread(threadId, newTitle)
     fun togglePinThread(threadId: String) = profileSettings.togglePinThread(threadId)
+    fun toggleArchiveThread(threadId: String): Boolean = profileSettings.toggleArchiveThread(threadId)
+    fun setThreadProject(threadId: String, projectId: String?, createdAtMs: Long? = null) =
+        profileSettings.setThreadProject(threadId, projectId, createdAtMs)
+    fun ensureThreadCreatedAt(threadId: String, fallbackMs: Long = System.currentTimeMillis()) =
+        profileSettings.ensureThreadCreatedAt(threadId, fallbackMs)
     fun deleteThreadMetadata(threadId: String) = profileSettings.deleteThreadMetadata(threadId)
+
+    fun listProjects(): List<com.localagent.app.core.model.ProjectFolder> = profileSettings.listProjects()
+    fun upsertProject(project: com.localagent.app.core.model.ProjectFolder) = profileSettings.upsertProject(project)
+    fun renameProject(projectId: String, newName: String) = profileSettings.renameProject(projectId, newName)
+    fun deleteProject(projectId: String) = profileSettings.deleteProject(projectId)
 
     fun listBookmarks(): List<BookmarkedMessage> = profileSettings.listBookmarks()
     fun toggleBookmark(threadId: String, message: ChatMessage): List<BookmarkedMessage> =

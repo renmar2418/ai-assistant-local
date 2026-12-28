@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Release tag name (e.g. v1.4.10-beta.1)'
+        description: 'Release tag name (e.g. v1.4.10-beta.2)'
         required: true
-        default: 'v1.4.10-beta.1'
+        default: 'v1.4.10-beta.2'
       prerelease:
         description: 'Publish as GitHub Pre-release (preserves previous Latest stable)'
         required: false
@@ -125,7 +125,7 @@ jobs:
               echo "### Build & Verification Details"
               echo "- **Version:** \`${VER}\` (\`versionCode ${CODE}\`)"
               echo "- **Native Local AI Engine:** Compiled with pinned \`ggml-org/llama.cpp\` commit \`${LLAMA_REF}\` (\`arm64-v8a\` & \`x86_64\`, \`HAVE_LLAMA_CPP=1\`)"
-              echo "- **Automated CI Verification:** Full JVM unit-test suite (133 tests), R8/ProGuard release minification, and \`apksigner\` release-certificate verification passed."
+              echo "- **Automated CI Verification:** Full JVM unit-test suite (139 tests), R8/ProGuard release minification, and \`apksigner\` release-certificate verification passed."
               if [ "$IS_PRE" = "true" ]; then
                 echo ""
                 echo "### Known Limitations & Testing Status"

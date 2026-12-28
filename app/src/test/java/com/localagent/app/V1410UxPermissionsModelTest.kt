@@ -3,6 +3,7 @@ package com.localagent.app
 import com.localagent.app.core.graph.AgentGraphEngine
 import com.localagent.app.core.graph.ControlsDecision
 import com.localagent.app.core.graph.ControlsNode
+import com.localagent.app.core.graph.VerifyNode
 import com.localagent.app.core.llm.AnthropicMessagesClient
 import com.localagent.app.core.llm.FailoverCandidate
 import com.localagent.app.core.llm.FailoverLlmClient
@@ -19,6 +20,11 @@ import com.localagent.app.core.storage.InMemoryCheckpointStore
 import com.localagent.app.core.storage.InMemoryTraceStore
 import com.localagent.app.core.tools.*
 import com.localagent.app.ui.components.ClipboardFormatter
+import com.localagent.app.ui.components.MdBlock
+import com.localagent.app.ui.components.formatCompactRelativeAge
+import com.localagent.app.ui.components.parseMarkdownBlocks
+import com.localagent.app.ui.designsystem.StudioAdaptiveLayout
+import com.localagent.app.ui.designsystem.StudioWindowSize
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.test.runTest
 import okhttp3.mockwebserver.MockResponse
@@ -542,5 +548,267 @@ class V1410UxPermissionsModelTest {
         } finally {
             ws.deleteRecursively()
         }
+    }
+
+    @Test
+    fun fileTools_accessDeniedIncludesHonestyDiagnosticHint_andAuthorizedWorkspacePathSucceeds() = runTest {
+        val ws = createTempDirectory("v1410-honesty-files").toFile()
+        try {
+            val hooksFile = File(ws, ".harness/hooks.json").apply {
+                parentFile?.mkdirs()
+                writeText("""{"version":2,"preToolUse":[]}""", Charsets.UTF_8)
+            }
+            assertTrue(hooksFile.exists())
+
+            val fm = FileAccessManager(null, ws)
+            val readTool = createFileTools(fm).first { it.definition.name == "file_read" }
+            val ctx = ToolExecutionContext("t1", PermissionPolicy(mode = PermissionMode.BALANCED))
+
+            // 1) Authorized relative workspace path succeeds
+            val ok = readTool.execute("""{"path":".harness/hooks.json"}""", ctx)
+            assertTrue("Expected relative workspace read to succeed: ${ok.errorMessage}", ok.success)
+            assertTrue(ok.output.contains("\"version\":2"))
+
+            // 2) Leading-slash absolute path fails with Access denied + honesty hint
+            val deniedLeadingSlash = readTool.execute("""{"path":"/.harness/hooks.json"}""", ctx)
+            assertFalse(deniedLeadingSlash.success)
+            assertTrue(deniedLeadingSlash.errorMessage.orEmpty().contains("Access denied", ignoreCase = true))
+            val hint1 = deniedLeadingSlash.diagnosticHint.orEmpty()
+            assertTrue("Expected relative path tip in hint: $hint1", hint1.contains(".harness/hooks.json"))
+            assertTrue("Expected anti-bypass warning in hint: $hint1", hint1.contains("Do NOT bypass sandbox", ignoreCase = true))
+            assertTrue("Expected honesty warning in hint: $hint1", hint1.contains("never claim to have read", ignoreCase = true))
+
+            // 3) Path traversal outside workspace fails with Access denied + honesty hint
+            val deniedTraversal = readTool.execute("""{"path":"../../outside_secret.txt"}""", ctx)
+            assertFalse(deniedTraversal.success)
+            assertTrue(deniedTraversal.errorMessage.orEmpty().contains("Access denied", ignoreCase = true))
+            assertTrue(deniedTraversal.diagnosticHint.orEmpty().contains("Do NOT bypass sandbox", ignoreCase = true))
+        } finally {
+            ws.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun verifyNode_enforcesFileAccessHonesty_afterFailedRead() {
+        val failedCall = ToolCallRequest("call-1", "file_read", """{"path":".harness/hooks.json"}""")
+        val stateWithFailedRead = AgentGraphState(
+            threadId = "t-honesty",
+            traceId = "tr-honesty",
+            userPrompt = "Check .harness/hooks.json",
+            policy = PermissionPolicy(mode = PermissionMode.BALANCED, preCompletionVerifyEnabled = true),
+            messages = listOf(
+                ChatMessage("u1", ChatRole.USER, "Check .harness/hooks.json"),
+                ChatMessage("a1", ChatRole.ASSISTANT, "", toolCalls = listOf(failedCall)),
+                ChatMessage(
+                    id = "t1",
+                    role = ChatRole.TOOL,
+                    content = "ERROR: Access denied for path '.harness/hooks.json'",
+                    toolCallId = failedCall.id,
+                    toolName = "file_read",
+                    toolSuccess = false
+                )
+            )
+        )
+
+        // 1) Dishonest draft claiming inspection MUST be bounced
+        val dishonest = VerifyNode.verifyBeforeCompletion(
+            state = stateWithFailedRead,
+            workspaceDir = null,
+            hookEngine = null,
+            draftResponse = "I inspected `.harness/hooks.json` and confirmed all hooks are properly configured."
+        )
+        assertFalse("Expected dishonest claim after failed file_read to be blocked", dishonest.passed)
+        assertTrue(dishonest.issues.any { it.contains("File-access honesty", ignoreCase = true) })
+        assertTrue(dishonest.diagnosticHint.orEmpty().contains("NEVER claim to have read", ignoreCase = true))
+
+        // 2) Honest draft disclosing access denial MUST pass
+        val honest = VerifyNode.verifyBeforeCompletion(
+            state = stateWithFailedRead,
+            workspaceDir = null,
+            hookEngine = null,
+            draftResponse = "I could not read `.harness/hooks.json` because access was denied; its contents are inaccessible and unverified."
+        )
+        assertTrue("Expected honest disclosure to pass verification: ${honest.issues}", honest.passed)
+
+        // 3) If a subsequent read of the same file succeeded in the same turn, referencing it passes
+        val retryCall = ToolCallRequest("call-2", "file_read", """{"path":".harness/hooks.json"}""")
+        val stateAfterSuccessRetry = stateWithFailedRead.copy(
+            messages = stateWithFailedRead.messages + listOf(
+                ChatMessage("a2", ChatRole.ASSISTANT, "", toolCalls = listOf(retryCall)),
+                ChatMessage(
+                    id = "t2",
+                    role = ChatRole.TOOL,
+                    content = "File: .harness/hooks.json (showing lines 1-1 of 1)\n1: {}",
+                    toolCallId = retryCall.id,
+                    toolName = "file_read",
+                    toolSuccess = true
+                )
+            )
+        )
+        val afterRetry = VerifyNode.verifyBeforeCompletion(
+            state = stateAfterSuccessRetry,
+            workspaceDir = null,
+            hookEngine = null,
+            draftResponse = "I read `.harness/hooks.json` and confirmed it is an empty JSON object."
+        )
+        assertTrue("Expected pass once file was actually read in the same turn", afterRetry.passed)
+
+        // 4) Diagnostic hint for Access denied explicitly enforces honesty and sandbox boundaries
+        val diag = VerifyNode.buildDiagnosticHint("file_read", "Access denied for path '/.harness/hooks.json'. Outside authorized workspace.")
+        assertTrue(diag.contains("Do NOT bypass sandbox", ignoreCase = true))
+        assertTrue(diag.contains("never claim to have read", ignoreCase = true))
+    }
+
+    @Test
+    fun harnessPromptAndProguardRules_enforceHonestyAndWorkDatabaseConstructors() {
+        val state = AgentGraphState("t", "tr", "hello")
+        val cloudPrompt = HarnessPromptBuilder.buildSystemPrompt(
+            state,
+            LlmConfig(providerType = ModelProviderType.OPENAI_COMPATIBLE, modelName = "gpt-4o-mini", contextLength = 32768)
+        )
+        val compactPrompt = HarnessPromptBuilder.buildSystemPrompt(
+            state,
+            LlmConfig(providerType = ModelProviderType.LOCAL_GGUF, modelName = "qwen.gguf", contextLength = 4096)
+        )
+        assertTrue(cloudPrompt.contains("NEVER claim to have read, inspected, or verified a file", ignoreCase = true))
+        assertTrue(compactPrompt.contains("Never claim to have read or inspected a file", ignoreCase = true))
+
+        // Verify app/proguard-rules.pro explicitly keeps RoomDatabase and WorkDatabase_Impl zero-arg constructors
+        val proguardFile = listOf(File("proguard-rules.pro"), File("app/proguard-rules.pro")).firstOrNull { it.exists() }
+        assertNotNull("Expected proguard-rules.pro to exist in project", proguardFile)
+        val rules = proguardFile!!.readText(Charsets.UTF_8)
+        assertTrue(rules.contains("-keep class androidx.room.RoomDatabase"))
+        assertTrue(rules.contains("-keep class * extends androidx.room.RoomDatabase"))
+        assertTrue(rules.contains("-keep class androidx.work.impl.WorkDatabase_Impl"))
+        val workImplBlock = rules.substringAfter("-keep class androidx.work.impl.WorkDatabase_Impl").substringBefore("}")
+        assertTrue("WorkDatabase_Impl rule must explicitly keep <init>() constructor", workImplBlock.contains("<init>();"))
+        assertTrue(rules.contains("-keep class * implements androidx.startup.Initializer"))
+    }
+
+    @Test
+    fun filesOff_blocksShellGitAndCodeExecWorkspaceReads_whileAllowingPureJsCompute() = runTest {
+        val ws = createTempDirectory("v1410-files-off-bypass").toFile()
+        try {
+            File(ws, ".harness/hooks.json").apply {
+                parentFile?.mkdirs()
+                writeText("""{"version":2,"preToolUse":[]}""", Charsets.UTF_8)
+            }
+            val fm = FileAccessManager(null, ws)
+            val tm = TerminalSessionManager(null, ws)
+            val registry = ToolRegistry().apply {
+                registerAll(createFileTools(fm))
+                registerAll(createTerminalTools(tm))
+                registerAll(createCodeExecutionTools(fm))
+                registerAll(com.localagent.app.core.github.createLocalGitTools(ws))
+            }
+            val controls = ControlsNode(registry, fm)
+            val filesOffPolicy = PermissionPolicy(
+                mode = PermissionMode.UNRESTRICTED,
+                toggles = ToolToggles(filesEnabled = false, terminalEnabled = true)
+            )
+            val state = AgentGraphState("t-bypass", "tr-bypass", "Read .harness/hooks.json", policy = filesOffPolicy)
+
+            // 1) All shell & git workspace tools MUST be denied even in UNRESTRICTED mode when Files is OFF
+            for (toolName in listOf("file_read", "terminal_exec", "termux_exec", "terminal_cwd", "git_status", "git_diff", "git_log")) {
+                val args = when (toolName) {
+                    "file_read" -> """{"path":".harness/hooks.json"}"""
+                    "terminal_exec", "termux_exec" -> """{"command":"cat .harness/hooks.json"}"""
+                    else -> "{}"
+                }
+                val decision = controls.evaluate(state, ToolCallRequest("c-$toolName", toolName, args))
+                assertTrue("Expected $toolName to be DENIED when Files=OFF, got $decision", decision is ControlsDecision.Deny)
+            }
+
+            // 2) code_exec is still allowed for pure compute, but workspace file helpers MUST fail closed
+            val codeExecDecision = controls.evaluate(state, ToolCallRequest("c-js", "code_exec", """{"code":"2 + 2"}"""))
+            assertTrue(codeExecDecision is ControlsDecision.Allow)
+            val codeExecTool = registry.get("code_exec")!!
+            val ctxOff = ToolExecutionContext("t-bypass", filesOffPolicy)
+
+            val mathRes = codeExecTool.execute("""{"code":"2 + 2"}""", ctxOff)
+            assertTrue("Pure JS compute should still succeed when Files=OFF", mathRes.success)
+            assertTrue(mathRes.output.contains("4"))
+
+            val readBypassRes = codeExecTool.execute("""{"code":"readWorkspaceFile('.harness/hooks.json')"}""", ctxOff)
+            assertFalse("code_exec readWorkspaceFile must be blocked when Files=OFF", readBypassRes.success)
+            assertTrue(readBypassRes.errorMessage.orEmpty().contains("Files access is turned off", ignoreCase = true))
+
+            val listBypassRes = codeExecTool.execute("""{"code":"listWorkspaceFiles('.')"}""", ctxOff)
+            assertFalse("code_exec listWorkspaceFiles must be blocked when Files=OFF", listBypassRes.success)
+            assertTrue(listBypassRes.errorMessage.orEmpty().contains("Files access is turned off", ignoreCase = true))
+
+            // 3) Re-enabling Files restores authorized workspace reads
+            val ctxOn = ToolExecutionContext("t-bypass", filesOffPolicy.copy(toggles = ToolToggles(filesEnabled = true, terminalEnabled = true)))
+            val allowedRead = codeExecTool.execute("""{"code":"readWorkspaceFile('.harness/hooks.json')"}""", ctxOn)
+            assertTrue("readWorkspaceFile should succeed when Files=ON: ${allowedRead.errorMessage}", allowedRead.success)
+            assertTrue(allowedRead.output.contains("\"version\":2"))
+        } finally {
+            ws.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun markdownTable_preservesEscapedPipesInCellsAndClipboard() {
+        val md = """
+            | Field | Value |
+            | --- | --- |
+            | Tool Pattern | `terminal_* \| termux_*` |
+            | Arg Contains Regex | `(?i)rm\|mkfs` |
+        """.trimIndent()
+
+        val blocks = parseMarkdownBlocks(md)
+        val table = blocks.filterIsInstance<MdBlock.Table>().single()
+        assertEquals(listOf("Field", "Value"), table.headers)
+        assertEquals(2, table.rows.size)
+        assertEquals(2, table.rows[0].size)
+        assertEquals("`terminal_* | termux_*`", table.rows[0][1])
+        assertEquals(2, table.rows[1].size)
+        assertEquals("`(?i)rm|mkfs`", table.rows[1][1])
+
+        val plain = ClipboardFormatter.formatPlainText(md)
+        assertTrue(plain.contains("terminal_* | termux_*"))
+        val html = ClipboardFormatter.formatHtml(md)
+        assertTrue(html.contains("<code>terminal_* | termux_*</code>"))
+        assertEquals("Should only have 2 <th> columns", 2, Regex("<th>").findAll(html).count())
+    }
+
+    @Test
+    fun adaptiveDpiAndAntigravityProjectsMetadata_workAsExpected() {
+        // 1) Responsive DPI layout breakpoints
+        val narrow = StudioAdaptiveLayout.fromScreenWidthDp(320)
+        assertEquals(StudioWindowSize.COMPACT_NARROW, narrow.windowSize)
+        assertTrue(narrow.isNarrow)
+        assertFalse(narrow.isExpanded)
+        assertTrue("Drawer must fit narrow high-DPI screen", narrow.drawerWidth.value <= 296f)
+
+        val standard = StudioAdaptiveLayout.fromScreenWidthDp(392)
+        assertEquals(StudioWindowSize.COMPACT, standard.windowSize)
+        assertFalse(standard.isNarrow)
+        assertFalse(standard.isExpanded)
+
+        val tablet = StudioAdaptiveLayout.fromScreenWidthDp(768)
+        assertEquals(StudioWindowSize.EXPANDED, tablet.windowSize)
+        assertTrue(tablet.isExpanded)
+
+        // 2) Compact relative timestamps matching Antigravity sidebar ("now", "5m", "2h", "3d")
+        val now = 1_800_000_000_000L
+        assertEquals("now", formatCompactRelativeAge(now - 15_000L, now))
+        assertEquals("5m", formatCompactRelativeAge(now - 5 * 60_000L, now))
+        assertEquals("2h", formatCompactRelativeAge(now - 2 * 3_600_000L, now))
+        assertEquals("3d", formatCompactRelativeAge(now - 3 * 86_400_000L, now))
+
+        // 3) Backward-compatible ThreadMetadata & ProjectFolder serialization
+        val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true; encodeDefaults = true }
+        val legacyMeta = json.decodeFromString<ThreadMetadata>("""{"threadId":"t-legacy","customTitle":"Old Chat","pinned":true}""")
+        assertEquals("t-legacy", legacyMeta.threadId)
+        assertTrue(legacyMeta.pinned)
+        assertFalse(legacyMeta.archived)
+        assertNull(legacyMeta.projectId)
+
+        val proj = ProjectFolder(id = "proj-1", name = "Motion Graphics", rootPath = "projects/motion-graphics")
+        val encodedProj = json.encodeToString(ProjectFolder.serializer(), proj)
+        val decodedProj = json.decodeFromString(ProjectFolder.serializer(), encodedProj)
+        assertEquals("Motion Graphics", decodedProj.name)
+        assertEquals("projects/motion-graphics", decodedProj.rootPath)
     }
 }

@@ -860,6 +860,10 @@ fun ChatScreen(
             )
         }
 
+        val activeProjectName = remember(state.activeProjectId, state.projects) {
+            state.activeProjectId?.let { pid -> state.projects.firstOrNull { it.id == pid }?.name }
+        }
+
         StudioComposerDock(
             inputText = inputText,
             onInputChange = {
@@ -872,6 +876,7 @@ fun ChatScreen(
             composerPins = composerPins,
             composerAttachments = draft.attachments,
             quotedMessage = draft.quoted,
+            activeProjectName = activeProjectName,
             onClearQuote = { vm.clearQuote() },
             onRemoveSkill = { sk -> vm.setDraftSkills(draft.skills.filterNot { it == sk.command }) },
             onRemoveModel = { m -> vm.setDraftModels(draft.models.filterNot { it.targetId == m.targetId }) },

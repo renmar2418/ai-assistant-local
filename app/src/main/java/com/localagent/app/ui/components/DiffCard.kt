@@ -9,6 +9,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -50,42 +51,44 @@ fun UnifiedDiffCard(
             .border(StudioBorders.hairline, ext.hairline, RoundedCornerShape(StudioRadii.md))
     ) {
         Column {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(cs.surfaceVariant.copy(alpha = 0.55f))
-                    .padding(horizontal = 10.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    title,
-                    fontSize = 10.5.sp,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.SemiBold,
-                    color = cs.onSurfaceVariant,
-                    modifier = Modifier.weight(1f)
-                )
-                if (onExpand != null) {
+            DisableSelection {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(cs.surfaceVariant.copy(alpha = 0.55f))
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
                     Text(
-                        "Expand",
+                        title,
                         fontSize = 10.5.sp,
+                        fontFamily = FontFamily.Monospace,
                         fontWeight = FontWeight.SemiBold,
-                        color = ext.linkAccent,
-                        modifier = Modifier
-                            .padding(end = 12.dp)
-                            .clickable {
-                                onExpand(CodeArtifactPreview(title = title, language = "diff", content = diffText, isDiff = true))
-                            }
+                        color = cs.onSurfaceVariant,
+                        modifier = Modifier.weight(1f)
                     )
-                }
-                if (onCopy != null) {
-                    Text(
-                        "Copy",
-                        fontSize = 10.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = cs.primary,
-                        modifier = Modifier.clickable { onCopy(diffText) }
-                    )
+                    if (onExpand != null) {
+                        Text(
+                            "Expand",
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = ext.linkAccent,
+                            modifier = Modifier
+                                .padding(end = 12.dp)
+                                .clickable {
+                                    onExpand(CodeArtifactPreview(title = title, language = "diff", content = diffText, isDiff = true))
+                                }
+                        )
+                    }
+                    if (onCopy != null) {
+                        Text(
+                            "Copy",
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = cs.primary,
+                            modifier = Modifier.clickable { onCopy(diffText) }
+                        )
+                    }
                 }
             }
             if (lines.size > 40) {

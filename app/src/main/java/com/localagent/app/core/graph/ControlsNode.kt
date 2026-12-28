@@ -55,6 +55,14 @@ class ControlsNode(
             )
         }
 
+        // 1-files) Fail-closed filesystem boundary: shell & workspace-git tools have direct filesystem
+        // access, so disabling Files access in Settings -> Permissions also blocks them from bypassing it.
+        if (!policy.toggles.filesEnabled && def.name in SHELL_AND_WORKSPACE_TOOLS) {
+            return ControlsDecision.Deny(
+                "Files access is turned off in Settings -> Permissions, so '${def.name}' is blocked because shell/git commands can access workspace files. Enable Files access to allow '${def.name}'."
+            )
+        }
+
         // 1a) Active skill tool allowlist enforcement (fail-closed backend defense-in-depth).
         // Only strictly read-only meta-navigation tools (update_plan, ask_user, use_skill) are exempt;
         // mutating harness tools (memory_save, memory_forget) and delegate_subagent MUST obey the allowlist.
@@ -326,6 +334,14 @@ class ControlsNode(
 
     companion object {
         val READ_ONLY_META_TOOLS: Set<String> = setOf("update_plan", "ask_user", "use_skill")
+        val SHELL_AND_WORKSPACE_TOOLS: Set<String> = setOf(
+            "terminal_exec",
+            "termux_exec",
+            "terminal_cwd",
+            "git_status",
+            "git_diff",
+            "git_log"
+        )
 
         internal fun normalizePath(raw: String): String {
             val unified = raw.trim().replace('\\', '/')

@@ -82,6 +82,8 @@ data class MainUiState(
     val resumableThreads: List<CheckpointRecord> = emptyList(),
     val allThreads: List<CheckpointRecord> = emptyList(),
     val threadMetadata: Map<String, ThreadMetadata> = emptyMap(),
+    val projects: List<ProjectFolder> = emptyList(),
+    val activeProjectId: String? = null,
     val availableSkills: List<HarnessSkill> = emptyList(),
     val customAgents: List<CustomAgentSpec> = emptyList(),
     val activeSkillBadge: String? = null,
@@ -179,6 +181,7 @@ private sealed class DeferredDeleteTask {
     abstract val id: String
     abstract val label: String
     data class Thread(override val id: String, override val label: String, val threadId: String, val wasActive: Boolean) : DeferredDeleteTask()
+    data class Project(override val id: String, override val label: String, val projectId: String) : DeferredDeleteTask()
     data class Note(override val id: String, override val label: String, val noteId: String) : DeferredDeleteTask()
     data class Task(override val id: String, override val label: String, val taskId: String) : DeferredDeleteTask()
     data class RagDoc(override val id: String, override val label: String, val docId: String) : DeferredDeleteTask()
@@ -208,6 +211,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     @Volatile
     private var pendingDeleteTask: DeferredDeleteTask? = null
     private val pendingHiddenThreadIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    private val pendingHiddenProjectIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
     private val pendingHiddenNoteIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
     private val pendingHiddenTaskIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
     private val pendingHiddenRagDocIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
@@ -298,6 +302,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     themePreference = snap.themePreference,
                     resumableThreads = snap.resumableThreads.filterNot { r -> r.threadId in pendingHiddenThreadIds },
                     threadMetadata = snap.threadMetadata,
+                    projects = snap.projects.filterNot { p -> p.id in pendingHiddenProjectIds },
+                    activeProjectId = cur.activeProjectId?.takeIf { pid ->
+                        pid !in pendingHiddenProjectIds && snap.projects.any { p -> p.id == pid }
+                    } ?: snap.threadMetadata[cur.threadId]?.projectId?.takeIf { pid -> pid !in pendingHiddenProjectIds },
                     availableSkills = snap.availableSkills,
                     availablePersonas = snap.availablePersonas,
                     activePersonaId = snap.activePersonaId,
@@ -537,13 +545,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     // --- Chat & Graph Execution ---
-    fun newThread() {
+    fun newThread(projectId: String? = null) {
         runJob?.cancel()
         _streamingState.value = StreamingUiState()
         chatCoordinator.setQuotedMessage(null)
+        val nextId = "thread-${UUID.randomUUID().toString().take(8)}"
+        val now = System.currentTimeMillis()
+        if (projectId != null) {
+            viewModelScope.launch {
+                withContext(Dispatchers.IO) { container.setThreadProject(nextId, projectId, createdAtMs = now) }
+                refreshAllState()
+            }
+        }
         _uiState.update {
             it.copy(
-                threadId = "thread-${UUID.randomUUID().toString().take(8)}",
+                threadId = nextId,
+                activeProjectId = projectId,
                 messages = emptyList(),
                 currentPlan = null,
                 pendingApproval = null,
@@ -574,6 +591,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val hydrated = withContext(Dispatchers.IO) {
                 container.checkpointStore.getLatestCheckpoint(record.threadId) ?: record
             }
+            val metaProj = withContext(Dispatchers.IO) {
+                container.listThreadMetadata()[hydrated.threadId]?.projectId
+            }
             val st = hydrated.state
             val visibleMsgs = st.messages.filter { m -> m.role != ChatRole.SYSTEM }
             val usedTok = TokenBudgetManager.estimateTokens(visibleMsgs)
@@ -588,6 +608,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update {
                 it.copy(
                     threadId = hydrated.threadId,
+                    activeProjectId = metaProj,
                     messages = visibleMsgs,
                     currentPlan = st.plan,
                     pendingApproval = st.pendingApproval,
@@ -782,12 +803,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 com.localagent.app.core.llm.ResolvedContextPins("", emptyList())
             }
 
-            val baseEffective = resolvedSkills?.effectivePrompt ?: displayUserText
-            val effectivePrompt = if (resolvedPins.block.isNotBlank()) {
-                "${resolvedPins.block}\n\n$baseEffective"
-            } else {
-                baseEffective
+            val activeProject = s.activeProjectId?.let { pid -> s.projects.firstOrNull { it.id == pid } }
+                ?: s.threadMetadata[s.threadId]?.projectId?.let { pid -> s.projects.firstOrNull { it.id == pid } }
+            withContext(Dispatchers.IO) {
+                if (activeProject != null) {
+                    container.setThreadProject(s.threadId, activeProject.id, createdAtMs = runStartMs)
+                    container.upsertProject(activeProject.copy(updatedAtMs = runStartMs))
+                } else {
+                    container.ensureThreadCreatedAt(s.threadId, fallbackMs = runStartMs)
+                }
             }
+            val projectPrefix = if (activeProject != null) {
+                "[Active Project: ${activeProject.name} | Project Folder: ${activeProject.rootPath} — read and write project files inside '${activeProject.rootPath}' unless asked otherwise.]"
+            } else ""
+
+            val baseEffective = resolvedSkills?.effectivePrompt ?: displayUserText
+            val effectivePrompt = listOf(projectPrefix, resolvedPins.block, baseEffective)
+                .filter { it.isNotBlank() }
+                .joinToString("\n\n")
 
             // CASE C: 2+ @model chips -> Parallel Multi-Model Comparison Arena!
             if (finalModels.size >= 2) {
@@ -1137,6 +1170,131 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun toggleArchiveThread(threadId: String) {
+        viewModelScope.launch {
+            val archived = withContext(Dispatchers.IO) { container.toggleArchiveThread(threadId) }
+            refreshAllState()
+            _uiState.update { it.copy(statusBanner = if (archived) "Archived conversation" else "Restored conversation from archive") }
+        }
+    }
+
+    fun assignThreadToProject(threadId: String, projectId: String?) {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { container.setThreadProject(threadId, projectId) }
+            if (_uiState.value.threadId == threadId) {
+                _uiState.update { it.copy(activeProjectId = projectId) }
+            }
+            refreshAllState()
+            val projName = projectId?.let { pid -> _uiState.value.projects.firstOrNull { it.id == pid }?.name }
+            _uiState.update {
+                it.copy(statusBanner = if (projName != null) "Moved to project \"$projName\"" else "Moved out of project")
+            }
+        }
+    }
+
+    fun createWorkspaceProject(rawName: String, startChatInProject: Boolean = true) {
+        val cleanName = rawName.trim()
+        if (cleanName.isEmpty()) return
+        viewModelScope.launch {
+            val created = withContext(Dispatchers.IO) {
+                val baseSlug = cleanName.lowercase()
+                    .replace(Regex("[^a-z0-9]+"), "-")
+                    .trim('-')
+                    .ifBlank { "project" }
+                var slug = baseSlug
+                var idx = 2
+                while (File(container.workspaceDir, "projects/$slug").exists() &&
+                    container.listProjects().any { it.rootPath == "projects/$slug" }
+                ) {
+                    slug = "$baseSlug-$idx"
+                    idx++
+                }
+                val relPath = "projects/$slug"
+                File(container.workspaceDir, relPath).mkdirs()
+                val now = System.currentTimeMillis()
+                val proj = ProjectFolder(
+                    id = "proj-${UUID.randomUUID().toString().take(8)}",
+                    name = cleanName,
+                    rootPath = relPath,
+                    isSaf = false,
+                    createdAtMs = now,
+                    updatedAtMs = now
+                )
+                container.upsertProject(proj)
+                proj
+            }
+            if (startChatInProject) {
+                newThread(projectId = created.id)
+            } else {
+                _uiState.update { it.copy(activeProjectId = created.id) }
+            }
+            refreshAllState()
+            _uiState.update { it.copy(statusBanner = "Created project \"${created.name}\" (${created.rootPath})") }
+        }
+    }
+
+    fun createSafProject(treeUri: Uri, startChatInProject: Boolean = true) {
+        viewModelScope.launch {
+            val created = withContext(Dispatchers.IO) {
+                container.fileAccessManager.addSafGrant(treeUri)
+                val uriStr = treeUri.toString()
+                val safPath = com.localagent.app.core.tools.FileAccessManager.buildSafPath(uriStr)
+                val existing = container.listProjects().firstOrNull { it.rootPath == safPath }
+                if (existing != null) {
+                    val bumped = existing.copy(updatedAtMs = System.currentTimeMillis())
+                    container.upsertProject(bumped)
+                    bumped
+                } else {
+                    val grantName = container.fileAccessManager.listSafGrants()
+                        .firstOrNull { it.uriString == uriStr }
+                        ?.displayName
+                        ?.takeIf { it.isNotBlank() }
+                        ?: treeUri.lastPathSegment?.substringAfterLast(':')?.substringAfterLast('/')
+                        ?: "Device Folder"
+                    val now = System.currentTimeMillis()
+                    val proj = ProjectFolder(
+                        id = "proj-${UUID.randomUUID().toString().take(8)}",
+                        name = grantName,
+                        rootPath = safPath,
+                        isSaf = true,
+                        createdAtMs = now,
+                        updatedAtMs = now
+                    )
+                    container.upsertProject(proj)
+                    proj
+                }
+            }
+            if (startChatInProject) {
+                newThread(projectId = created.id)
+            } else {
+                _uiState.update { it.copy(activeProjectId = created.id) }
+            }
+            refreshAllState()
+            _uiState.update { it.copy(statusBanner = "Opened folder project \"${created.name}\"") }
+        }
+    }
+
+    fun renameProject(projectId: String, newName: String) {
+        val clean = newName.trim()
+        if (clean.isEmpty()) return
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { container.renameProject(projectId, clean) }
+            refreshAllState()
+            _uiState.update { it.copy(statusBanner = "Renamed project to \"$clean\"") }
+        }
+    }
+
+    fun deleteProject(projectId: String) {
+        val proj = _uiState.value.projects.firstOrNull { it.id == projectId } ?: return
+        queueDeferredDelete(
+            DeferredDeleteTask.Project(
+                id = "undo-${UUID.randomUUID().toString().take(8)}",
+                label = "Removed project \"${proj.name}\"",
+                projectId = projectId
+            )
+        )
+    }
+
     fun deleteThread(threadId: String, displayTitle: String = "") {
         val label = displayTitle.takeIf { it.isNotBlank() }
             ?: _uiState.value.threadMetadata[threadId]?.customTitle?.takeIf { it.isNotBlank() }
@@ -1167,7 +1325,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         pendingUndo = UndoableDeleteBanner(task.id, task.label)
                     )
                 }
-                if (task.wasActive) newThread()
+                if (task.wasActive) newThread(projectId = _uiState.value.activeProjectId)
+            }
+            is DeferredDeleteTask.Project -> {
+                pendingHiddenProjectIds.add(task.projectId)
+                _uiState.update {
+                    it.copy(
+                        projects = it.projects.filterNot { p -> p.id == task.projectId },
+                        activeProjectId = it.activeProjectId?.takeIf { pid -> pid != task.projectId },
+                        pendingUndo = UndoableDeleteBanner(task.id, task.label)
+                    )
+                }
             }
             is DeferredDeleteTask.Note -> {
                 pendingHiddenNoteIds.add(task.noteId)
@@ -1212,6 +1380,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         pendingDeleteTask = null
         when (task) {
             is DeferredDeleteTask.Thread -> pendingHiddenThreadIds.remove(task.threadId)
+            is DeferredDeleteTask.Project -> pendingHiddenProjectIds.remove(task.projectId)
             is DeferredDeleteTask.Note -> pendingHiddenNoteIds.remove(task.noteId)
             is DeferredDeleteTask.Task -> pendingHiddenTaskIds.remove(task.taskId)
             is DeferredDeleteTask.RagDoc -> pendingHiddenRagDocIds.remove(task.docId)
@@ -1257,6 +1426,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 container.graphEngine.deleteThread(task.threadId)
                 container.deleteThreadMetadata(task.threadId)
             }
+            is DeferredDeleteTask.Project -> container.deleteProject(task.projectId)
             is DeferredDeleteTask.Note -> workspaceLabCoordinator.deleteNote(task.noteId)
             is DeferredDeleteTask.Task -> workspaceLabCoordinator.deleteTask(task.taskId)
             is DeferredDeleteTask.RagDoc -> container.ragEngine.deleteDocument(task.docId)
@@ -1266,6 +1436,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun clearHiddenIdFor(task: DeferredDeleteTask) {
         when (task) {
             is DeferredDeleteTask.Thread -> pendingHiddenThreadIds.remove(task.threadId)
+            is DeferredDeleteTask.Project -> pendingHiddenProjectIds.remove(task.projectId)
             is DeferredDeleteTask.Note -> pendingHiddenNoteIds.remove(task.noteId)
             is DeferredDeleteTask.Task -> pendingHiddenTaskIds.remove(task.taskId)
             is DeferredDeleteTask.RagDoc -> pendingHiddenRagDocIds.remove(task.docId)

@@ -117,6 +117,68 @@ fun ToolsAndContextSheet(
     val ext = LocalAgentColors
     val haptics = LocalHapticFeedback.current
     var showMoreOptions by remember { mutableStateOf(false) }
+    var showProjectPickerDialog by remember { mutableStateOf(false) }
+    var quickProjectName by remember { mutableStateOf("") }
+
+    if (showProjectPickerDialog) {
+        AlertDialog(
+            onDismissRequest = { showProjectPickerDialog = false },
+            title = { Text("Create or Open Project") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = quickProjectName,
+                        onValueChange = { quickProjectName = it },
+                        label = { Text("New project name") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (state.projects.isNotEmpty()) {
+                        Text("Existing Projects", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = cs.onSurfaceVariant)
+                        state.projects.take(6).forEach { proj ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(
+                                        if (state.activeProjectId == proj.id) cs.surfaceVariant else cs.surface,
+                                        RoundedCornerShape(8.dp)
+                                    )
+                                    .clickable {
+                                        showProjectPickerDialog = false
+                                        onDismiss()
+                                        vm.assignThreadToProject(state.threadId, proj.id)
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(Icons.Default.Folder, contentDescription = null, tint = cs.primary, modifier = Modifier.size(16.dp))
+                                Text(proj.name, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = quickProjectName.trim().isNotEmpty(),
+                    onClick = {
+                        val name = quickProjectName.trim()
+                        showProjectPickerDialog = false
+                        onDismiss()
+                        vm.createWorkspaceProject(name, startChatInProject = true)
+                    }
+                ) {
+                    Text("Create Project")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showProjectPickerDialog = false }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -194,6 +256,18 @@ fun ToolsAndContextSheet(
                         haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         onDismiss()
                         onSelectFolder()
+                    }
+                )
+                PlusMenuActionRow(
+                    icon = Icons.Default.FolderSpecial,
+                    label = "Create or Open Project",
+                    subtitle = state.activeProjectId?.let { pid ->
+                        state.projects.firstOrNull { it.id == pid }?.let { "Active: ${it.name}" }
+                    } ?: "Create a workspace project folder or switch project",
+                    onClick = {
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        quickProjectName = ""
+                        showProjectPickerDialog = true
                     }
                 )
                 PlusMenuActionRow(

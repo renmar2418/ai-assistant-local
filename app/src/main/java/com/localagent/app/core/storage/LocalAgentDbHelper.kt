@@ -12,6 +12,10 @@ class LocalAgentDbHelper(context: Context) : SQLiteOpenHelper(context, DB_NAME, 
 
     private val appContext: Context = context.applicationContext ?: context
 
+    init {
+        runCatching { setWriteAheadLoggingEnabled(true) }
+    }
+
     @Volatile
     private var lastPrunedAtMs: Long = 0L
 
@@ -385,5 +389,15 @@ class LocalAgentDbHelper(context: Context) : SQLiteOpenHelper(context, DB_NAME, 
         const val DB_NAME = "local_agent.db"
         const val DB_VERSION = 4
         private const val MAX_SAFE_MIGRATION_BLOB_BYTES = 1_500_000L
+
+        @Volatile
+        private var sharedInstance: LocalAgentDbHelper? = null
+
+        fun getInstance(context: Context): LocalAgentDbHelper {
+            val appCtx = context.applicationContext ?: context
+            return sharedInstance ?: synchronized(this) {
+                sharedInstance ?: LocalAgentDbHelper(appCtx).also { sharedInstance = it }
+            }
+        }
     }
 }
