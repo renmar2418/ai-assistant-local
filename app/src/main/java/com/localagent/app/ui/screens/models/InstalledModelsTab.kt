@@ -11,6 +11,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -80,9 +81,10 @@ fun LazyListScope.installedModelsTabContent(
                 }
             }
             Text(
-                "${state.llmConfig.threads} decode / ${state.llmConfig.prefillThreads} prefill threads · ctx ${state.llmConfig.contextLength}",
+                "${state.llmConfig.threads} decode / ${state.llmConfig.prefillThreads} prefill threads · ctx ${state.llmConfig.performancePreset.contextLength}",
                 fontSize = 11.sp,
-                color = cs.onSurfaceVariant
+                color = cs.onSurfaceVariant,
+                modifier = Modifier.testTag("models_speed_preset_info")
             )
         }
     }
@@ -92,7 +94,7 @@ fun LazyListScope.installedModelsTabContent(
             val cs = MaterialTheme.colorScheme
             StudioCard(containerColor = cs.surfaceVariant.copy(alpha = 0.45f)) {
                 Column(
-                    modifier = Modifier.fillMaxWidth().padding(vertical = StudioSpacing.md),
+                    modifier = Modifier.fillMaxWidth().padding(vertical = StudioSpacing.md).testTag("models_empty_state"),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(StudioSpacing.sm)
                 ) {
