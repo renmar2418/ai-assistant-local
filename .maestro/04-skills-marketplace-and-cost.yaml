@@ -1,0 +1,56 @@
+appId: com.localagent.app
+tags:
+  - marketplace
+  - telemetry
+---
+- launchApp:
+    clearState: true
+    permissions:
+      all: allow
+- extendedWaitUntil:
+    visible: "Ask anything..."
+    timeout: 25000
+
+# P2-06: Instant memory prefix #topic:qa preserves literal prefix in user bubble
+- tapOn: "Ask anything..."
+- inputText: "#topic:qa test_memory_entry"
+- tapOn: "Send (long-press for execution style)"
+- extendedWaitUntil:
+    visible: "#topic:qa test_memory_entry"
+    timeout: 10000
+- assertVisible: "#topic:qa test_memory_entry"
+- assertVisible: ".*Saved to qa\\.md.*"
+
+# P2-05: /cost renders session cost summary header cleanly
+- tapOn: "Ask anything..."
+- inputText: "/cost"
+- tapOn: "Send (long-press for execution style)"
+- extendedWaitUntil:
+    visible: ".*Session Token.*Cost Summary.*"
+    timeout: 10000
+- assertVisible: ".*Session Token.*Cost Summary.*"
+
+# P2-01 / P2-02 / P2-04: Marketplace custom source dialog resets stale state on Cancel
+- tapOn: "Open sidebar"
+- extendedWaitUntil:
+    visible: "Marketplace"
+    timeout: 10000
+- tapOn: "Marketplace"
+- extendedWaitUntil:
+    visible: "Source"
+    timeout: 10000
+- tapOn: "Source"
+- extendedWaitUntil:
+    visible: "Add Custom Marketplace"
+    timeout: 5000
+- tapOn: "Catalog JSON URL (https://...)"
+- inputText: "stale.example.invalid"
+- tapOn: "Cancel"
+- assertNotVisible: "Add Custom Marketplace"
+- tapOn: "Source"
+- extendedWaitUntil:
+    visible: "Add Custom Marketplace"
+    timeout: 5000
+- assertVisible: "https://"
+- assertNotVisible: "stale.example.invalid"
+- takeScreenshot: 04-skills-marketplace-and-cost
