@@ -6,13 +6,18 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -46,6 +51,32 @@ fun MarketplaceScreen(
     var query by remember { mutableStateOf("") }
     var showAddCatalogDialog by remember { mutableStateOf(false) }
     var catalogUrl by remember { mutableStateOf("https://") }
+    var catalogError by remember { mutableStateOf<String?>(null) }
+
+    val dismissCatalogDialog = {
+        if (!state.isImportingCatalog) {
+            showAddCatalogDialog = false
+            catalogUrl = "https://"
+            catalogError = null
+        }
+    }
+
+    val trimmedCatalogUrl = catalogUrl.trim()
+    val isCatalogUrlValid = trimmedCatalogUrl.startsWith("https://") && trimmedCatalogUrl.length > 10
+    val submitCatalogImport = {
+        if (isCatalogUrlValid && !state.isImportingCatalog) {
+            catalogError = null
+            vm.importCustomMarketplaceUrl(trimmedCatalogUrl) { res ->
+                res.onSuccess {
+                    showAddCatalogDialog = false
+                    catalogUrl = "https://"
+                    catalogError = null
+                }.onFailure { err ->
+                    catalogError = err.message?.takeIf { it.isNotBlank() } ?: "Failed to import custom marketplace."
+                }
+            }
+        }
+    }
 
     val allItems = state.marketplaceItems
     val installedIds = state.installedMarketplaceIds
@@ -93,7 +124,14 @@ fun MarketplaceScreen(
                             color = cs.onSurfaceVariant
                         )
                     }
-                    FilledTonalButton(onClick = { showAddCatalogDialog = true }) {
+                    FilledTonalButton(
+                        onClick = {
+                            catalogUrl = "https://"
+                            catalogError = null
+                            showAddCatalogDialog = true
+                        },
+                        modifier = Modifier.testTag("marketplace_source_button")
+                    ) {
                         Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
                         Text("Source", fontSize = 12.sp)
@@ -125,10 +163,12 @@ fun MarketplaceScreen(
             }
             items(shelfItems, key = { it.id }) { item ->
                 val isInstalled = item.id in installedIds
+                val isBusy = item.id in state.busyMarketplaceIds
                 val needsReview = item.id in state.pausedPluginIds
                 MarketplaceItemCard(
                     item = item,
                     isInstalled = isInstalled,
+                    isBusy = isBusy,
                     needsReview = needsReview,
                     installLabel = strings.install,
                     installedLabel = strings.installed,
@@ -143,7 +183,7 @@ fun MarketplaceScreen(
 
     if (showAddCatalogDialog) {
         AlertDialog(
-            onDismissRequest = { showAddCatalogDialog = false },
+            onDismissRequest = dismissCatalogDialog,
             title = { Text("Add Custom Marketplace") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -154,27 +194,72 @@ fun MarketplaceScreen(
                     )
                     OutlinedTextField(
                         value = catalogUrl,
-                        onValueChange = { catalogUrl = it },
+                        onValueChange = {
+                            catalogUrl = it
+                            if (catalogError != null) catalogError = null
+                        },
                         label = { Text("Catalog JSON URL (https://...)") },
                         singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
+                        enabled = !state.isImportingCatalog,
+                        isError = catalogError != null,
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Uri,
+                            autoCorrectEnabled = false,
+                            imeAction = ImeAction.Done
+                        ),
+                        keyboardActions = KeyboardActions(onDone = { submitCatalogImport() }),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("marketplace_source_url_input")
                     )
+                    if (state.isImportingCatalog) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp
+                            )
+                            Text(
+                                "Importing catalog...",
+                                fontSize = 12.sp,
+                                color = cs.onSurfaceVariant
+                            )
+                        }
+                    }
+                    catalogError?.let { errText ->
+                        Text(
+                            errText,
+                            color = cs.error,
+                            fontSize = 11.5.sp,
+                            modifier = Modifier.testTag("marketplace_source_error")
+                        )
+                    }
                 }
             },
             confirmButton = {
                 Button(
-                    enabled = catalogUrl.startsWith("https://") && catalogUrl.length > 10,
-                    onClick = {
-                        val url = catalogUrl.trim()
-                        showAddCatalogDialog = false
-                        vm.importCustomMarketplaceUrl(url)
-                    }
+                    enabled = isCatalogUrlValid && !state.isImportingCatalog,
+                    onClick = submitCatalogImport,
+                    modifier = Modifier.testTag("marketplace_source_import_button")
                 ) {
+                    if (state.isImportingCatalog) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(14.dp),
+                            strokeWidth = 2.dp,
+                            color = cs.onPrimary
+                        )
+                        Spacer(Modifier.width(6.dp))
+                    }
                     Text("Import")
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showAddCatalogDialog = false }) { Text("Cancel") }
+                TextButton(
+                    enabled = !state.isImportingCatalog,
+                    onClick = dismissCatalogDialog
+                ) { Text("Cancel") }
             }
         )
     }
@@ -184,6 +269,7 @@ fun MarketplaceScreen(
 private fun MarketplaceItemCard(
     item: MarketplaceItem,
     isInstalled: Boolean,
+    isBusy: Boolean = false,
     needsReview: Boolean = false,
     installLabel: String,
     installedLabel: String,
@@ -259,6 +345,7 @@ private fun MarketplaceItemCard(
                     when {
                         needsReview -> {
                             Button(
+                                enabled = !isBusy,
                                 onClick = onApproveReview,
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
                             ) {
@@ -270,18 +357,35 @@ private fun MarketplaceItemCard(
                         }
                         isInstalled -> {
                             OutlinedButton(
+                                enabled = !isBusy,
                                 onClick = onUninstall,
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
                             ) {
-                                Text(removeLabel, fontSize = 11.5.sp, color = ext.danger)
+                                if (isBusy) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(13.dp),
+                                        strokeWidth = 2.dp
+                                    )
+                                    Spacer(Modifier.width(5.dp))
+                                }
+                                Text(removeLabel, fontSize = 11.5.sp, color = if (isBusy) cs.onSurfaceVariant else ext.danger)
                             }
                         }
                         else -> {
                             Button(
+                                enabled = !isBusy,
                                 onClick = onInstall,
                                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp)
                             ) {
-                                Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(14.dp))
+                                if (isBusy) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(13.dp),
+                                        strokeWidth = 2.dp,
+                                        color = cs.onPrimary
+                                    )
+                                } else {
+                                    Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(14.dp))
+                                }
                                 Spacer(Modifier.width(4.dp))
                                 Text(installLabel, fontSize = 11.5.sp)
                             }

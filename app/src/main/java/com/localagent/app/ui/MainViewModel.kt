@@ -185,6 +185,8 @@ data class MainUiState(
     val usbOtgStatus: UsbOtgBridgeStatus = UsbOtgBridgeStatus(),
     val marketplaceItems: List<MarketplaceItem> = emptyList(),
     val installedMarketplaceIds: Set<String> = emptySet(),
+    val busyMarketplaceIds: Set<String> = emptySet(),
+    val isImportingCatalog: Boolean = false,
     // v1.4.13 Antigravity Dec 2026 Full Parity Suite
     val activeSideQuestion: SideQuestionTurn? = null,
     val availableThemes: List<com.localagent.app.core.theme.CustomThemePreset> = com.localagent.app.core.theme.CustomThemeManager.BUILT_IN_PRESETS,
@@ -213,6 +215,15 @@ private sealed class DeferredDeleteTask {
     data class Note(override val id: String, override val label: String, val noteId: String) : DeferredDeleteTask()
     data class Task(override val id: String, override val label: String, val taskId: String) : DeferredDeleteTask()
     data class RagDoc(override val id: String, override val label: String, val docId: String) : DeferredDeleteTask()
+}
+
+internal fun tryAcquireBusyMarketplaceId(current: Set<String>, itemId: String): Pair<Boolean, Set<String>> {
+    return if (itemId in current) false to current else true to (current + itemId)
+}
+
+internal fun resolveInstantMemoryBubbleText(rawUserText: String?, entry: String): String {
+    val trimmed = rawUserText?.trim().orEmpty()
+    return if (trimmed.isNotEmpty()) trimmed else "#$entry"
 }
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -789,7 +800,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     return
                 }
                 is com.localagent.app.core.skills.InstantComposerPrefix.MemoryNote -> {
-                    executeInstantMemoryPrefix(instant.entry, instant.target, instant.topic)
+                    executeInstantMemoryPrefix(
+                        entry = instant.entry,
+                        target = instant.target,
+                        topic = instant.topic,
+                        rawUserText = rawText
+                    )
                     return
                 }
                 null -> Unit
@@ -3231,50 +3247,107 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun tryAcquireMarketplaceBusy(itemId: String): Boolean {
+        var acquired = false
+        _uiState.update { state ->
+            val (ok, next) = tryAcquireBusyMarketplaceId(state.busyMarketplaceIds, itemId)
+            acquired = ok
+            if (ok) state.copy(busyMarketplaceIds = next) else state
+        }
+        return acquired
+    }
+
+    private fun releaseMarketplaceBusy(itemId: String) {
+        _uiState.update { state ->
+            state.copy(busyMarketplaceIds = state.busyMarketplaceIds - itemId)
+        }
+    }
+
     fun installMarketplaceItem(item: MarketplaceItem) {
+        if (!tryAcquireMarketplaceBusy(item.id)) return
         viewModelScope.launch {
-            val res = withContext(Dispatchers.IO) {
-                container.marketplaceRepository.installItem(item)
-            }
-            refreshMarketplaceCatalog()
-            refreshAllState()
-            if (item.kind == com.localagent.app.core.marketplace.MarketplaceItemKind.MCP_SERVER) {
-                syncMcpServers()
-            }
-            _uiState.update {
-                it.copy(statusBanner = res.getOrElse { err -> "Install failed: ${err.message}" })
+            try {
+                val res = withContext(Dispatchers.IO) {
+                    container.marketplaceRepository.installItem(item)
+                }
+                refreshMarketplaceCatalog()
+                refreshAllState()
+                if (item.kind == com.localagent.app.core.marketplace.MarketplaceItemKind.MCP_SERVER) {
+                    syncMcpServers()
+                }
+                _uiState.update {
+                    it.copy(statusBanner = res.getOrElse { err -> "Install failed: ${err.message}" })
+                }
+            } finally {
+                releaseMarketplaceBusy(item.id)
             }
         }
     }
 
     fun uninstallMarketplaceItem(item: MarketplaceItem) {
+        if (!tryAcquireMarketplaceBusy(item.id)) return
         viewModelScope.launch {
-            val res = withContext(Dispatchers.IO) {
-                container.marketplaceRepository.uninstallItem(item)
-            }
-            refreshMarketplaceCatalog()
-            refreshAllState()
-            if (item.kind == com.localagent.app.core.marketplace.MarketplaceItemKind.MCP_SERVER) {
-                syncMcpServers()
-            }
-            _uiState.update {
-                it.copy(statusBanner = res.getOrElse { err -> "Remove failed: ${err.message}" })
+            try {
+                val res = withContext(Dispatchers.IO) {
+                    container.marketplaceRepository.uninstallItem(item)
+                }
+                refreshMarketplaceCatalog()
+                refreshAllState()
+                if (item.kind == com.localagent.app.core.marketplace.MarketplaceItemKind.MCP_SERVER) {
+                    syncMcpServers()
+                }
+                _uiState.update {
+                    it.copy(statusBanner = res.getOrElse { err -> "Remove failed: ${err.message}" })
+                }
+            } finally {
+                releaseMarketplaceBusy(item.id)
             }
         }
     }
 
-    fun importCustomMarketplaceUrl(url: String) {
-        viewModelScope.launch {
-            val res = container.marketplaceRepository.importCustomMarketplaceUrl(url)
-            refreshMarketplaceCatalog()
-            _uiState.update {
-                it.copy(
-                    statusBanner = res.fold(
-                        onSuccess = { count -> "Imported $count items from custom marketplace" },
-                        onFailure = { err -> "Marketplace import failed: ${err.message}" }
-                    )
-                )
+    fun importCustomMarketplaceUrl(url: String, onComplete: (Result<Int>) -> Unit = {}) {
+        val trimmed = url.trim()
+        var acquired = false
+        _uiState.update { state ->
+            if (state.isImportingCatalog) {
+                acquired = false
+                state
+            } else {
+                acquired = true
+                state.copy(isImportingCatalog = true)
             }
+        }
+        if (!acquired) return
+        viewModelScope.launch {
+            val res = try {
+                val r = container.marketplaceRepository.importCustomMarketplaceUrl(trimmed)
+                if (r.isSuccess) {
+                    refreshMarketplaceCatalog()
+                }
+                _uiState.update {
+                    it.copy(
+                        isImportingCatalog = false,
+                        statusBanner = r.fold(
+                            onSuccess = { count -> "Imported $count items from custom marketplace" },
+                            onFailure = { err -> "Marketplace import failed: ${err.message}" }
+                        )
+                    )
+                }
+                r
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                _uiState.update { it.copy(isImportingCatalog = false) }
+                throw e
+            } catch (t: Throwable) {
+                val fail = Result.failure<Int>(t)
+                _uiState.update {
+                    it.copy(
+                        isImportingCatalog = false,
+                        statusBanner = "Marketplace import failed: ${t.message ?: "Unknown error"}"
+                    )
+                }
+                fail
+            }
+            onComplete(res)
         }
     }
 
@@ -3684,15 +3757,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun executeInstantMemoryPrefix(entry: String, target: String, topic: String) {
+    private fun executeInstantMemoryPrefix(
+        entry: String,
+        target: String,
+        topic: String,
+        rawUserText: String = "#$entry"
+    ) {
         viewModelScope.launch {
             val msg = withContext(Dispatchers.IO) {
                 com.localagent.app.core.skills.UnifiedRulesAndMemoryEngine
                     .saveAutoMemoryNote(container.workspaceDir, entry = entry, target = target, topic = topic)
                     .second
             }
+            val displayUserText = resolveInstantMemoryBubbleText(rawUserText, entry)
             _uiState.update { it.copy(statusBanner = msg) }
-            appendSyntheticExchange("#$entry", "> [!TIP]\n> $msg", badge = "Auto-Memory (#)")
+            appendSyntheticExchange(displayUserText, "> [!TIP]\n> $msg", badge = "Auto-Memory (#)")
             refreshAllState()
         }
     }
