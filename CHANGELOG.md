@@ -4,6 +4,33 @@ All notable changes to **AI Assistant Local** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and uses [Semantic Versioning](https://semver.org/).
 
+## [1.4.15] - 2026-12-30
+
+Production stabilization release (**Hard Feature Freeze**): resolves **all 6 P1 and 9 P2 bugs** from the `v1.4.14` Android 15 QA audit and adds a permanent automated Android Emulator + Maestro UI E2E harness. (Rolls up unpublished `v1.4.12`–`v1.4.14` since public release `v1.4.11`.)
+
+### Fixed (6 P1 + 9 P2)
+- **P1-01 (SQLite FTS5 fallback & zero `E SQLiteLog`):** Detected SQLite FTS backend via `PRAGMA compile_options` (`ENABLE_FTS5` / `ENABLE_FTS4` / `NONE`) without speculative failing DDL, guarded every `chat_messages_fts` / `rag_chunks_fts` access and incompatible triggers via `sqlite_master`, sanitized FTS4 prefix queries (`AND`/`OR`/`NOT`/`NEAR` & punctuation), and enforced strict zero-tolerance `E SQLiteLog` checks in CI (`LocalAgentDbHelper.kt`, `SqliteStores.kt`).
+- **P1-02 (Active GGUF deletion cleanup & fallback):** Deleting the loaded/active local GGUF model now unloads `LlamaCppBridge`, clears stale `LOCAL_GGUF` selection/LoRA/benchmark state, and falls back to the first ready cloud provider profile (excluding loopback defaults) or `MOCK` (`ModelHubRepository.kt`, `ModelsCoordinator.kt`, `MainViewModel.kt`).
+- **P1-03 (`.gguf` extension & magic-byte validation):** Validates explicit non-`.gguf` extensions pre-stream and verifies the 4-byte `GGUF` magic header (`0x47 0x47 0x55 0x46`) before copying into internal storage; cleans up partial files on error (`ModelHubRepository.kt`).
+- **P1-04 (SAF filename & quant metadata):** Resolves real filenames via `OpenableColumns.DISPLAY_NAME` (avoiding raw MediaStore numeric IDs) while preserving quantization tag parsing (`Q4_K_M`, etc.) and allowing extensionless SAF fallback IDs through magic-header verification (`ModelHubRepository.kt`).
+- **P1-05 (`600dp` portrait Split View layout):** Gates permanent side-by-side Two-Pane Split View to `isLandscape || widthDp >= 840` so `600dp` portrait falls back to Bottom Sheet/overlay without crushing the composer model pill, message actions, `/doctor` table, or Browser URL bar (`ChatScreen.kt`).
+- **P1-06 (System Back priority):** Wired `BackHandler` priority across `LocalAgentApp.kt` and `ChatScreen.kt` (**Drawer -> Chat Overlay/Artifact -> Non-Chat Tab -> Exit**) so System Back closes an open Live Browser or Auxiliary Review Pane before exiting the app.
+- **P2-01 (Marketplace double-tap guard):** Added atomic `busyMarketplaceIds` in-flight guard with disabled buttons and inline progress indicators to prevent rapid double-taps toggling `Install -> Remove` (`MainViewModel.kt`, `MarketplaceScreen.kt`).
+- **P2-02 (Custom Marketplace `+ Source` dialog):** Keeps dialog open with spinner during import, surfaces explicit inline error + snackbar on failure, and clears stale URL/error state on Cancel/reopen (`MarketplaceScreen.kt`, `MainViewModel.kt`).
+- **P2-03 (Snackbar IME occlusion):** Added `Modifier.imePadding()` to `Scaffold.snackbarHost` so failover notices, errors, and Undo snackbars stay visible above the soft keyboard (`LocalAgentApp.kt`).
+- **P2-04 (URL keyboard mode):** Set `KeyboardType.Uri`, `autoCorrectEnabled = false`, and input trimming on Browser and Custom Marketplace URL fields (`BrowserScreen.kt`, `MarketplaceScreen.kt`).
+- **P2-05 (`/cost` free-tier label):** Distinguished cloud free-tier API models (`:free`, `openrouter/free`) as `Cloud API · Free Tier` instead of mislabeling them `"100% On-Device / Free"` (`HarnessDoctor.kt`).
+- **P2-06 (`#topic:` bubble preservation):** Preserves literal `#topic:<slug> ...` text in the displayed user chat bubble for instant memory saves (`MainViewModel.kt`).
+- **P2-07 (Speed Preset context leak):** Fixed local Speed Preset card to display `performancePreset.contextLength` (`ctx 2048`) instead of leaking cloud `contextLength` (`ctx 131072`) (`InstalledModelsTab.kt`).
+- **P2-08 (Swipe-to-delete resting bleed):** Guarded `SwipeDeleteItemContainer` background and delete icon behind active `EndToStart` swipe direction and set opaque resting project row background (`SettingsScreen.kt`, `AntigravitySidebarDrawer.kt`).
+- **P2-09 (Provider count consistency):** Unified `CloudProviderCatalog.countConnectedProviders` to cleanly separate cloud API keys from `LAN / Custom` endpoints across `ProvidersHubTab.kt` and `ModelRosterSheet.kt`.
+
+### Added
+- **Automated Cloud Android Emulator + Maestro UI E2E Harness (`.github/workflows/ui-e2e.yml`, `.maestro/`):**
+  - Runs `reactivecircus/android-emulator-runner@v2` (API 35 `pixel_6`, `x86_64`, KVM, cached AVD snapshot) with **Pass 1** (standard phone density `1080x2400 @ 420 dpi`), **Pass 2** (`600dp` portrait stress check at `288 dpi`), and a **zero-tolerance Logcat Gate** (`FATAL EXCEPTION` + `STRICT_SQLITE_LOG=true`).
+  - Added permanent Maestro regression suite (`00-smoke-launch.yaml` through `04-skills-marketplace-and-cost.yaml`), deterministic Compose `testTag` / `testTagsAsResourceId` hooks, `.maestro/README.md`, and `BACKLOG_P3.md` tracking deferred P3 polish & static-only candidates.
+- **Unit Test Coverage:** Added `FtsBackendDetectionTest`, `ModelHubValidationAndDeletionTest`, `SplitPaneAndBackPolicyTest`, and `CostSummaryAndMarketplaceGuardTest` (**196/196 unit tests passing** across 31 suites; R8 Full Mode `assembleRelease` clean; `lintRelease` 0 errors).
+
 ## [1.4.14] - 2026-12-29
 
 ### Added
