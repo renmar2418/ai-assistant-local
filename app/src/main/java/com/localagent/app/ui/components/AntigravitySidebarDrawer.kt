@@ -566,7 +566,7 @@ fun AntigravitySidebarDrawer(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .clip(RoundedCornerShape(8.dp))
-                                        .background(if (isActiveProj) cs.surfaceVariant.copy(alpha = 0.55f) else Color.Transparent)
+                                        .background(if (isActiveProj) cs.surfaceVariant else cs.surface)
                                         .combinedClickable(
                                             onClick = {
                                                 expandedProjectIds[proj.id] = !isExpanded

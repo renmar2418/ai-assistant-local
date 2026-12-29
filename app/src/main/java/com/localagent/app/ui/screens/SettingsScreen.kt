@@ -1540,6 +1540,19 @@ fun SettingsScreen(
 }
 
 /**
+ * Pure guard for swipe-to-delete reveal (P2-08): only draw destructive background and trash icon
+ * while an end-to-start swipe gesture is active, never behind resting rows.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+fun shouldRenderSwipeDeleteBackground(
+    dismissDirection: SwipeToDismissBoxValue,
+    targetValue: SwipeToDismissBoxValue,
+    currentValue: SwipeToDismissBoxValue
+): Boolean = dismissDirection == SwipeToDismissBoxValue.EndToStart ||
+    targetValue == SwipeToDismissBoxValue.EndToStart ||
+    currentValue == SwipeToDismissBoxValue.EndToStart
+
+/**
  * Reusable Gmail-inspired swipe-to-delete wrapper (end-to-start swipe with red delete reveal
  * and threshold guard to prevent accidental triggers).
  */
@@ -1570,21 +1583,34 @@ fun SwipeDeleteItemContainer(
         enableDismissFromStartToEnd = false,
         enableDismissFromEndToStart = true,
         backgroundContent = {
+            val showDeleteBg = shouldRenderSwipeDeleteBackground(
+                dismissDirection = dismissState.dismissDirection,
+                targetValue = dismissState.targetValue,
+                currentValue = dismissState.currentValue
+            )
             val active = dismissState.targetValue == SwipeToDismissBoxValue.EndToStart
             Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .clip(RoundedCornerShape(StudioRadii.sm))
-                    .background(if (active) ext.danger else ext.danger.copy(alpha = 0.72f))
+                    .background(
+                        when {
+                            !showDeleteBg -> Color.Transparent
+                            active -> ext.danger
+                            else -> ext.danger.copy(alpha = 0.72f)
+                        }
+                    )
                     .padding(horizontal = 16.dp),
                 contentAlignment = Alignment.CenterEnd
             ) {
-                Icon(
-                    Icons.Default.Delete,
-                    contentDescription = "Delete",
-                    tint = Color.White,
-                    modifier = Modifier.size(18.dp)
-                )
+                if (showDeleteBg) {
+                    Icon(
+                        Icons.Default.Delete,
+                        contentDescription = "Delete",
+                        tint = Color.White,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
             }
         },
         content = { content() }

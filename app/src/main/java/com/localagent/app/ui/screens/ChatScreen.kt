@@ -38,8 +38,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.testTag
+import android.content.res.Configuration
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -66,6 +69,17 @@ import java.util.Locale
  * Refactored from a 2,053-line monolith into modular Studio components with
  * Voice Dictation, Read-Aloud TTS, Floating Scroll-to-Bottom Pill, and Full-Screen Code/Diff Reader.
  */
+/**
+ * Pure layout policy for side-by-side two-pane inspector view (P1-05).
+ * Only enabled when an overlay tool is active AND either the device is in landscape
+ * or has at least 840dp width (tablets/desktop). Portrait 600dp falls back to modal sheet.
+ */
+fun shouldShowTwoPaneInspector(
+    widthDp: Int,
+    isLandscape: Boolean,
+    hasActiveOverlay: Boolean
+): Boolean = hasActiveOverlay && (isLandscape || widthDp >= 840)
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ChatScreen(
@@ -73,7 +87,9 @@ fun ChatScreen(
     vm: MainViewModel,
     onNavigateTab: (AppTab) -> Unit = {},
     onOpenPermissionsSettings: () -> Unit = {},
-    openFileSnapshotsToken: Int = 0
+    openFileSnapshotsToken: Int = 0,
+    dismissOverlayToken: Int = 0,
+    onOverlayOpenChanged: (Boolean) -> Unit = {}
 ) {
     val cs = MaterialTheme.colorScheme
     val ext = LocalAgentColors
@@ -109,6 +125,22 @@ fun ChatScreen(
     var showMentionPaletteManual by remember { mutableStateOf(false) }
     var activeOverlayTool by remember { mutableStateOf<InChatOverlayTool?>(null) }
     var activeCodeArtifact by remember { mutableStateOf<CodeArtifactPreview?>(null) }
+
+    val isOverlayOpen = activeOverlayTool != null || activeCodeArtifact != null
+    LaunchedEffect(isOverlayOpen) {
+        onOverlayOpenChanged(isOverlayOpen)
+    }
+    LaunchedEffect(dismissOverlayToken) {
+        if (dismissOverlayToken > 0) {
+            when {
+                activeCodeArtifact != null -> activeCodeArtifact = null
+                activeOverlayTool != null -> activeOverlayTool = null
+            }
+        }
+    }
+    DisposableEffect(Unit) {
+        onDispose { onOverlayOpenChanged(false) }
+    }
 
     var expandedUserMsgId by remember { mutableStateOf<String?>(null) }
     var rewindDialogMsgId by remember { mutableStateOf<String?>(null) }
@@ -363,8 +395,14 @@ fun ChatScreen(
     }
 
     val adaptive = com.localagent.app.ui.theme.LocalAdaptiveLayout
+    val configuration = LocalConfiguration.current
+    val isLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
     var splitWeight by remember { mutableFloatStateOf(0.54f) }
-    val showTwoPaneInspector = adaptive.isExpanded && activeOverlayTool != null
+    val showTwoPaneInspector = shouldShowTwoPaneInspector(
+        widthDp = adaptive.screenWidthDp,
+        isLandscape = isLandscape,
+        hasActiveOverlay = activeOverlayTool != null
+    )
     val bgModifier = if (ext.wallpaperStart != null && ext.wallpaperEnd != null) {
         Modifier.background(androidx.compose.ui.graphics.Brush.verticalGradient(listOf(ext.wallpaperStart, ext.wallpaperEnd)))
     } else {
@@ -989,6 +1027,7 @@ fun ChatScreen(
                     .weight(1f - splitWeight)
                     .fillMaxHeight()
                     .background(cs.surface)
+                    .testTag("split_inspector_container")
             ) {
                 Row(
                     modifier = Modifier
@@ -1004,7 +1043,15 @@ fun ChatScreen(
                         color = cs.onSurface,
                         modifier = Modifier.weight(1f)
                     )
-                    IconButton(onClick = { activeOverlayTool = null }, modifier = Modifier.size(28.dp)) {
+                    IconButton(
+                        onClick = { activeOverlayTool = null },
+                        modifier = Modifier
+                            .size(28.dp)
+                            .then(
+                                if (tool == InChatOverlayTool.BROWSER) Modifier.testTag("browser_close_button")
+                                else Modifier
+                            )
+                    ) {
                         Icon(Icons.Default.Close, contentDescription = "Close inspector", modifier = Modifier.size(16.dp))
                     }
                 }
