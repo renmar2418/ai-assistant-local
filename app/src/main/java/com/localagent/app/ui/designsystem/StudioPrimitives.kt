@@ -22,6 +22,7 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -148,7 +149,8 @@ fun StudioSheetHeader(
     subtitle: String? = null,
     icon: ImageVector? = null,
     onDismiss: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    closeButtonTestTag: String? = null
 ) {
     val cs = MaterialTheme.colorScheme
     val ext = LocalAgentColors
@@ -203,6 +205,10 @@ fun StudioSheetHeader(
                 shape = CircleShape,
                 modifier = Modifier
                     .size(32.dp)
+                    .then(
+                        if (!closeButtonTestTag.isNullOrBlank()) Modifier.testTag(closeButtonTestTag)
+                        else Modifier
+                    )
                     .clickable { onDismiss() }
             ) {
                 Box(contentAlignment = Alignment.Center) {

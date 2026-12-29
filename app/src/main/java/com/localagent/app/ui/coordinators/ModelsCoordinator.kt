@@ -19,8 +19,8 @@ class ModelsCoordinator(
     suspend fun benchmarkActiveModel(maxGenTokens: Int = 24): LlamaCppBridge.LocalBenchmarkResult =
         container.modelHub.benchmarkActiveModel(maxGenTokens = maxGenTokens)
 
-    fun deleteInstalledModel(model: LocalModelInfo) {
-        if (LlamaCppBridge.loadedPath() == model.filePath) {
+    fun deleteInstalledModel(model: LocalModelInfo, forceUnload: Boolean = false) {
+        if (forceUnload || LlamaCppBridge.loadedPath() == model.filePath) {
             LlamaCppBridge.unloadModel()
         }
         container.modelHub.deleteInstalledModel(model)

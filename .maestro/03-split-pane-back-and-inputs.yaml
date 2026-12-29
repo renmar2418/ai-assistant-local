@@ -1,0 +1,33 @@
+appId: com.localagent.app
+tags:
+  - layout600dp
+---
+- launchApp:
+    clearState: true
+    permissions:
+      all: allow
+- extendedWaitUntil:
+    visible: "Ask anything..."
+    timeout: 25000
+- assertVisible: "Browser"
+- tapOn: "Browser"
+- extendedWaitUntil:
+    visible:
+      id: "browser_url_bar"
+    timeout: 15000
+- assertVisible:
+    id: "browser_url_bar"
+- assertVisible:
+    id: "overlay_sheet_container"
+- assertNotVisible:
+    id: "split_inspector_container"
+- pressKey: Back
+- extendedWaitUntil:
+    visible: "Ask anything..."
+    timeout: 10000
+- assertNotVisible:
+    id: "browser_url_bar"
+- assertNotVisible:
+    id: "overlay_sheet_container"
+- assertVisible: "What shall we work on?"
+- takeScreenshot: 03-split-pane-back-and-inputs

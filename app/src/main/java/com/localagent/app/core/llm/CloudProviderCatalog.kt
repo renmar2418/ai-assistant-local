@@ -86,6 +86,28 @@ data class ModelRoleRoutingConfig(
         planningTargetId.isNotBlank() || executionTargetId.isNotBlank() || subagentTargetId.isNotBlank()
 }
 
+data class ConnectedProviderCounts(
+    val cloudApiKeyCount: Int,
+    val customEndpointCount: Int
+) {
+    val totalReadyCount: Int get() = cloudApiKeyCount + customEndpointCount
+
+    fun badgeLabel(): String = when {
+        customEndpointCount == 0 -> "$cloudApiKeyCount Ready"
+        cloudApiKeyCount == 0 -> "$customEndpointCount LAN"
+        else -> "$cloudApiKeyCount API · $customEndpointCount LAN"
+    }
+
+    fun rosterSubtitle(selectableModelCount: Int): String {
+        val providerPart = when {
+            customEndpointCount == 0 -> "$cloudApiKeyCount connected key(s)"
+            cloudApiKeyCount == 0 -> "$customEndpointCount LAN/custom endpoint(s)"
+            else -> "$cloudApiKeyCount key(s) · $customEndpointCount LAN"
+        }
+        return "$providerPart · $selectableModelCount chatbox model(s)"
+    }
+}
+
 object CloudProviderCatalog {
     val presets: List<CloudProviderPreset> = listOf(
         CloudProviderPreset(
@@ -373,6 +395,25 @@ object CloudProviderCatalog {
         get() = listOf("gemini", "openrouter", "groq", "cerebras", "sambanova", "mistral").mapNotNull { byId(it) }
 
     fun byId(id: String): CloudProviderPreset? = presets.firstOrNull { it.id == id }
+
+    fun countConnectedProviders(profiles: List<SavedCloudProfile>): ConnectedProviderCounts {
+        var cloudKeys = 0
+        var customEndpoints = 0
+        for (p in profiles) {
+            val preset = byId(p.presetId)
+            val requiresKey = preset?.requiresApiKey ?: true
+            if (!p.isReady(requiresKey)) continue
+            if (p.presetId == "custom") {
+                customEndpoints++
+            } else {
+                cloudKeys++
+            }
+        }
+        return ConnectedProviderCounts(
+            cloudApiKeyCount = cloudKeys,
+            customEndpointCount = customEndpoints
+        )
+    }
 
     /**
      * Zero-config Paste-Key-Only provider auto-detector: identifies the cloud provider

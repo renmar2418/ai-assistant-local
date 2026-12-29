@@ -8,7 +8,11 @@ import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.testTagsAsResourceId
 import com.localagent.app.ui.MainUiState
 import com.localagent.app.ui.MainViewModel
 import com.localagent.app.ui.designsystem.StudioSheetHeader
@@ -28,7 +32,7 @@ enum class InChatOverlayTool(val label: String, val subtitle: String) {
  * Surfaces the live interactive WebView Browser, CLI Terminal, or Workspace Files & RAG
  * directly on top of Chat when tapped from an inline tool card, URL citation, or `[+]`.
  */
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalComposeUiApi::class)
 @Composable
 fun InChatToolOverlaySheet(
     tool: InChatOverlayTool,
@@ -51,6 +55,8 @@ fun InChatToolOverlaySheet(
                 .fillMaxWidth()
                 .fillMaxHeight(0.90f)
                 .navigationBarsPadding()
+                .semantics { testTagsAsResourceId = true }
+                .testTag("overlay_sheet_container")
         ) {
             StudioSheetHeader(
                 title = tool.label,
@@ -61,7 +67,8 @@ fun InChatToolOverlaySheet(
                     InChatOverlayTool.TERMINAL -> Icons.Default.Terminal
                     InChatOverlayTool.FILES -> Icons.Default.Folder
                 },
-                onDismiss = onDismiss
+                onDismiss = onDismiss,
+                closeButtonTestTag = if (tool == InChatOverlayTool.BROWSER) "browser_close_button" else null
             )
             Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                 when (tool) {

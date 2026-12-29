@@ -1,0 +1,20 @@
+appId: com.localagent.app
+tags:
+  - regression
+  - sqlite
+---
+- launchApp:
+    clearState: true
+    permissions:
+      all: allow
+- extendedWaitUntil:
+    visible: "Ask anything..."
+    timeout: 25000
+- tapOn: "Ask anything..."
+- inputText: "/doctor"
+- tapOn: "Send (long-press for execution style)"
+- hideKeyboard
+- extendedWaitUntil:
+    visible: ".*(Prompt Audit|Workspace Rules|Auto-Memory).*"
+    timeout: 15000
+- takeScreenshot: 01-chat-sqlite-clean

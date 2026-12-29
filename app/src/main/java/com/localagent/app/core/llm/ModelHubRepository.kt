@@ -4,6 +4,7 @@ import android.app.ActivityManager
 import android.content.Context
 import android.net.Uri
 import android.os.StatFs
+import android.provider.OpenableColumns
 import com.localagent.app.core.model.*
 import com.localagent.app.core.storage.ModelRegistryStore
 import kotlinx.coroutines.CancellationException
@@ -470,22 +471,53 @@ class ModelHubRepository(
         }
     }.flowOn(Dispatchers.IO)
 
+    private fun resolveDisplayName(
+        ctx: Context,
+        uri: Uri,
+        explicitDisplayName: String? = null,
+        fallbackPrefix: String
+    ): String {
+        if (!explicitDisplayName.isNullOrBlank()) return explicitDisplayName.trim()
+        val queried = runCatching {
+            ctx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0 && !cursor.isNull(idx)) cursor.getString(idx)?.trim() else null
+                } else null
+            }
+        }.getOrNull()
+        if (!queried.isNullOrBlank()) return queried
+        val fromPath = uri.lastPathSegment?.substringAfterLast('/')?.substringAfterLast(':')?.trim()
+        return fromPath?.takeIf { it.isNotBlank() } ?: "${fallbackPrefix}_${System.currentTimeMillis()}"
+    }
+
     suspend fun importLocalGguf(uri: Uri, displayName: String? = null): Result<LocalModelInfo> =
         withContext(Dispatchers.IO) {
             runCatching {
                 val ctx = context ?: error("Android Context required to import SAF URI")
-                val fileName = displayName?.takeIf { it.isNotBlank() }
-                    ?: uri.lastPathSegment?.substringAfterLast('/')?.substringAfterLast(':')
-                    ?: "imported_${System.currentTimeMillis()}.gguf"
-                val safeName = if (fileName.endsWith(".gguf", true)) fileName else "$fileName.gguf"
-                val dest = File(modelsDir, safeName.replace(Regex("[^A-Za-z0-9._-]"), "_"))
+                val fileName = resolveDisplayName(ctx, uri, displayName, fallbackPrefix = "imported")
+                if (hasExplicitNonGgufExtension(fileName)) {
+                    throw IllegalArgumentException(INVALID_GGUF_MESSAGE)
+                }
+                val withExt = if (hasGgufExtension(fileName)) fileName else "$fileName.gguf"
+                val safeName = withExt.replace(Regex("[^A-Za-z0-9._-]"), "_")
+                val dest = File(modelsDir, safeName)
                 ctx.contentResolver.openInputStream(uri)?.use { input ->
-                    FileOutputStream(dest).use { output -> input.copyTo(output, bufferSize = 64 * 1024) }
+                    val header = readAndValidateGgufHeader(input).getOrThrow()
+                    try {
+                        FileOutputStream(dest).use { output ->
+                            output.write(header)
+                            input.copyTo(output, bufferSize = 64 * 1024)
+                        }
+                    } catch (t: Throwable) {
+                        if (dest.exists()) dest.delete()
+                        throw t
+                    }
                 } ?: error("Could not open selected file")
 
                 val info = LocalModelInfo(
                     id = "local-${UUID.randomUUID().toString().take(8)}",
-                    name = safeName.removeSuffix(".gguf"),
+                    name = stripGgufExtension(safeName),
                     filePath = dest.absolutePath,
                     sizeBytes = dest.length(),
                     quant = inferQuant(safeName),
@@ -497,17 +529,29 @@ class ModelHubRepository(
             }
         }
 
-    suspend fun importLocalLora(uri: Uri): Result<File> =
+    suspend fun importLocalLora(uri: Uri, displayName: String? = null): Result<File> =
         withContext(Dispatchers.IO) {
             runCatching {
                 val ctx = context ?: error("Android Context required to import LoRA adapter")
+                val rawName = resolveDisplayName(ctx, uri, displayName, fallbackPrefix = "lora")
+                if (hasExplicitNonGgufExtension(rawName)) {
+                    throw IllegalArgumentException(INVALID_GGUF_MESSAGE)
+                }
                 val lorasDir = File(modelsDir.parentFile ?: modelsDir, "loras").apply { mkdirs() }
-                val rawName = uri.lastPathSegment?.substringAfterLast('/')?.substringAfterLast(':')
-                    ?: "lora_${System.currentTimeMillis()}.gguf"
-                val safeName = if (rawName.endsWith(".gguf", true)) rawName else "$rawName.gguf"
-                val dest = File(lorasDir, safeName.replace(Regex("[^A-Za-z0-9._-]"), "_"))
+                val withExt = if (hasGgufExtension(rawName)) rawName else "$rawName.gguf"
+                val safeName = withExt.replace(Regex("[^A-Za-z0-9._-]"), "_")
+                val dest = File(lorasDir, safeName)
                 ctx.contentResolver.openInputStream(uri)?.use { input ->
-                    FileOutputStream(dest).use { output -> input.copyTo(output, bufferSize = 64 * 1024) }
+                    val header = readAndValidateGgufHeader(input).getOrThrow()
+                    try {
+                        FileOutputStream(dest).use { output ->
+                            output.write(header)
+                            input.copyTo(output, bufferSize = 64 * 1024)
+                        }
+                    } catch (t: Throwable) {
+                        if (dest.exists()) dest.delete()
+                        throw t
+                    }
                 } ?: error("Could not open selected LoRA file")
                 dest
             }
@@ -535,15 +579,113 @@ class ModelHubRepository(
         return null
     }
 
-    private fun inferQuant(fileName: String): String {
-        val match = Regex("(Q[2-8]_[A-Z0-9_]+|IQ[1-4]_[A-Z0-9_]+|F16|BF16)", RegexOption.IGNORE_CASE).find(fileName)
-        return match?.value?.uppercase() ?: "GGUF"
-    }
-
     companion object {
         private val SPLIT_GGUF_REGEX = Regex("-\\d{5}-of-\\d{5}(?=\\.gguf$|$)", RegexOption.IGNORE_CASE)
+        private val GGUF_EXT_REGEX = Regex("(?i)\\.gguf$")
+        private val GGUF_MAGIC_BYTES = byteArrayOf(0x47, 0x47, 0x55, 0x46) // "GGUF"
+        const val INVALID_GGUF_MESSAGE = "Invalid model file: expected a .gguf file with a valid GGUF header"
 
         fun isSplitGgufShard(fileName: String): Boolean =
             SPLIT_GGUF_REGEX.containsMatchIn(fileName.substringAfterLast('/'))
+
+        fun hasGgufExtension(fileName: String): Boolean =
+            fileName.trim().endsWith(".gguf", ignoreCase = true)
+
+        /**
+         * Returns true only when [fileName] carries an explicit non-`.gguf` file extension
+         * (e.g., `.apk`, `.txt`, `.bin`). Extensionless opaque SAF fallback IDs (e.g., `21511`)
+         * return false so valid GGUF files are still verified by their 4-byte magic header.
+         */
+        fun hasExplicitNonGgufExtension(fileName: String): Boolean {
+            val trimmed = fileName.trim().substringAfterLast('/')
+            if (trimmed.isEmpty()) return false
+            val dotIdx = trimmed.lastIndexOf('.')
+            if (dotIdx <= 0 || dotIdx == trimmed.lastIndex) return false
+            return !trimmed.endsWith(".gguf", ignoreCase = true)
+        }
+
+        fun hasGgufMagicHeader(bytes: ByteArray): Boolean =
+            bytes.size >= 4 &&
+                bytes[0] == GGUF_MAGIC_BYTES[0] &&
+                bytes[1] == GGUF_MAGIC_BYTES[1] &&
+                bytes[2] == GGUF_MAGIC_BYTES[2] &&
+                bytes[3] == GGUF_MAGIC_BYTES[3]
+
+        fun stripGgufExtension(fileName: String): String =
+            fileName.replace(GGUF_EXT_REGEX, "")
+
+        fun inferQuant(fileName: String): String {
+            val match = Regex("(Q[2-8]_[A-Z0-9_]+|IQ[1-4]_[A-Z0-9_]+|F16|BF16)", RegexOption.IGNORE_CASE).find(fileName)
+            return match?.value?.uppercase() ?: "GGUF"
+        }
+
+        /**
+         * Reads up to 4 header bytes from [input] and verifies the GGUF magic header.
+         * Returns the header bytes on success so callers can write them before copying the remainder.
+         */
+        fun readAndValidateGgufHeader(input: java.io.InputStream): Result<ByteArray> {
+            val header = ByteArray(4)
+            var totalRead = 0
+            while (totalRead < 4) {
+                val n = input.read(header, totalRead, 4 - totalRead)
+                if (n == -1) break
+                totalRead += n
+            }
+            if (totalRead < 4 || !hasGgufMagicHeader(header)) {
+                return Result.failure(IllegalArgumentException(INVALID_GGUF_MESSAGE))
+            }
+            return Result.success(header)
+        }
+
+        /**
+         * Computes the replacement [LlmConfig] when deleting [deletedModel], or returns null
+         * when the current config does not reference the deleted model.
+         */
+        fun resolveConfigAfterModelDeletion(
+            currentConfig: LlmConfig,
+            deletedModel: LocalModelInfo,
+            loadedGgufPath: String,
+            availableCloudProfiles: List<SavedCloudProfile>
+        ): LlmConfig? {
+            if (currentConfig.providerType != ModelProviderType.LOCAL_GGUF) return null
+            val wasLoaded = loadedGgufPath.isNotBlank() && loadedGgufPath == deletedModel.filePath
+            val matchesActiveLocalName = loadedGgufPath.isBlank() &&
+                currentConfig.modelName.equals(deletedModel.name, ignoreCase = true)
+            if (!wasLoaded && !matchesActiveLocalName) return null
+
+            val readyProfiles = availableCloudProfiles.filter { prof ->
+                val preset = CloudProviderCatalog.byId(prof.presetId)
+                prof.isReady(preset?.requiresApiKey ?: true)
+            }
+            val fallbackProfile = readyProfiles.firstOrNull { it.presetId != "custom" }
+                ?: readyProfiles.firstOrNull {
+                    it.presetId == "custom" &&
+                        !it.baseUrl.contains("127.0.0.1") &&
+                        !it.baseUrl.contains("localhost", ignoreCase = true) &&
+                        !it.baseUrl.contains("10.0.2.2")
+                }
+
+            return if (fallbackProfile != null) {
+                currentConfig.copy(
+                    providerType = ModelProviderType.OPENAI_COMPATIBLE,
+                    baseUrl = OpenAiCompatibleClient.normalizeBaseUrl(fallbackProfile.baseUrl),
+                    apiKey = fallbackProfile.apiKey.trim(),
+                    modelName = fallbackProfile.modelName.trim(),
+                    contextLength = fallbackProfile.contextLength.coerceAtLeast(8192),
+                    maxTokens = fallbackProfile.maxTokens.coerceAtLeast(1024),
+                    activeCloudPresetId = fallbackProfile.presetId,
+                    activeCloudProfileId = fallbackProfile.effectiveId()
+                )
+            } else {
+                currentConfig.copy(
+                    providerType = ModelProviderType.MOCK,
+                    modelName = "mock-offline-agent",
+                    contextLength = currentConfig.performancePreset.contextLength,
+                    maxTokens = currentConfig.performancePreset.maxTokens,
+                    activeCloudPresetId = "",
+                    activeCloudProfileId = ""
+                )
+            }
+        }
     }
 }

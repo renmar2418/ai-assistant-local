@@ -73,19 +73,25 @@ data class SessionCostSummary(
     val estimatedCostUsd: Double,
     val cacheSavingsUsd: Double,
     val isLocalFree: Boolean,
-    val modelLabel: String
+    val modelLabel: String,
+    val isCloudFreeTier: Boolean = false
 ) {
     fun toMarkdown(): String = buildString {
+        val modelTierLabel = when {
+            isCloudFreeTier -> "Cloud API · Free Tier"
+            isLocalFree -> "100% On-Device / Free"
+            else -> "Cloud API"
+        }
         appendLine("### `/cost` — Session Token, Prompt-Cache & Cost Summary")
         appendLine()
-        appendLine("- **Active Model:** `$modelLabel` (${if (isLocalFree) "100% On-Device / Free" else "Cloud API"})")
+        appendLine("- **Active Model:** `$modelLabel` ($modelTierLabel)")
         appendLine("- **Assistant Turns:** $turnCount")
         appendLine("- **Input Tokens:** $inputTokens (Cached Read: **$cachedReadTokens** · Cache Write: **$cacheWriteTokens** · Hit Rate: **${String.format(Locale.US, "%.1f", cacheHitPercent)}%**)")
         appendLine("- **Output Tokens:** $outputTokens")
-        if (isLocalFree) {
-            appendLine("- **Estimated Cost:** `\$0.0000` (local inference)")
-        } else {
-            appendLine("- **Estimated Session Cost:** `\$${String.format(Locale.US, "%.4f", estimatedCostUsd)}` (Saved `\$${String.format(Locale.US, "%.4f", cacheSavingsUsd)}` via prompt caching)")
+        when {
+            isCloudFreeTier -> appendLine("- **Estimated Cost:** `\$0.0000` (cloud free tier)")
+            isLocalFree -> appendLine("- **Estimated Cost:** `\$0.0000` (local inference)")
+            else -> appendLine("- **Estimated Session Cost:** `\$${String.format(Locale.US, "%.4f", estimatedCostUsd)}` (Saved `\$${String.format(Locale.US, "%.4f", cacheSavingsUsd)}` via prompt caching)")
         }
     }.trimEnd()
 }
@@ -258,9 +264,12 @@ object HarnessDoctor {
         messages: List<ChatMessage>,
         config: LlmConfig
     ): SessionCostSummary {
-        val isLocal = config.providerType != ModelProviderType.OPENAI_COMPATIBLE ||
+        val isOnDeviceLocal = config.providerType != ModelProviderType.OPENAI_COMPATIBLE
+        val isCloudFreeTier = config.providerType == ModelProviderType.OPENAI_COMPATIBLE && (
             config.modelName.contains(":free", ignoreCase = true) ||
-            config.modelName.equals("openrouter/free", ignoreCase = true)
+                config.modelName.equals("openrouter/free", ignoreCase = true)
+            )
+        val isFree = isOnDeviceLocal || isCloudFreeTier
 
         val assistantTurns = messages.filter { it.role == ChatRole.ASSISTANT }
         var inTokens = 0
@@ -291,7 +300,7 @@ object HarnessDoctor {
 
         val (inPerMillion, outPerMillion) = estimateRatesPerMillionUsd(config.modelName)
         val uncachedInput = (inTokens - cachedRead - cacheWrite).coerceAtLeast(0)
-        val costUsd = if (isLocal) {
+        val costUsd = if (isFree) {
             0.0
         } else {
             (uncachedInput / 1_000_000.0) * inPerMillion +
@@ -299,7 +308,7 @@ object HarnessDoctor {
                 (cachedRead / 1_000_000.0) * (inPerMillion * 0.10) +
                 (outTokens / 1_000_000.0) * outPerMillion
         }
-        val savingsUsd = if (isLocal || cachedRead <= 0) {
+        val savingsUsd = if (isFree || cachedRead <= 0) {
             0.0
         } else {
             (cachedRead / 1_000_000.0) * (inPerMillion * 0.90)
@@ -314,8 +323,9 @@ object HarnessDoctor {
             cacheHitPercent = hitPct,
             estimatedCostUsd = costUsd,
             cacheSavingsUsd = savingsUsd,
-            isLocalFree = isLocal,
-            modelLabel = config.modelName.ifBlank { config.providerType.label }
+            isLocalFree = isFree,
+            modelLabel = config.modelName.ifBlank { config.providerType.label },
+            isCloudFreeTier = isCloudFreeTier
         )
     }
 

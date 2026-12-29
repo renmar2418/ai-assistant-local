@@ -1,0 +1,14 @@
+appId: com.localagent.app
+tags:
+  - smoke
+  - layout600dp
+---
+- launchApp:
+    clearState: true
+    permissions:
+      all: allow
+- extendedWaitUntil:
+    visible: "Ask anything..."
+    timeout: 25000
+- assertVisible: "What shall we work on?"
+- takeScreenshot: 00-smoke-launch

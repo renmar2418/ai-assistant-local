@@ -17,6 +17,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
@@ -53,15 +54,21 @@ fun LazyListScope.providersHubTabContent(
             CloudProviderCatalog.detectFromApiKey(quickApiKey)
                 ?: quickOverridePresetId?.let { CloudProviderCatalog.byId(it) }
         }
-        val readyCount = state.cloudProfiles.count { p ->
-            val pr = CloudProviderCatalog.byId(p.presetId)
-            p.isReady(pr?.requiresApiKey ?: true)
+        val providerCounts = remember(state.cloudProfiles) {
+            CloudProviderCatalog.countConnectedProviders(state.cloudProfiles)
         }
 
         StudioCard {
             StudioSectionHeader(
                 title = "Quick Connect (API Key Only)",
-                trailing = { StudioBadge(label = "$readyCount Ready", color = ext.success, leadingDot = true) }
+                trailing = {
+                    StudioBadge(
+                        label = providerCounts.badgeLabel(),
+                        color = ext.success,
+                        leadingDot = true,
+                        modifier = Modifier.testTag("providers_ready_badge")
+                    )
+                }
             )
             Text(
                 "No Base URL or Model ID needed — paste any free key and tap Connect.",

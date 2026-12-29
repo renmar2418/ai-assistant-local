@@ -8,6 +8,72 @@ import com.localagent.app.core.model.AgentGraphState
 import com.localagent.app.core.model.ChatRole
 import java.io.File
 
+enum class FtsBackend {
+    FTS5,
+    FTS4,
+    NONE
+}
+
+internal fun resolveFtsBackend(compileOptions: Set<String>): FtsBackend {
+    val normalized = compileOptions
+        .map { it.trim().uppercase().removePrefix("SQLITE_") }
+        .toSet()
+    return when {
+        "ENABLE_FTS5" in normalized -> FtsBackend.FTS5
+        "ENABLE_FTS4" in normalized -> FtsBackend.FTS4
+        else -> FtsBackend.NONE
+    }
+}
+
+internal fun ftsCreateTableSql(tableName: String, keyColumn: String, backend: FtsBackend): String? = when (backend) {
+    FtsBackend.FTS5 -> "CREATE VIRTUAL TABLE IF NOT EXISTS $tableName USING fts5($keyColumn UNINDEXED, content)"
+    FtsBackend.FTS4 -> "CREATE VIRTUAL TABLE IF NOT EXISTS $tableName USING fts4($keyColumn, content, notindexed=$keyColumn)"
+    FtsBackend.NONE -> null
+}
+
+private val FTS4_UNSAFE_CHARS_REGEX = Regex("[^A-Za-z0-9_]+")
+private val FTS_OPERATOR_KEYWORDS = setOf("AND", "OR", "NOT", "NEAR")
+
+internal fun buildFtsMatchQuery(terms: List<String>, backend: FtsBackend): String? {
+    if (backend == FtsBackend.NONE || terms.isEmpty()) return null
+    return when (backend) {
+        FtsBackend.FTS5 -> {
+            val cleaned = terms
+                .map { it.replace("\"", "").replace("*", "").trim() }
+                .filter { it.isNotEmpty() }
+            if (cleaned.isEmpty()) null else cleaned.joinToString(" OR ") { "\"$it\"*" }
+        }
+        FtsBackend.FTS4 -> {
+            val cleaned = terms
+                .map { it.replace(FTS4_UNSAFE_CHARS_REGEX, "").trim() }
+                .filter { it.isNotEmpty() && it.uppercase() !in FTS_OPERATOR_KEYWORDS }
+            if (cleaned.isEmpty()) null else cleaned.joinToString(" OR ") { "$it*" }
+        }
+        FtsBackend.NONE -> null
+    }
+}
+
+internal fun resolveTableFtsBackend(tableSql: String?): FtsBackend {
+    if (tableSql.isNullOrBlank()) return FtsBackend.NONE
+    return when {
+        FTS5_MODULE_REGEX.containsMatchIn(tableSql) -> FtsBackend.FTS5
+        FTS4_MODULE_REGEX.containsMatchIn(tableSql) -> FtsBackend.FTS4
+        else -> FtsBackend.NONE
+    }
+}
+
+internal fun resolveEffectiveTableFtsBackend(compileBackend: FtsBackend, tableSql: String?): FtsBackend {
+    if (compileBackend == FtsBackend.NONE) return FtsBackend.NONE
+    val tableBackend = resolveTableFtsBackend(tableSql)
+    return when {
+        tableBackend == FtsBackend.FTS5 && compileBackend != FtsBackend.FTS5 -> FtsBackend.NONE
+        else -> tableBackend
+    }
+}
+
+private val FTS5_MODULE_REGEX = Regex("""\bUSING\s+fts5\b""", RegexOption.IGNORE_CASE)
+private val FTS4_MODULE_REGEX = Regex("""\bUSING\s+fts4\b""", RegexOption.IGNORE_CASE)
+
 class LocalAgentDbHelper(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, DB_VERSION) {
 
     private val appContext: Context = context.applicationContext ?: context
@@ -18,6 +84,9 @@ class LocalAgentDbHelper(context: Context) : SQLiteOpenHelper(context, DB_NAME, 
 
     @Volatile
     private var lastPrunedAtMs: Long = 0L
+
+    @Volatile
+    private var cachedFtsBackend: FtsBackend? = null
 
     override fun onConfigure(db: SQLiteDatabase) {
         super.onConfigure(db)
@@ -85,21 +154,7 @@ class LocalAgentDbHelper(context: Context) : SQLiteOpenHelper(context, DB_NAME, 
         )
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_rag_chunks_doc ON rag_chunks(doc_id)")
 
-        try {
-            db.execSQL("CREATE VIRTUAL TABLE IF NOT EXISTS rag_chunks_fts USING fts5(chunk_id UNINDEXED, content)")
-            db.execSQL("CREATE VIRTUAL TABLE IF NOT EXISTS chat_messages_fts USING fts5(thread_id UNINDEXED, content)")
-            db.execSQL(
-                """
-                CREATE TRIGGER IF NOT EXISTS trg_rag_chunks_after_delete
-                AFTER DELETE ON rag_chunks
-                BEGIN
-                    DELETE FROM rag_chunks_fts WHERE chunk_id = OLD.chunk_id;
-                END
-                """.trimIndent()
-            )
-        } catch (_: Throwable) {
-            // Fallback handled gracefully when FTS5 is unavailable on older builds
-        }
+        ensureFtsSchema(db)
 
         db.execSQL(
             """
@@ -195,14 +250,16 @@ class LocalAgentDbHelper(context: Context) : SQLiteOpenHelper(context, DB_NAME, 
             }
             if (oldVersion < 3) {
                 backfillThreadSummaries(db)
-                runCatching {
-                    db.execSQL("DELETE FROM rag_chunks_fts WHERE chunk_id NOT IN (SELECT chunk_id FROM rag_chunks)")
+                if (getTableFtsBackend(db, TABLE_RAG_CHUNKS_FTS) != FtsBackend.NONE) {
+                    runCatching {
+                        db.execSQL("DELETE FROM rag_chunks_fts WHERE chunk_id NOT IN (SELECT chunk_id FROM rag_chunks)")
+                    }
                 }
             }
             if (oldVersion < 4) {
                 runCatching { db.execSQL("ALTER TABLE rag_documents ADD COLUMN collection TEXT NOT NULL DEFAULT 'default'") }
                 runCatching { db.execSQL("ALTER TABLE rag_chunks ADD COLUMN embedding_blob BLOB") }
-                runCatching { db.execSQL("CREATE VIRTUAL TABLE IF NOT EXISTS chat_messages_fts USING fts5(thread_id UNINDEXED, content)") }
+                // FTS tables (chat_messages_fts / rag_chunks_fts) are ensured cleanly via onCreate -> ensureFtsSchema(db).
             }
             db.setTransactionSuccessful()
         } finally {
@@ -361,8 +418,10 @@ class LocalAgentDbHelper(context: Context) : SQLiteOpenHelper(context, DB_NAME, 
             db.execSQL(
                 "DELETE FROM thread_summaries WHERE thread_id NOT IN (SELECT DISTINCT thread_id FROM checkpoints)"
             )
-            runCatching {
-                db.execSQL("DELETE FROM rag_chunks_fts WHERE chunk_id NOT IN (SELECT chunk_id FROM rag_chunks)")
+            if (getTableFtsBackend(db, TABLE_RAG_CHUNKS_FTS) != FtsBackend.NONE) {
+                runCatching {
+                    db.execSQL("DELETE FROM rag_chunks_fts WHERE chunk_id NOT IN (SELECT chunk_id FROM rag_chunks)")
+                }
             }
             db.setTransactionSuccessful()
         } finally {
@@ -380,6 +439,80 @@ class LocalAgentDbHelper(context: Context) : SQLiteOpenHelper(context, DB_NAME, 
         return getStorageHealthStats()
     }
 
+    private fun readCompileOptions(db: SQLiteDatabase): Set<String> {
+        val options = HashSet<String>()
+        runCatching {
+            db.rawQuery("PRAGMA compile_options", null).use { c ->
+                while (c.moveToNext()) {
+                    val opt = c.getString(0)
+                    if (!opt.isNullOrBlank()) options.add(opt)
+                }
+            }
+        }
+        return options
+    }
+
+    fun getFtsBackend(db: SQLiteDatabase = readableDatabase): FtsBackend {
+        cachedFtsBackend?.let { return it }
+        val detected = resolveFtsBackend(readCompileOptions(db))
+        cachedFtsBackend = detected
+        return detected
+    }
+
+    fun hasTable(tableName: String): Boolean = hasTable(readableDatabase, tableName)
+
+    internal fun hasTable(db: SQLiteDatabase, tableName: String): Boolean =
+        runCatching {
+            db.rawQuery(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1",
+                arrayOf(tableName)
+            ).use { c -> c.moveToFirst() }
+        }.getOrDefault(false)
+
+    internal fun getTableFtsBackend(db: SQLiteDatabase, tableName: String): FtsBackend {
+        val compileBackend = getFtsBackend(db)
+        if (compileBackend == FtsBackend.NONE) return FtsBackend.NONE
+        val tableSql = runCatching {
+            db.rawQuery(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1",
+                arrayOf(tableName)
+            ).use { c -> if (c.moveToFirst()) c.getString(0) else null }
+        }.getOrNull()
+        return resolveEffectiveTableFtsBackend(compileBackend, tableSql)
+    }
+
+    private fun ensureFtsSchema(db: SQLiteDatabase) {
+        val backend = getFtsBackend(db)
+        if (backend == FtsBackend.NONE) {
+            runCatching { db.execSQL("DROP TRIGGER IF EXISTS trg_rag_chunks_after_delete") }
+            return
+        }
+
+        val ragSql = ftsCreateTableSql(TABLE_RAG_CHUNKS_FTS, "chunk_id", backend)
+        if (ragSql != null && !hasTable(db, TABLE_RAG_CHUNKS_FTS)) {
+            runCatching { db.execSQL(ragSql) }
+        }
+        val chatSql = ftsCreateTableSql(TABLE_CHAT_MESSAGES_FTS, "thread_id", backend)
+        if (chatSql != null && !hasTable(db, TABLE_CHAT_MESSAGES_FTS)) {
+            runCatching { db.execSQL(chatSql) }
+        }
+        if (getTableFtsBackend(db, TABLE_RAG_CHUNKS_FTS) != FtsBackend.NONE) {
+            runCatching {
+                db.execSQL(
+                    """
+                    CREATE TRIGGER IF NOT EXISTS trg_rag_chunks_after_delete
+                    AFTER DELETE ON rag_chunks
+                    BEGIN
+                        DELETE FROM rag_chunks_fts WHERE chunk_id = OLD.chunk_id;
+                    END
+                    """.trimIndent()
+                )
+            }
+        } else {
+            runCatching { db.execSQL("DROP TRIGGER IF EXISTS trg_rag_chunks_after_delete") }
+        }
+    }
+
     private fun queryCount(db: SQLiteDatabase, sql: String): Int =
         runCatching {
             db.rawQuery(sql, null).use { c -> if (c.moveToFirst()) c.getInt(0) else 0 }
@@ -388,6 +521,8 @@ class LocalAgentDbHelper(context: Context) : SQLiteOpenHelper(context, DB_NAME, 
     companion object {
         const val DB_NAME = "local_agent.db"
         const val DB_VERSION = 4
+        const val TABLE_RAG_CHUNKS_FTS = "rag_chunks_fts"
+        const val TABLE_CHAT_MESSAGES_FTS = "chat_messages_fts"
         private const val MAX_SAFE_MIGRATION_BLOB_BYTES = 1_500_000L
 
         @Volatile

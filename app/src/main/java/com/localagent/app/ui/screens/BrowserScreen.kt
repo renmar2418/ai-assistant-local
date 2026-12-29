@@ -18,8 +18,10 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -92,15 +94,21 @@ fun BrowserScreen(
             OutlinedTextField(
                 value = urlBar,
                 onValueChange = { urlBar = it },
-                modifier = Modifier.weight(1f),
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("browser_url_bar"),
                 singleLine = true,
                 textStyle = LocalTextStyle.current.copy(fontSize = 12.sp, color = cs.onSurface),
                 shape = RoundedCornerShape(StudioRadii.md),
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
-                keyboardActions = KeyboardActions(onGo = { vm.openBrowserUrl(urlBar) })
+                keyboardOptions = KeyboardOptions(
+                    keyboardType = KeyboardType.Uri,
+                    autoCorrectEnabled = false,
+                    imeAction = ImeAction.Go
+                ),
+                keyboardActions = KeyboardActions(onGo = { vm.openBrowserUrl(urlBar.trim()) })
             )
             FilledIconButton(
-                onClick = { vm.openBrowserUrl(urlBar) },
+                onClick = { vm.openBrowserUrl(urlBar.trim()) },
                 modifier = Modifier.size(40.dp),
                 colors = IconButtonDefaults.filledIconButtonColors(containerColor = cs.primary, contentColor = cs.onPrimary)
             ) {
