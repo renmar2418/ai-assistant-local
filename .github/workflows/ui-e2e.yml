@@ -67,6 +67,86 @@ jobs:
             ~/.android/adb*
           key: avd-api-35-x86_64-default-v1
 
+      - name: Prepare Maestro E2E runner script
+        run: |
+          cat <<'EOF' > "$RUNNER_TEMP/run-maestro-ci.sh"
+          #!/usr/bin/env bash
+          set -euo pipefail
+          export PATH="$HOME/.maestro/bin:$PATH"
+
+          mkdir -p maestro-artifacts/phone maestro-artifacts/600dp
+
+          cleanup() {
+            adb shell wm density reset >/dev/null 2>&1 || true
+            adb logcat -d '*:E' > logcat-errors.txt 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          echo "=== Installing Debug APK ==="
+          adb install -r -g app/build/outputs/apk/debug/app-debug.apk
+          adb logcat -c
+
+          echo "=== Pass 1: Standard Phone Density ==="
+          maestro test .maestro/ \
+            --format junit \
+            --output maestro-report-phone.xml \
+            --debug-output maestro-artifacts/phone
+
+          echo "=== Pass 2: 600dp Portrait Stress Check (density 288) ==="
+          adb shell wm density 288
+          sleep 2
+          maestro test .maestro/ \
+            --include-tags layout600dp \
+            --format junit \
+            --output maestro-report-600dp.xml \
+            --debug-output maestro-artifacts/600dp
+          adb shell wm density reset
+
+          echo "=== Zero-Tolerance Logcat Gate ==="
+          adb logcat -d '*:E' > logcat-errors.txt
+          APP_PID="$(adb shell pidof com.localagent.app 2>/dev/null | tr -d '\r' | awk '{print $1}' || true)"
+
+          FATAL_HIT=0
+          if awk '
+            /FATAL EXCEPTION/ { in_block=1; lines=0; next }
+            in_block {
+              if ($0 ~ /Process:[[:space:]]*com\.localagent\.app/) {
+                found=1
+              }
+              if (++lines >= 4) { in_block=0; lines=0 }
+            }
+            END { exit(found ? 0 : 1) }
+          ' logcat-errors.txt; then
+            echo "::error::Detected FATAL EXCEPTION in com.localagent.app!"
+            FATAL_HIT=1
+          fi
+
+          if grep -qE "AndroidRuntime.*com\.localagent\.app" logcat-errors.txt; then
+            echo "::error::Detected AndroidRuntime error involving com.localagent.app!"
+            FATAL_HIT=1
+          fi
+
+          SQLITE_ERRORS="$(grep -cE 'E[[:space:]]+SQLiteLog' logcat-errors.txt || true)"
+          echo "Detected SQLiteLog error count: ${SQLITE_ERRORS} (STRICT_SQLITE_LOG=${STRICT_SQLITE_LOG:-false}, app_pid=${APP_PID:-none})"
+          if [ "${SQLITE_ERRORS}" -gt 0 ]; then
+            if [ "${STRICT_SQLITE_LOG:-false}" = "true" ]; then
+              echo "::error::Zero-tolerance SQLiteLog gate failed with ${SQLITE_ERRORS} E SQLiteLog error(s)."
+              grep -nE 'E[[:space:]]+SQLiteLog' logcat-errors.txt || true
+              exit 1
+            else
+              echo "::warning::Phase 1 baseline saw ${SQLITE_ERRORS} E SQLiteLog error(s) (expected until P1-01 fix enables STRICT_SQLITE_LOG=true)."
+            fi
+          fi
+
+          if [ "${FATAL_HIT}" -ne 0 ]; then
+            cat logcat-errors.txt
+            exit 1
+          fi
+
+          echo "=== All Maestro passes and Logcat gates passed ==="
+          EOF
+          chmod +x "$RUNNER_TEMP/run-maestro-ci.sh"
+
       - name: Run Maestro E2E on Android Emulator (API 35)
         uses: reactivecircus/android-emulator-runner@v2
         with:
@@ -75,81 +155,7 @@ jobs:
           target: default
           disable-animations: true
           emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
-          script: |
-            set -euo pipefail
-            export PATH="$HOME/.maestro/bin:$PATH"
-
-            mkdir -p maestro-artifacts/phone maestro-artifacts/600dp
-
-            cleanup() {
-              adb shell wm density reset >/dev/null 2>&1 || true
-              adb logcat -d '*:E' > logcat-errors.txt 2>&1 || true
-            }
-            trap cleanup EXIT
-
-            echo "=== Installing Debug APK ==="
-            adb install -r -g app/build/outputs/apk/debug/app-debug.apk
-            adb logcat -c
-
-            echo "=== Pass 1: Standard Phone Density ==="
-            maestro test .maestro/ \
-              --format junit \
-              --output maestro-report-phone.xml \
-              --debug-output maestro-artifacts/phone
-
-            echo "=== Pass 2: 600dp Portrait Stress Check (density 288) ==="
-            adb shell wm density 288
-            sleep 2
-            maestro test .maestro/ \
-              --include-tags layout600dp \
-              --format junit \
-              --output maestro-report-600dp.xml \
-              --debug-output maestro-artifacts/600dp
-            adb shell wm density reset
-
-            echo "=== Zero-Tolerance Logcat Gate ==="
-            adb logcat -d '*:E' > logcat-errors.txt
-            APP_PID="$(adb shell pidof com.localagent.app 2>/dev/null | tr -d '\r' | awk '{print $1}' || true)"
-
-            FATAL_HIT=0
-            if awk '
-              /FATAL EXCEPTION/ { in_block=1; buf=$0; next }
-              in_block {
-                buf = buf "\n" $0
-                if ($0 ~ /Process:[[:space:]]*com\.localagent\.app/) {
-                  found=1
-                }
-                if (++lines >= 4) { in_block=0; lines=0 }
-              }
-              END { exit(found ? 0 : 1) }
-            ' logcat-errors.txt; then
-              echo "::error::Detected FATAL EXCEPTION in com.localagent.app!"
-              FATAL_HIT=1
-            fi
-
-            if grep -qE "AndroidRuntime.*com\.localagent\.app" logcat-errors.txt; then
-              echo "::error::Detected AndroidRuntime error involving com.localagent.app!"
-              FATAL_HIT=1
-            fi
-
-            SQLITE_ERRORS="$(grep -cE 'E[[:space:]]+SQLiteLog' logcat-errors.txt || true)"
-            echo "Detected SQLiteLog error count: ${SQLITE_ERRORS} (STRICT_SQLITE_LOG=${STRICT_SQLITE_LOG}, app_pid=${APP_PID:-none})"
-            if [ "${SQLITE_ERRORS}" -gt 0 ]; then
-              if [ "${STRICT_SQLITE_LOG}" = "true" ]; then
-                echo "::error::Zero-tolerance SQLiteLog gate failed with ${SQLITE_ERRORS} E SQLiteLog error(s)."
-                grep -nE 'E[[:space:]]+SQLiteLog' logcat-errors.txt || true
-                exit 1
-              else
-                echo "::warning::Phase 1 baseline saw ${SQLITE_ERRORS} E SQLiteLog error(s) (expected until P1-01 fix enables STRICT_SQLITE_LOG=true)."
-              fi
-            fi
-
-            if [ "${FATAL_HIT}" -ne 0 ]; then
-              cat logcat-errors.txt
-              exit 1
-            fi
-
-            echo "=== All Maestro passes and Logcat gates passed ==="
+          script: bash "$RUNNER_TEMP/run-maestro-ci.sh"
 
       - name: Upload Maestro reports, screenshots & logcat errors
         if: always()
