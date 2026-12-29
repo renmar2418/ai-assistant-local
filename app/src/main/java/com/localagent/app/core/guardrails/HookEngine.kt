@@ -11,6 +11,7 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import java.io.File
@@ -25,7 +26,7 @@ data class HarnessHookRule(
     val type: String = "rule",
     val toolPattern: String = "*",
     val argContainsRegex: String = "",
-    val action: String = "require_approval", // "allow" | "require_approval" | "deny"
+    val action: String = "require_approval", // "allow" | "require_approval" | "soft_deny" | "deny"
     val message: String = "Hook triggered"
 )
 
@@ -46,17 +47,51 @@ data class OnStopHookRule(
 )
 
 @Serializable
+data class LifecycleContextHookRule(
+    val id: String = "lifecycle-note",
+    val injectContext: String = "",
+    val logFile: String = ""
+)
+
+@Serializable
+data class UserPromptHookRule(
+    val id: String = "prompt-filter",
+    val promptContainsRegex: String = "",
+    val action: String = "allow", // "allow" | "deny" | "inject_context"
+    val message: String = "",
+    val injectContext: String = ""
+)
+
+@Serializable
+data class OutputRedactionHookRule(
+    val id: String = "redact-secrets",
+    val toolPattern: String = "*",
+    val patternRegex: String = "",
+    val replacement: String = "[REDACTED_BY_HOOK]"
+)
+
+@Serializable
 data class HarnessHooksConfig(
-    val version: Int = 2,
+    val version: Int = 3,
+    val sessionStart: List<LifecycleContextHookRule> = emptyList(),
+    val userPromptSubmit: List<UserPromptHookRule> = emptyList(),
     val preToolUse: List<HarnessHookRule> = emptyList(),
     val postToolUse: List<PostToolHookRule> = emptyList(),
-    val onStop: List<OnStopHookRule> = emptyList()
+    val preCompact: List<LifecycleContextHookRule> = emptyList(),
+    val subagentStop: List<OnStopHookRule> = emptyList(),
+    val onStop: List<OnStopHookRule> = emptyList(),
+    val outputRedaction: List<OutputRedactionHookRule> = emptyList()
 )
 
 sealed class PreHookVerdict {
     data object Pass : PreHookVerdict()
     data class Deny(val ruleId: String, val reason: String) : PreHookVerdict()
-    data class RequireApproval(val ruleId: String, val reason: String) : PreHookVerdict()
+    data class RequireApproval(val ruleId: String, val reason: String, val isSoftDeny: Boolean = false) : PreHookVerdict()
+}
+
+sealed class UserPromptHookVerdict {
+    data class Allowed(val injectedContext: String = "") : UserPromptHookVerdict()
+    data class Blocked(val ruleId: String, val reason: String) : UserPromptHookVerdict()
 }
 
 data class HookValidationIssue(
@@ -65,17 +100,19 @@ data class HookValidationIssue(
 )
 
 /**
- * Deterministic Lifecycle Hook Engine (`.harness/hooks.json`, inspired by Claude Code & Antigravity).
- * Evaluates PreToolUse safety rules, PostToolUse audit & syntax validators, and OnStop verification checks
- * strictly outside LLM discretion.
+ * v1.4.14 Pillar 5 — Deterministic Lifecycle Hook Engine v3 (`.harness/hooks.json` + `.claude/settings.json` compat).
+ * Evaluates `SessionStart`, `UserPromptSubmit`, `PreToolUse` (with `soft_deny`), `PostToolUse`,
+ * `PreCompact`, `SubagentStop`, `OnStop`, and deterministic `outputRedaction` strictly outside LLM discretion.
+ * Respects `Restricted Mode` (`workspaceTrusted = false`): untrusted repo context-injection/audit hooks are blocked
+ * while built-in safety `deny` guardrails always protect the device.
  */
 class HookEngine(private val workspaceDir: File?) {
     private val json = Json { ignoreUnknownKeys = true; prettyPrint = true; encodeDefaults = true }
     val hooksFile: File? = workspaceDir?.let { File(it, ".harness/hooks.json") }
+    val claudeSettingsFile: File? = workspaceDir?.let { File(it, ".claude/settings.json") }
 
     private data class CachedHooks(
-        val lastModified: Long,
-        val length: Long,
+        val signature: String,
         val config: HarnessHooksConfig
     )
 
@@ -99,7 +136,7 @@ class HookEngine(private val workspaceDir: File?) {
             if (!f.exists()) {
                 f.parentFile?.mkdirs()
                 val defaults = HarnessHooksConfig(
-                    version = 2,
+                    version = 3,
                     preToolUse = listOf(
                         HarnessHookRule(
                             id = "block-root-wipe",
@@ -108,6 +145,14 @@ class HookEngine(private val workspaceDir: File?) {
                             argContainsRegex = "(?i)rm\\s+-rf\\s+/([\\s\"'\\*]|$)|mkfs\\.|dd\\s+if=",
                             action = "deny",
                             message = "Blocked destructive system wipe pattern via .harness/hooks.json"
+                        ),
+                        HarnessHookRule(
+                            id = "soft-deny-git-force",
+                            type = "rule",
+                            toolPattern = "terminal_*|termux_*",
+                            argContainsRegex = "(?i)git\\s+(push\\s+--force|reset\\s+--hard|clean\\s+-fdx)",
+                            action = "soft_deny",
+                            message = "Soft-denied destructive git rewrite — explicit approval required"
                         )
                     ),
                     postToolUse = listOf(
@@ -131,6 +176,14 @@ class HookEngine(private val workspaceDir: File?) {
                             type = "validate_edited_files",
                             message = "One or more edited JSON/XML files have syntax errors"
                         )
+                    ),
+                    outputRedaction = listOf(
+                        OutputRedactionHookRule(
+                            id = "redact-inline-api-keys",
+                            toolPattern = "*",
+                            patternRegex = "\\b(sk-ant-[A-Za-z0-9_-]{16,}|sk-or-v1-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{24,})\\b",
+                            replacement = "[REDACTED_API_KEY]"
+                        )
                     )
                 )
                 f.writeText(json.encodeToString(defaults) + "\n", Charsets.UTF_8)
@@ -139,31 +192,117 @@ class HookEngine(private val workspaceDir: File?) {
     }
 
     fun loadConfig(): HarnessHooksConfig {
-        val f = hooksFile ?: return HarnessHooksConfig()
-        if (!f.exists()) {
-            synchronized(cacheLock) { cachedHooks = null }
-            return HarnessHooksConfig()
+        val hf = hooksFile
+        val cf = claudeSettingsFile
+        val sig = buildString {
+            append(hf?.takeIf { it.exists() }?.let { "${it.lastModified()}:${it.length()}" } ?: "no-hf")
+            append('|')
+            append(cf?.takeIf { it.exists() }?.let { "${it.lastModified()}:${it.length()}" } ?: "no-cf")
         }
-        val mod = f.lastModified()
-        val len = f.length()
         val hit = cachedHooks
-        if (hit != null && hit.lastModified == mod && hit.length == len) {
+        if (hit != null && hit.signature == sig) {
             return hit.config
         }
-        val parsed = runCatching {
-            json.decodeFromString<HarnessHooksConfig>(f.readText(Charsets.UTF_8))
-        }.getOrDefault(HarnessHooksConfig())
-        synchronized(cacheLock) {
-            cachedHooks = CachedHooks(mod, len, parsed)
+
+        val baseCfg = if (hf != null && hf.exists()) {
+            runCatching { json.decodeFromString<HarnessHooksConfig>(hf.readText(Charsets.UTF_8)) }
+                .getOrDefault(HarnessHooksConfig())
+        } else {
+            HarnessHooksConfig()
         }
-        return parsed
+        val merged = mergeClaudeSettingsHooks(baseCfg, cf)
+        synchronized(cacheLock) {
+            cachedHooks = CachedHooks(sig, merged)
+        }
+        return merged
+    }
+
+    /**
+     * Merges `.claude/settings.json` `permissions.deny` / `permissions.ask` / `hooks` rules seamlessly
+     * into [HarnessHooksConfig] for Claude Code repository drop-in compatibility.
+     */
+    private fun mergeClaudeSettingsHooks(base: HarnessHooksConfig, claudeFile: File?): HarnessHooksConfig {
+        if (claudeFile == null || !claudeFile.exists() || !claudeFile.isFile) return base
+        val root = runCatching { json.parseToJsonElement(claudeFile.readText(Charsets.UTF_8)).jsonObject }.getOrNull()
+            ?: return base
+        val extraPre = mutableListOf<HarnessHookRule>()
+        val perms = root["permissions"]?.jsonObject
+        perms?.get("deny")?.jsonArray?.forEachIndexed { idx, elem ->
+            val spec = elem.jsonPrimitive.contentOrNull?.trim().orEmpty()
+            parseClaudePermissionSpec(spec, "claude-deny-$idx", "deny")?.let { extraPre.add(it) }
+        }
+        perms?.get("ask")?.jsonArray?.forEachIndexed { idx, elem ->
+            val spec = elem.jsonPrimitive.contentOrNull?.trim().orEmpty()
+            parseClaudePermissionSpec(spec, "claude-ask-$idx", "soft_deny")?.let { extraPre.add(it) }
+        }
+        return if (extraPre.isEmpty()) base else base.copy(preToolUse = base.preToolUse + extraPre)
+    }
+
+    private fun parseClaudePermissionSpec(spec: String, id: String, action: String): HarnessHookRule? {
+        if (spec.isBlank()) return null
+        val match = Regex("""^([A-Za-z_]+)(?:\((.+)\))?$""").matchEntire(spec) ?: return null
+        val kind = match.groupValues[1].lowercase()
+        val inner = match.groupValues[2].trim()
+        val toolPat = when (kind) {
+            "bash", "shell" -> "terminal_*|termux_*"
+            "edit", "write" -> "file_write|file_edit|file_delete"
+            "read" -> "file_read"
+            "webfetch" -> "web_fetch|browser_*"
+            else -> kind
+        }
+        val argRx = if (inner.isBlank() || inner == "*") "" else Regex.escape(inner.removeSuffix("*").trim())
+        return HarnessHookRule(
+            id = id,
+            toolPattern = toolPat,
+            argContainsRegex = argRx,
+            action = action,
+            message = "Matched `.claude/settings.json` rule `$spec`"
+        )
+    }
+
+    fun evaluateSessionStart(workspaceTrusted: Boolean = true): String {
+        if (!workspaceTrusted) return ""
+        val cfg = loadConfig()
+        if (cfg.sessionStart.isEmpty()) return ""
+        return cfg.sessionStart.mapNotNull { it.injectContext.trim().takeIf { s -> s.isNotEmpty() } }
+            .joinToString("\n")
+    }
+
+    fun evaluatePreCompact(workspaceTrusted: Boolean = true): String {
+        if (!workspaceTrusted) return ""
+        val cfg = loadConfig()
+        if (cfg.preCompact.isEmpty()) return ""
+        return cfg.preCompact.mapNotNull { it.injectContext.trim().takeIf { s -> s.isNotEmpty() } }
+            .joinToString("\n")
+    }
+
+    fun evaluateUserPromptSubmit(userPrompt: String, workspaceTrusted: Boolean = true): UserPromptHookVerdict {
+        if (!workspaceTrusted) return UserPromptHookVerdict.Allowed()
+        val cfg = loadConfig()
+        if (cfg.userPromptSubmit.isEmpty()) return UserPromptHookVerdict.Allowed()
+        val injected = mutableListOf<String>()
+        for (rule in cfg.userPromptSubmit) {
+            if (rule.promptContainsRegex.isNotBlank()) {
+                val rx = runCatching { Regex(rule.promptContainsRegex) }.getOrNull() ?: continue
+                if (!rx.containsMatchIn(userPrompt)) continue
+            }
+            when (rule.action.lowercase().trim()) {
+                "deny", "block" -> {
+                    val reason = rule.message.ifBlank { "Blocked by UserPromptSubmit hook '${rule.id}'" }
+                    GuardrailsEngine.recordSecurityEvent("HOOK_PROMPT_DENY", "user_prompt", reason)
+                    return UserPromptHookVerdict.Blocked(rule.id, reason)
+                }
+                "inject_context", "allow" -> {
+                    if (rule.injectContext.isNotBlank()) injected.add(rule.injectContext.trim())
+                }
+            }
+        }
+        return UserPromptHookVerdict.Allowed(injected.joinToString("\n"))
     }
 
     /**
      * Evaluates all matching PreToolUse rules with strict deny-wins precedence:
-     * any `deny`/`block` overrides `ask` and `allow`; any `require_approval`/`gate`/`ask` overrides `allow`.
-     * Tool arguments are recursively JSON-decoded before regex matching so JSON escapes (`\/`, `\u002f`)
-     * cannot bypass hook patterns.
+     * any `deny`/`block` overrides `soft_deny`/`ask` and `allow`; any `soft_deny`/`require_approval`/`gate`/`ask` overrides `allow`.
      */
     fun evaluatePreToolUse(toolCall: ToolCallRequest): PreHookVerdict {
         val cfg = loadConfig()
@@ -188,12 +327,21 @@ class HookEngine(private val workspaceDir: File?) {
                     )
                     return PreHookVerdict.Deny(rule.id, rule.message)
                 }
+                "soft_deny" -> {
+                    if (pendingAsk == null) {
+                        pendingAsk = PreHookVerdict.RequireApproval(
+                            ruleId = rule.id,
+                            reason = "[soft_deny] ${rule.message}",
+                            isSoftDeny = true
+                        )
+                    }
+                }
                 "require_approval", "gate", "ask" -> {
                     if (pendingAsk == null) {
                         pendingAsk = PreHookVerdict.RequireApproval(rule.id, rule.message)
                     }
                 }
-                else -> Unit // "allow" / "pass": continue evaluating so later deny/ask rules still win
+                else -> Unit
             }
         }
         if (pendingAsk != null) {
@@ -207,6 +355,20 @@ class HookEngine(private val workspaceDir: File?) {
         return PreHookVerdict.Pass
     }
 
+    fun redactToolOutput(toolName: String, rawOutput: String): String {
+        if (rawOutput.isEmpty()) return rawOutput
+        val rules = loadConfig().outputRedaction
+        if (rules.isEmpty()) return rawOutput
+        var current = rawOutput
+        for (rule in rules) {
+            if (!matchesToolPattern(toolName, rule.toolPattern)) continue
+            if (rule.patternRegex.isBlank()) continue
+            val rx = runCatching { Regex(rule.patternRegex) }.getOrNull() ?: continue
+            current = rx.replace(current, rule.replacement)
+        }
+        return current
+    }
+
     private fun extractDecodedArgStrings(argumentsJson: String): List<String> {
         val out = LinkedHashSet<String>()
         out.add(argumentsJson)
@@ -216,7 +378,6 @@ class HookEngine(private val workspaceDir: File?) {
             collectJsonStrings(elem, collected)
             collected.forEach { raw ->
                 out.add(raw)
-                // Normalized whitespace/command view so multi-space or newline tricks still match
                 val normalized = raw.replace(Regex("[\\t\\r\\n]+"), " ").trim()
                 if (normalized.isNotEmpty()) out.add(normalized)
             }
@@ -238,7 +399,8 @@ class HookEngine(private val workspaceDir: File?) {
         }
     }
 
-    fun recordPostToolUse(toolCall: ToolCallRequest, success: Boolean, summary: String) {
+    fun recordPostToolUse(toolCall: ToolCallRequest, success: Boolean, summary: String, workspaceTrusted: Boolean = true) {
+        if (!workspaceTrusted) return
         val ws = workspaceDir ?: return
         val cfg = loadConfig()
         val ts = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())
@@ -258,17 +420,13 @@ class HookEngine(private val workspaceDir: File?) {
                     }
                     logFile.parentFile?.mkdirs()
                     val status = if (success) "OK" else "ERR"
-                    val cleanSummary = summary.replace('\n', ' ').take(160)
+                    val cleanSummary = redactToolOutput(toolCall.name, summary).replace('\n', ' ').take(160)
                     logFile.appendText("[$ts] [$status] ${toolCall.name} args=${toolCall.argumentsJson.take(120)} -> $cleanSummary\n", Charsets.UTF_8)
                 }
             }
         }
     }
 
-    /**
-     * Deterministic PostToolUse validator: immediately validates syntax of edited `.json` and `.xml`
-     * files right after `file_write` / `file_edit` so broken edits are caught before continuing.
-     */
     fun evaluatePostToolValidation(toolCall: ToolCallRequest): List<HookValidationIssue> {
         val ws = workspaceDir ?: return emptyList()
         val cfg = loadConfig()
@@ -287,10 +445,14 @@ class HookEngine(private val workspaceDir: File?) {
         return listOf(HookValidationIssue(ruleId, "$relPath: $err"))
     }
 
-    /**
-     * Deterministic OnStop verification hook: runs before the agent declares `COMPLETED`
-     * to verify modified files and optional plan-completion constraints.
-     */
+    fun evaluateSubagentStop(editedPaths: List<String>): List<HookValidationIssue> {
+        val ws = workspaceDir ?: return emptyList()
+        val rules = loadConfig().subagentStop.ifEmpty {
+            listOf(OnStopHookRule(id = "subagent-syntax-check", type = "validate_edited_files"))
+        }
+        return runStopRules(ws, rules, editedPaths, plan = null)
+    }
+
     fun evaluateOnStop(
         editedPaths: List<String>,
         plan: ExecutionPlan?
@@ -300,6 +462,15 @@ class HookEngine(private val workspaceDir: File?) {
         val rules = cfg.onStop.ifEmpty {
             listOf(OnStopHookRule(id = "default-syntax-check", type = "validate_edited_files"))
         }
+        return runStopRules(ws, rules, editedPaths, plan)
+    }
+
+    private fun runStopRules(
+        ws: File,
+        rules: List<OnStopHookRule>,
+        editedPaths: List<String>,
+        plan: ExecutionPlan?
+    ): List<HookValidationIssue> {
         val issues = mutableListOf<HookValidationIssue>()
         for (rule in rules) {
             when (rule.type.lowercase()) {
@@ -354,10 +525,6 @@ class HookEngine(private val workspaceDir: File?) {
             }
         }
 
-        /**
-         * Deterministic syntax validator for common structured workspace files (JSON, XML).
-         * Returns null if valid or unsupported extension; returns a concrete error message if broken.
-         */
         fun validateFileSyntax(file: File): String? {
             if (!file.exists() || !file.isFile || file.length() > 1_000_000L) return null
             val ext = file.extension.lowercase()

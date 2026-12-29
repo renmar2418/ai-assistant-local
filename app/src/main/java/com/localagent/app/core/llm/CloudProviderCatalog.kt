@@ -79,7 +79,8 @@ data class SelectableModelTarget(
 data class ModelRoleRoutingConfig(
     val planningTargetId: String = "",
     val executionTargetId: String = "",
-    val subagentTargetId: String = ""
+    val subagentTargetId: String = "",
+    val orchestratorEnabled: Boolean = false
 ) {
     fun hasAnyCustomBinding(): Boolean =
         planningTargetId.isNotBlank() || executionTargetId.isNotBlank() || subagentTargetId.isNotBlank()
@@ -97,15 +98,20 @@ object CloudProviderCatalog {
             suggestedModels = listOf(
                 "gemini-2.5-flash",
                 "gemini-2.5-pro",
+                "gemini-3.1-flash-lite",
+                "gemini-3.1-pro-preview",
+                "gemini-4-neon",
+                "gemini-4-carbon",
+                "gemini-4-hydrogen",
                 "gemini-2.5-flash-lite",
                 "gemini-2.0-flash"
             ),
-            fallbackModels = listOf("gemini-2.5-flash-lite", "gemini-2.0-flash"),
+            fallbackModels = listOf("gemini-3.1-flash-lite", "gemini-2.5-flash-lite", "gemini-2.0-flash"),
             keySignupUrl = "https://aistudio.google.com/apikey",
             requiresApiKey = true,
             defaultContextLength = 65536,
             defaultMaxTokens = 4096,
-            notes = "Free API key (starts with AIza). Fast reasoning, huge context & top-tier tool calling."
+            notes = "Free API key (starts with AIza). Fast reasoning, thinking effort (Low/Med/High/Extra) & top-tier tool calling."
         ),
         CloudProviderPreset(
             id = "openrouter",
@@ -252,20 +258,23 @@ object CloudProviderCatalog {
             id = "anthropic",
             displayName = "Anthropic (Claude API)",
             shortName = "Claude",
-            badge = "OpenAI-Compat",
+            badge = "Native Messages + Cache",
             baseUrl = "https://api.anthropic.com/v1",
-            defaultModel = "claude-sonnet-4-20250514",
+            defaultModel = "claude-sonnet-4-6",
             suggestedModels = listOf(
+                "claude-sonnet-4-6",
+                "claude-opus-4-6",
+                "claude-haiku-4-5-20251001",
+                "claude-sonnet-4-5-20250929",
                 "claude-sonnet-4-20250514",
-                "claude-3-5-haiku-latest",
                 "claude-opus-4-20250514"
             ),
-            fallbackModels = listOf("claude-3-5-haiku-latest"),
+            fallbackModels = listOf("claude-haiku-4-5-20251001", "claude-sonnet-4-20250514"),
             keySignupUrl = "https://console.anthropic.com/settings/keys",
             requiresApiKey = true,
-            defaultContextLength = 65536,
-            defaultMaxTokens = 4096,
-            notes = "Direct Claude Developer API key (starts with sk-ant-) via Anthropic's OpenAI-compatible layer."
+            defaultContextLength = 200000,
+            defaultMaxTokens = 8192,
+            notes = "Native Anthropic /v1/messages with ephemeral prompt caching (cache_control), extended thinking, and PDF/document citations."
         ),
         CloudProviderPreset(
             id = "deepseek",

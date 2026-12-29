@@ -79,6 +79,13 @@ data class MediaAttachment(
 )
 
 @Serializable
+data class DocumentCitation(
+    val title: String = "",
+    val citedText: String = "",
+    val pageOrLocation: String = ""
+)
+
+@Serializable
 data class ChatMessage(
     val id: String,
     val role: ChatRole,
@@ -100,7 +107,12 @@ data class ChatMessage(
     val attachedChips: List<String> = emptyList(),
     val attachments: List<MediaAttachment> = emptyList(),
     val modelVariants: List<ModelComparisonVariant> = emptyList(),
-    val selectedVariantIndex: Int = 0
+    val selectedVariantIndex: Int = 0,
+    val promptTokens: Int = 0,
+    val completionTokens: Int = 0,
+    val cachedTokens: Int = 0,
+    val cacheWriteTokens: Int = 0,
+    val citations: List<DocumentCitation> = emptyList()
 )
 
 @Serializable
@@ -152,10 +164,52 @@ data class ApprovalDecision(
 )
 
 @Serializable
+data class PendingQuestionItem(
+    val question: String,
+    val options: List<String> = emptyList(),
+    val isMultiSelect: Boolean = false
+)
+
+@Serializable
 data class PendingUserQuestion(
     val questionId: String,
     val question: String,
-    val options: List<String> = emptyList()
+    val options: List<String> = emptyList(),
+    val isMultiSelect: Boolean = false,
+    val allowCustomAnswer: Boolean = true,
+    val questions: List<PendingQuestionItem> = emptyList()
+) {
+    fun effectiveItems(): List<PendingQuestionItem> =
+        questions.ifEmpty {
+            listOf(PendingQuestionItem(question = question, options = options, isMultiSelect = isMultiSelect))
+        }
+}
+
+@Serializable
+data class AgentArtifactRecord(
+    val id: String,
+    val threadId: String,
+    val fileName: String,
+    val relativePath: String,
+    val title: String,
+    val summary: String,
+    val userFacing: Boolean = true,
+    val requestFeedback: Boolean = false,
+    val feedbackResolved: Boolean = false,
+    val updatedAtMs: Long = System.currentTimeMillis()
+)
+
+@Serializable
+data class SubagentWorktreeRecord(
+    val worktreeId: String,
+    val subagentName: String,
+    val childThreadId: String,
+    val mode: String = "branch", // "inherit" | "branch" | "share"
+    val relativeDir: String = "",
+    val modifiedFiles: List<String> = emptyList(),
+    val status: String = "ACTIVE", // "ACTIVE" | "READY_TO_MERGE" | "MERGED" | "DISCARDED"
+    val summary: String = "",
+    val updatedAtMs: Long = System.currentTimeMillis()
 )
 
 /**
@@ -171,7 +225,8 @@ data class FileRollbackSnapshot(
     val turnUserMessageId: String = "",
     val timestampMs: Long = System.currentTimeMillis(),
     val snapshotFilePath: String? = null,
-    val skippedReason: String? = null
+    val skippedReason: String? = null,
+    val preForkReadOnly: Boolean = false
 )
 
 @Serializable
@@ -181,7 +236,10 @@ data class ThreadMetadata(
     val pinned: Boolean = false,
     val archived: Boolean = false,
     val projectId: String? = null,
-    val createdAtMs: Long = 0L
+    val createdAtMs: Long = 0L,
+    val forkedFromThreadId: String? = null,
+    val forkPointMessageId: String? = null,
+    val unread: Boolean = false
 )
 
 @Serializable
@@ -191,7 +249,42 @@ data class ProjectFolder(
     val rootPath: String,
     val isSaf: Boolean = false,
     val createdAtMs: Long = System.currentTimeMillis(),
-    val updatedAtMs: Long = System.currentTimeMillis()
+    val updatedAtMs: Long = System.currentTimeMillis(),
+    val trusted: Boolean? = null
+)
+
+@Serializable
+data class SideQuestionTurn(
+    val id: String,
+    val question: String,
+    val answer: String = "",
+    val isLoading: Boolean = false,
+    val error: String? = null,
+    val modelLabel: String = "",
+    val timestampMs: Long = System.currentTimeMillis()
+)
+
+@Serializable
+data class SwarmBoardMessage(
+    val id: String,
+    val sender: String,
+    val role: String,
+    val modelLabel: String = "",
+    val content: String,
+    val status: String = "DONE",
+    val timestampMs: Long = System.currentTimeMillis()
+)
+
+@Serializable
+data class PairedWorkstation(
+    val id: String,
+    val name: String,
+    val baseUrl: String,
+    val mcpEndpointUrl: String = "",
+    val modelName: String = "",
+    val requireBiometric: Boolean = true,
+    val lastSeenMs: Long = 0L,
+    val status: String = "OFFLINE"
 )
 
 @Serializable
@@ -305,6 +398,12 @@ data class AgentGraphState(
     val pendingTeamSession: PendingTeamSession? = null,
     val activeLoadedSkills: List<String> = emptyList(),
     val lastRuntimeInfo: ModelRuntimeInfo? = null,
+    val forkedFromThreadId: String? = null,
+    val forkPointMessageId: String? = null,
+    val swarmBoard: List<SwarmBoardMessage> = emptyList(),
+    val activeFocus: String = "",
+    val artifacts: List<AgentArtifactRecord> = emptyList(),
+    val worktrees: List<SubagentWorktreeRecord> = emptyList(),
     val updatedAtMs: Long = System.currentTimeMillis()
 )
 
@@ -333,6 +432,15 @@ sealed class GraphStreamEvent {
 
     @Serializable
     data class QuestionAsked(val question: PendingUserQuestion) : GraphStreamEvent()
+
+    @Serializable
+    data class FocusUpdated(val focus: String) : GraphStreamEvent()
+
+    @Serializable
+    data class ArtifactSaved(val artifact: AgentArtifactRecord) : GraphStreamEvent()
+
+    @Serializable
+    data class WorktreeUpdated(val worktree: SubagentWorktreeRecord) : GraphStreamEvent()
 
     @Serializable
     data class ToolStarted(val request: ToolCallRequest) : GraphStreamEvent()

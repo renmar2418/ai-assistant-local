@@ -28,6 +28,7 @@ data class MultiSkillResolution(
     val isPlanMode: Boolean,
     val isGrillMe: Boolean,
     val isCompactAction: Boolean,
+    val runtimeActionCommand: String? = null,
     val allowedTools: Set<String> = emptySet(),
     val readOnly: Boolean = false,
     val preferredModel: String = ""
@@ -96,7 +97,7 @@ class SkillEngine(private val workspaceDir: File) {
                 }
             }
 
-        // Built-in runtime action: /compact
+        // Built-in runtime actions (Antigravity Dec 2026 parity)
         byCommand["compact"] = HarnessSkill(
             command = "compact",
             title = "Compact Context",
@@ -105,8 +106,116 @@ class SkillEngine(private val workspaceDir: File) {
             instructions = "",
             isRuntimeAction = true
         )
+        byCommand["btw"] = HarnessSkill(
+            command = "btw",
+            title = "Side Question (/btw)",
+            description = "Ask an ephemeral side question without polluting conversation history",
+            filePath = "(built-in runtime)",
+            instructions = "",
+            isRuntimeAction = true
+        )
+        byCommand["fork"] = HarnessSkill(
+            command = "fork",
+            title = "Fork Conversation (/fork)",
+            description = "Branch this conversation into a new thread with pre-fork file rollback protection",
+            filePath = "(built-in runtime)",
+            instructions = "",
+            isRuntimeAction = true
+        )
+        byCommand["effort"] = HarnessSkill(
+            command = "effort",
+            title = "Thinking Effort (/effort)",
+            description = "Set reasoning effort: /effort auto | low | medium | high | extra",
+            filePath = "(built-in runtime)",
+            instructions = "",
+            isRuntimeAction = true
+        )
+        byCommand["theme"] = HarnessSkill(
+            command = "theme",
+            title = "Custom Themes (/theme)",
+            description = "Switch or create custom color & wallpaper theme presets in .harness/themes/",
+            filePath = "(built-in runtime)",
+            instructions = "",
+            isRuntimeAction = true
+        )
+        byCommand["swarm"] = HarnessSkill(
+            command = "swarm",
+            title = "Swarm Board (/swarm)",
+            description = "Run parallel multi-agent workers collaborating on a shared message board",
+            filePath = "(built-in runtime)",
+            instructions = "",
+            isRuntimeAction = true
+        )
+        byCommand["init"] = HarnessSkill(
+            command = "init",
+            title = "Initialize Blueprint (/init)",
+            description = "Scan project stack and draft/diff CLAUDE.md & AGENTS.md safely",
+            filePath = "(built-in runtime)",
+            instructions = "",
+            isRuntimeAction = true
+        )
+        byCommand["clear"] = HarnessSkill(
+            command = "clear",
+            title = "Clear Session (/clear)",
+            description = "Reset active conversation messages while preserving saved memory & files",
+            filePath = "(built-in runtime)",
+            instructions = "",
+            isRuntimeAction = true
+        )
+        byCommand["output-style"] = HarnessSkill(
+            command = "output-style",
+            title = "Output Style (/output-style)",
+            description = "Switch Claude output style: default | explanatory | learning | concise | proactive",
+            filePath = "(built-in runtime)",
+            instructions = "",
+            isRuntimeAction = true
+        )
+        byCommand["doctor"] = HarnessSkill(
+            command = "doctor",
+            title = "Harness Doctor (/doctor)",
+            description = "Run prompt-audit & skill-doctor across CLAUDE.md, rules, skills, hooks & MCPs",
+            filePath = "(built-in runtime)",
+            instructions = "",
+            isRuntimeAction = true
+        )
+        byCommand["cost"] = HarnessSkill(
+            command = "cost",
+            title = "Session Cost & Cache (/cost)",
+            description = "Inspect prompt-cache hit rates, input/output tokens & estimated USD session cost",
+            filePath = "(built-in runtime)",
+            instructions = "",
+            isRuntimeAction = true
+        )
+        byCommand["usage"] = HarnessSkill(
+            command = "usage",
+            title = "Usage & Quota Summary (/usage)",
+            description = "Alias for /cost — view token, prompt-cache & provider health metrics",
+            filePath = "(built-in runtime)",
+            instructions = "",
+            isRuntimeAction = true
+        )
+        byCommand["memory"] = HarnessSkill(
+            command = "memory",
+            title = "Auto-Memory (/memory)",
+            description = "Inspect or save cross-worktree Auto-Memory (.harness/memory.md & topic files)",
+            filePath = "(built-in runtime)",
+            instructions = "",
+            isRuntimeAction = true
+        )
+        byCommand["schedule"] = HarnessSkill(
+            command = "schedule",
+            title = "Schedule Timer or Cron (/schedule)",
+            description = "Schedule a one-shot timer or recurring background task under sandboxed guardrails",
+            filePath = "(built-in runtime)",
+            instructions = "",
+            isRuntimeAction = true
+        )
 
-        val order = listOf("grill-me", "plan", "research", "customize", "review", "compact")
+        val order = listOf(
+            "grill-me", "plan", "init", "boost", "goal", "learn", "doctor", "cost", "output-style",
+            "memory", "schedule", "btw", "fork", "effort", "theme", "swarm", "research", "customize",
+            "review", "compact", "clear", "usage"
+        )
         val sorted = byCommand.values.sortedWith(
             compareBy<HarnessSkill>(
                 { val idx = order.indexOf(it.command); if (idx >= 0) idx else 100 },
@@ -205,7 +314,8 @@ class SkillEngine(private val workspaceDir: File) {
         if (matched.isEmpty()) return null
 
         val skillsList = matched.values.toList()
-        val isCompact = skillsList.size == 1 && skillsList.first().command == "compact"
+        val runtimeAction = skillsList.firstOrNull { it.isRuntimeAction }
+        val isCompact = runtimeAction?.command == "compact" && skillsList.size == 1
         val nonRuntime = skillsList.filterNot { it.isRuntimeAction }
 
         var cleaned = trimmed
@@ -220,7 +330,7 @@ class SkillEngine(private val workspaceDir: File) {
             .joinToString(" ")
         val displayPrompt = listOf(displayPrefix, trimmed).filter { it.isNotBlank() }.joinToString(" ").trim()
 
-        if (isCompact) {
+        if (runtimeAction != null && nonRuntime.isEmpty()) {
             return MultiSkillResolution(
                 skills = skillsList,
                 effectivePrompt = displayPrompt,
@@ -228,7 +338,8 @@ class SkillEngine(private val workspaceDir: File) {
                 displayPrompt = displayPrompt,
                 isPlanMode = false,
                 isGrillMe = false,
-                isCompactAction = true
+                isCompactAction = isCompact,
+                runtimeActionCommand = runtimeAction.command
             )
         }
 
@@ -345,7 +456,7 @@ class SkillEngine(private val workspaceDir: File) {
     }
 
     companion object {
-        private val SLASH_TOKEN_REGEX = Regex("(?:^|\\s)/([a-zA-Z][a-zA-Z0-9_-]{1,30})(?=\\s|$)")
+        private val SLASH_TOKEN_REGEX = Regex("(?:^|\\s)/([a-zA-Z][a-zA-Z0-9_:-]{1,48})(?=\\s|$)")
 
         private val DEFAULT_AGENTS_MD = """
             # Workspace Agent Instructions (AGENTS.md)
@@ -366,7 +477,7 @@ class SkillEngine(private val workspaceDir: File) {
                 You are running the `/grill-me` skill (Antigravity / Claude style alignment interview).
                 Rules:
                 1. First, inspect any relevant workspace files or run 1 quick `web_search` if the answer can be verified directly — do NOT ask questions you can already answer from tools.
-                2. Interview the user ONE question at a time using the `ask_user` tool to walk down the design/planning tree (goal -> constraints -> architecture/approach -> edge cases -> deliverable).
+                2. Interview the user ONE question at a time using `ask_user` / `ask_question` (set `is_multi_select=true` whenever multiple choices can be combined) to walk down the design/planning tree (goal -> constraints -> architecture/approach -> edge cases -> deliverable).
                 3. Every `ask_user` call MUST provide 2–4 concise options with your recommended answer FIRST prefixed with `(Recommended)`.
                 4. Keep asking one crisp question per turn until all key decisions are resolved.
                 5. Once aligned, call `update_plan` with a clear step-by-step checklist and confirm before executing major changes.
@@ -415,6 +526,37 @@ class SkillEngine(private val workspaceDir: File) {
                 1. Inspect the targeted workspace files using `file_list`, `file_glob`, and line-ranged `file_read`.
                 2. Audit systematically across: correctness/bugs, system software design, security guardrails, and UI/UX clarity.
                 3. Return prioritized findings with exact file paths, line references, and concrete fixes — do not modify files unless the user asks.
+            """,
+            "boost.md" to """
+                ---
+                title: Boost Deep Reasoning (/boost)
+                description: Multi-perspective deep analysis, strategic planning, devil's-advocate critique & rigorous verification
+                ---
+                You are running the `/boost` skill (Antigravity Deep Reasoning Boost).
+                1. Decompose the problem from at least two independent architectural or analytical perspectives before committing.
+                2. Ground every factual assumption by reading files, checking tests, or running `web_search` / `deep_research`.
+                3. Stress-test edge cases, failure modes, and regressions explicitly; prefer `update_plan` for multi-step execution.
+                4. Verify your final deliverable thoroughly before concluding.
+            """,
+            "learn.md" to """
+                ---
+                title: Learn & Persist Rule (/learn)
+                description: Capture a correction, preference, or workflow lesson into AGENTS.md, memory, or a reusable skill
+                ---
+                You are running the `/learn` skill (Antigravity Persistent Learning).
+                1. Identify the exact correction, rule, or reusable setup the user wants persisted.
+                2. Decide the best home: durable user preference (`memory_save`), repo-wide instruction (`AGENTS.md`), or repeatable procedure (`.harness/skills/<slug>.md`).
+                3. Confirm concisely what was saved and where so future sessions automatically follow it.
+            """,
+            "goal.md" to """
+                ---
+                title: Autonomous Goal Mode (/goal)
+                description: Persistent end-to-end execution with plan tracking and strict verification until the goal is complete
+                ---
+                You are running the `/goal` skill (Antigravity Goal Mode).
+                1. Establish clear done criteria and record a step checklist via `update_plan`.
+                2. Execute systematically, inspecting errors and iterating until every step is genuinely verified.
+                3. Do not stop early on partial progress—report exact verification results or concrete blockers.
             """
         )
     }

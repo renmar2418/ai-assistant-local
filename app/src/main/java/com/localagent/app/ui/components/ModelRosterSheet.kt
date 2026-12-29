@@ -28,6 +28,7 @@ import androidx.compose.ui.unit.sp
 import com.localagent.app.core.llm.CloudProviderCatalog
 import com.localagent.app.core.llm.CloudProviderPreset
 import com.localagent.app.core.llm.SelectableModelTarget
+import com.localagent.app.core.llm.ThinkingEffort
 import com.localagent.app.core.model.ModelProviderType
 import com.localagent.app.ui.AppTab
 import com.localagent.app.ui.MainUiState
@@ -216,7 +217,45 @@ fun AntigravityModelRosterSheet(
                 }
             }
 
-            // Collapsible Plan / Act / Subagent Role Routing (Claude Code `opusplan` + Cline Plan/Act)
+            // Thinking Effort Selector (Antigravity Low / Medium / High / Extra 'xhigh')
+            item {
+                Surface(
+                    color = cs.surfaceVariant.copy(alpha = 0.42f),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(0.75.dp, ext.hairline, RoundedCornerShape(14.dp))
+                ) {
+                    Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Icon(Icons.Default.Psychology, contentDescription = null, tint = cs.primary, modifier = Modifier.size(16.dp))
+                            Text("Thinking Effort", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = cs.onSurface, modifier = Modifier.weight(1f))
+                            Text(
+                                state.llmConfig.thinkingEffort.label,
+                                fontSize = 11.sp,
+                                color = cs.primary,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            ThinkingEffort.entries.forEach { eff ->
+                                FilterChip(
+                                    selected = state.llmConfig.thinkingEffort == eff,
+                                    onClick = { vm.setThinkingEffort(eff) },
+                                    label = { Text(eff.label, fontSize = 11.sp) }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Collapsible Orchestrator + Plan / Act / Subagent Role Routing
             if (state.selectableModels.size >= 2) {
                 item {
                     Surface(
@@ -236,13 +275,19 @@ fun AntigravityModelRosterSheet(
                                 Icon(Icons.AutoMirrored.Filled.AltRoute, contentDescription = null, tint = cs.primary, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(6.dp))
                                 Column(modifier = Modifier.weight(1f)) {
-                                    Text("Role Routing (Plan · Act · Subagent)", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = cs.onSurface)
+                                    Text("Orchestrator & Role Routing", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = cs.onSurface)
                                     Text(
-                                        if (state.roleRouting.hasAnyCustomBinding()) "Custom multi-API phase routing active" else "Optional: bind reasoning vs fast API models",
+                                        if (state.roleRouting.orchestratorEnabled) "Orchestrator ON · Planner + fast Executor"
+                                        else if (state.roleRouting.hasAnyCustomBinding()) "Custom multi-API phase routing active"
+                                        else "Pair a reasoning Planner with a fast Executor",
                                         fontSize = 10.5.sp,
                                         color = cs.onSurfaceVariant
                                     )
                                 }
+                                Switch(
+                                    checked = state.roleRouting.orchestratorEnabled,
+                                    onCheckedChange = { vm.toggleOrchestratorMode(it) }
+                                )
                                 Icon(
                                     if (roleRoutingExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
                                     contentDescription = null,

@@ -454,28 +454,57 @@ fun EnhancedFileViewerSheet(
                             runCatching { file.readText().take(256_000).lines() }
                                 .getOrDefault(listOf("Unable to read file."))
                         }
+                        var wordWrap by remember(file.absolutePath) { mutableStateOf(false) }
+                        val gitChangeLines = remember(file.absolutePath) {
+                            computeGitLineMarkers(file)
+                        }
                         Column(Modifier.fillMaxSize()) {
                             Row(
-                                modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp),
-                                horizontalArrangement = Arrangement.End
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 4.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
+                                FilterChip(
+                                    selected = wordWrap,
+                                    onClick = { wordWrap = !wordWrap },
+                                    label = { Text(if (wordWrap) "Wrap: ON" else "Wrap: OFF", fontSize = 11.sp) }
+                                )
                                 TextButton(onClick = { onCopyText(lines.joinToString("\n")) }) {
                                     Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(14.dp))
                                     Spacer(Modifier.width(4.dp))
                                     Text("Copy All", fontSize = 11.5.sp)
                                 }
                             }
+                            val listMod = if (wordWrap) {
+                                Modifier.weight(1f).fillMaxWidth().background(ext.codeBg)
+                            } else {
+                                Modifier.weight(1f).fillMaxWidth().background(ext.codeBg).horizontalScroll(rememberScrollState())
+                            }
                             LazyColumn(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .fillMaxWidth()
-                                    .background(ext.codeBg)
-                                    .horizontalScroll(rememberScrollState()),
+                                modifier = listMod,
                                 contentPadding = PaddingValues(12.dp),
                                 verticalArrangement = Arrangement.spacedBy(2.dp)
                             ) {
                                 itemsIndexed(lines) { idx, line ->
-                                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    val marker = gitChangeLines[idx + 1]
+                                    val gutterColor = when (marker) {
+                                        '+' -> ext.success
+                                        '~' -> ext.warning
+                                        '-' -> ext.danger
+                                        else -> Color.Transparent
+                                    }
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalAlignment = Alignment.Top
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .width(3.dp)
+                                                .height(16.dp)
+                                                .background(gutterColor)
+                                        )
                                         Text(
                                             "${idx + 1}".padStart(4, ' '),
                                             fontFamily = FontFamily.Monospace,
@@ -486,6 +515,7 @@ fun EnhancedFileViewerSheet(
                                             line,
                                             fontFamily = FontFamily.Monospace,
                                             fontSize = 12.sp,
+                                            softWrap = wordWrap,
                                             color = cs.onSurface
                                         )
                                     }
@@ -764,3 +794,44 @@ fun tableToMarkdown(headers: List<String>, rows: List<List<String>>): String = b
         appendLine("| ${r.joinToString(" | ")} |")
     }
 }.trimEnd()
+
+/**
+ * Antigravity v2.43.0 File Viewer git gutter helper:
+ * Inspects `git diff -U0 -- <file>` when the file lives inside a git repository and returns
+ * 1-based line markers (`+` added, `~` modified, `-` deleted boundary).
+ */
+fun computeGitLineMarkers(file: File): Map<Int, Char> {
+    if (!file.exists() || !file.isFile) return emptyMap()
+    return runCatching {
+        val proc = ProcessBuilder("git", "diff", "-U0", "--", file.name)
+            .directory(file.parentFile)
+            .redirectErrorStream(true)
+            .start()
+        val output = proc.inputStream.bufferedReader().readText()
+        if (!proc.waitFor(2, java.util.concurrent.TimeUnit.SECONDS) || proc.exitValue() != 0) {
+            return emptyMap()
+        }
+        parseGitDiffLineMarkers(output)
+    }.getOrDefault(emptyMap())
+}
+
+fun parseGitDiffLineMarkers(diffOutput: String): Map<Int, Char> {
+    val markers = LinkedHashMap<Int, Char>()
+    val hunkRegex = Regex("^@@ -(\\d+)(?:,(\\d+))? \\+(\\d+)(?:,(\\d+))? @@")
+    for (line in diffOutput.lines()) {
+        val m = hunkRegex.find(line) ?: continue
+        val oldCount = m.groupValues[2].toIntOrNull() ?: 1
+        val newStart = m.groupValues[3].toIntOrNull() ?: continue
+        val newCount = m.groupValues[4].toIntOrNull() ?: 1
+        when {
+            newCount == 0 -> markers[newStart.coerceAtLeast(1)] = '-'
+            oldCount == 0 -> {
+                for (ln in newStart until (newStart + newCount)) markers[ln] = '+'
+            }
+            else -> {
+                for (ln in newStart until (newStart + newCount)) markers[ln] = '~'
+            }
+        }
+    }
+    return markers
+}

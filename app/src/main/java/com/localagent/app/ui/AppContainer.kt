@@ -14,10 +14,18 @@ import com.localagent.app.core.github.createLocalGitTools
 import com.localagent.app.core.graph.AgentGraphEngine
 import com.localagent.app.core.graph.ControlsNode
 import com.localagent.app.core.guardrails.HookEngine
+import com.localagent.app.core.guardrails.WorkspaceTrustManager
 import com.localagent.app.core.llm.*
 import com.localagent.app.core.marketplace.PluginMarketplaceRepository
 import com.localagent.app.core.mcp.LocalMcpServer
 import com.localagent.app.core.mcp.McpClientManager
+import com.localagent.app.core.multiagent.DynamicWorkflowEngine
+import com.localagent.app.core.multiagent.WorktreeSandboxManager
+import com.localagent.app.core.multiagent.createDynamicWorkflowTool
+import com.localagent.app.core.remote.WorkstationBridgeManager
+import com.localagent.app.core.runtime.CustomScheduleManager
+import com.localagent.app.core.skills.OutputStyleEngine
+import com.localagent.app.core.theme.CustomThemeManager
 import com.localagent.app.core.model.ChatMessage
 import com.localagent.app.core.model.LocalModelInfo
 import com.localagent.app.core.model.ModelProviderType
@@ -71,9 +79,31 @@ class AppContainer(val context: Context) {
     val ragEngine = HybridRagEngine(ragStore)
     val skillEngine = SkillEngine(workspaceDir)
     val personaEngine = PersonaEngine(workspaceDir)
+    val outputStyleEngine = OutputStyleEngine(workspaceDir)
     val customAgentRegistry = CustomAgentRegistry(workspaceDir)
     val hookEngine = HookEngine(workspaceDir)
+    val workspaceTrustManager = WorkspaceTrustManager(workspaceDir)
+    val customThemeManager = CustomThemeManager(workspaceDir)
+    val workstationBridgeManager = WorkstationBridgeManager(workspaceDir, secretStore)
+    val artifactManager = ArtifactManager(workspaceDir)
+    val worktreeSandboxManager = WorktreeSandboxManager(workspaceDir)
+    val customScheduleManager = CustomScheduleManager(workspaceDir)
     val providerHealthTracker = ProviderHealthTracker()
+
+    @Volatile
+    var onArtifactChanged: ((String, com.localagent.app.core.model.AgentArtifactRecord) -> Unit)? = null
+
+    @Volatile
+    var onWorktreeChanged: ((String, com.localagent.app.core.model.SubagentWorktreeRecord) -> Unit)? = null
+
+    @Volatile
+    var onScheduleChanged: (() -> Unit)? = null
+
+    @Volatile
+    var activeProjectTrustProvider: () -> Boolean = { true }
+
+    @Volatile
+    var onCustomThemeActivated: ((com.localagent.app.core.theme.CustomThemePreset) -> Unit)? = null
 
     val llamaCppClient = LlamaCppClient()
     val openAiCompatibleClient = OpenAiCompatibleClient()
@@ -89,6 +119,27 @@ class AppContainer(val context: Context) {
         llamaCppClient = llamaCppClient,
         cpuTopology = cpuTopology
     )
+
+    val persistentWebViewHost: PersistentWebViewHost? = runCatching {
+        if (android.os.Looper.getMainLooper() != null) {
+            browserController.policyProvider = { loadPermissionPolicy() }
+            PersistentWebViewHost(
+                appContext = context.applicationContext,
+                controller = browserController,
+                policyProvider = { browserController.policyProvider() }
+            ).also { host ->
+                host.setDesktopMode(loadStudioUxPreferences().browserDesktopMode, reloadIfChanged = false)
+                browserController.delegate = host
+            }
+        } else {
+            null
+        }
+    }.getOrNull()
+
+    fun shutdown() {
+        usbOtgBridge.stop()
+        persistentWebViewHost?.destroy()
+    }
 
     @Volatile
     var onFailoverNotice: ((String) -> Unit)? = null
@@ -227,17 +278,54 @@ class AppContainer(val context: Context) {
         registerAll(createUsbOtgTools(usbOtgBridge))
     }
 
+    val localMcpServer = LocalMcpServer(notesTasksStore)
+    val mcpClientManager = McpClientManager(localMcpServer, mcpServerConfigStore, toolRegistry)
+
     val contextPinResolver = ContextPinResolver(
         workspaceDir = workspaceDir,
         fileAccessManager = fileAccessManager,
         terminalManager = terminalManager,
         browserController = browserController,
         ragEngine = ragEngine,
-        toolRegistry = toolRegistry
+        toolRegistry = toolRegistry,
+        conversationLookup = { refThreadId ->
+            val cp = checkpointStore.getLatestCheckpoint(refThreadId)
+            val msgs = cp?.state?.messages?.filter { it.role != com.localagent.app.core.model.ChatRole.SYSTEM }.orEmpty()
+            if (msgs.isEmpty()) ""
+            else buildString {
+                appendLine("Referenced Conversation ($refThreadId):")
+                msgs.takeLast(8).forEach { m ->
+                    appendLine("[${m.role.name}] ${m.content.take(400)}")
+                }
+            }
+        },
+        mcpSummaryLookup = { serverQuery ->
+            val q = serverQuery.lowercase()
+            val tools = mcpClientManager.discoveredToolInfos().filter {
+                q.isBlank() || it.serverId.lowercase().contains(q) || it.serverName.lowercase().contains(q) || it.remoteName.lowercase().contains(q)
+            }
+            val resources = mcpClientManager.discoveredResources().filter {
+                q.isBlank() || it.serverId.lowercase().contains(q) || it.uri.lowercase().contains(q)
+            }
+            val prompts = mcpClientManager.discoveredPrompts().filter {
+                q.isBlank() || it.serverId.lowercase().contains(q) || it.name.lowercase().contains(q)
+            }
+            buildString {
+                if (tools.isNotEmpty()) {
+                    appendLine("MCP Tools (${tools.size}):")
+                    tools.take(15).forEach { appendLine("- `${it.registeredName}`: ${it.description}") }
+                }
+                if (resources.isNotEmpty()) {
+                    appendLine("MCP Resources (${resources.size}):")
+                    resources.take(10).forEach { appendLine("- `${it.uri}` (${it.serverName}): ${it.description}") }
+                }
+                if (prompts.isNotEmpty()) {
+                    appendLine("MCP Prompts (${prompts.size}):")
+                    prompts.take(10).forEach { appendLine("- `/${it.slashCommand}`: ${it.description}") }
+                }
+            }.trim()
+        }
     )
-
-    val localMcpServer = LocalMcpServer(notesTasksStore)
-    val mcpClientManager = McpClientManager(localMcpServer, mcpServerConfigStore, toolRegistry)
 
     fun clientForConfig(cfg: LlmConfig, allowFailover: Boolean = true): LlmClient {
         return when (cfg.providerType) {
@@ -259,7 +347,12 @@ class AppContainer(val context: Context) {
 
     fun activeLlmClient(): LlmClient = clientForConfig(currentLlmConfig, allowFailover = true)
 
-    val controlsNode = ControlsNode(toolRegistry, fileAccessManager, hookEngine)
+    val controlsNode = ControlsNode(
+        toolRegistry = toolRegistry,
+        fileAccessManager = fileAccessManager,
+        hookEngine = hookEngine,
+        workspaceTrustedProvider = { activeProjectTrustProvider() }
+    )
     val graphEngine: AgentGraphEngine = AgentGraphEngine(
         llmClientProvider = { activeLlmClient() },
         llmConfigProvider = { currentLlmConfig },
@@ -273,8 +366,45 @@ class AppContainer(val context: Context) {
         hookEngine = hookEngine,
         llmClientForConfigProvider = { cfg -> clientForConfig(cfg, allowFailover = true) },
         secretHydrator = ::hydrateLlmConfigSecrets,
-        activePersonaPromptProvider = { personaEngine.findById(getActivePersonaId()).instructions }
+        activePersonaPromptProvider = { personaEngine.findById(getActivePersonaId()).instructions },
+        activeOutputStylePromptProvider = { outputStyleEngine.findById(loadStudioUxPreferences().activeOutputStyleId).systemDirective },
+        workspaceTrustedProvider = { activeProjectTrustProvider() }
     )
+
+    fun buildIsolatedWorktreeEngine(isolatedDir: File): AgentGraphEngine {
+        val isoFam = FileAccessManager(context, isolatedDir)
+        val isoTerm = TerminalSessionManager(context, isolatedDir)
+        val isoReg = ToolRegistry().apply {
+            registerAll(createFileTools(isoFam))
+            registerAll(createTerminalTools(isoTerm))
+            registerAll(createCodeExecutionTools(isoFam))
+            registerAll(createWebResearchTools(browserController, ragEngine))
+            registerAll(createRagTools(ragEngine, isoFam))
+            registerAll(createLocalGitTools(isolatedDir))
+        }
+        val isoHooks = HookEngine(isolatedDir)
+        val isoControls = ControlsNode(
+            toolRegistry = isoReg,
+            fileAccessManager = isoFam,
+            hookEngine = isoHooks,
+            workspaceTrustedProvider = { activeProjectTrustProvider() }
+        )
+        return AgentGraphEngine(
+            llmClientProvider = { activeLlmClient() },
+            llmConfigProvider = { currentLlmConfig },
+            toolRegistry = isoReg,
+            checkpointStore = checkpointStore,
+            traceStore = traceStore,
+            controlsNode = isoControls,
+            ragEngine = ragEngine,
+            workspaceDir = isolatedDir,
+            fileAccessManager = isoFam,
+            hookEngine = isoHooks,
+            llmClientForConfigProvider = { cfg -> clientForConfig(cfg, allowFailover = true) },
+            secretHydrator = ::hydrateLlmConfigSecrets,
+            workspaceTrustedProvider = { activeProjectTrustProvider() }
+        )
+    }
     val multiAgentCoordinator = com.localagent.app.core.multiagent.MultiAgentCoordinator(
         graphEngine = graphEngine,
         traceStore = traceStore,
@@ -287,16 +417,67 @@ class AppContainer(val context: Context) {
     val tracingRecorder = TracingRecorder(traceStore)
     val evalSuite = EvalSuite(context.cacheDir)
 
+    val dynamicWorkflowEngine = DynamicWorkflowEngine(
+        toolInvoker = { toolName, argsJson ->
+            val tool = toolRegistry.get(toolName)
+                ?: return@DynamicWorkflowEngine "Error: Tool '$toolName' not found."
+            val policy = loadPermissionPolicy()
+            if (tool.definition.riskLevel != com.localagent.app.core.model.ToolRiskLevel.READ_ONLY &&
+                tool.definition.riskLevel != com.localagent.app.core.model.ToolRiskLevel.NETWORK_READ &&
+                policy.mode != com.localagent.app.core.model.PermissionMode.UNRESTRICTED
+            ) {
+                return@DynamicWorkflowEngine "Error: Tool '$toolName' requires interactive approval outside run_workflow."
+            }
+            val res = tool.execute(argsJson, ToolExecutionContext("workflow", policy))
+            if (res.success) res.output else "Error: ${res.errorMessage ?: "failed"}"
+        },
+        agentInvoker = { prompt, role, modelHint ->
+            val cfg = resolveRoleConfig(isSubagent = true, modelHint = modelHint) ?: currentLlmConfig
+            val client = clientForConfig(cfg, allowFailover = true)
+            val resp = client.generate(
+                LlmRequest(
+                    messages = listOf(
+                        ChatMessage("wf-sys", com.localagent.app.core.model.ChatRole.SYSTEM, "You are workflow worker '$role'. Be concise and factual."),
+                        ChatMessage("wf-usr", com.localagent.app.core.model.ChatRole.USER, prompt)
+                    ),
+                    tools = emptyList(),
+                    config = cfg
+                )
+            )
+            resp.content
+        }
+    )
+
     init {
+        toolRegistry.registerAll(
+            createArtifactTools(
+                artifactManager = artifactManager,
+                onArtifactSaved = { tid, art ->
+                    graphEngine.recordThreadArtifact(tid, art)
+                    onArtifactChanged?.invoke(tid, art)
+                }
+            )
+        )
         toolRegistry.registerAll(
             createHarnessMetaTools(
                 workspaceDir = workspaceDir,
                 graphEngineProvider = { graphEngine },
                 skillEngine = skillEngine,
                 customAgentRegistry = customAgentRegistry,
-                subagentConfigResolver = { hint -> resolveRoleConfig(isSubagent = true, modelHint = hint) }
+                subagentConfigResolver = { hint -> resolveRoleConfig(isSubagent = true, modelHint = hint) },
+                customThemeManager = customThemeManager,
+                onThemeCreated = { preset -> onCustomThemeActivated?.invoke(preset) },
+                worktreeManager = worktreeSandboxManager,
+                scheduleManager = customScheduleManager,
+                worktreeEngineBuilder = ::buildIsolatedWorktreeEngine,
+                onWorktreeRecorded = { tid, wt ->
+                    graphEngine.recordThreadWorktree(tid, wt)
+                    onWorktreeChanged?.invoke(tid, wt)
+                },
+                onScheduleCreated = { onScheduleChanged?.invoke() }
             )
         )
+        toolRegistry.register(createDynamicWorkflowTool(dynamicWorkflowEngine))
         seedInitialWorkspaceIfEmpty()
     }
 

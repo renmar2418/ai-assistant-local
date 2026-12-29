@@ -11,6 +11,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.CallSplit
 import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.*
@@ -37,6 +38,7 @@ import com.localagent.app.ui.designsystem.StudioRadii
 import com.localagent.app.ui.theme.LocalAgentColors
 
 fun overlayForToolName(toolName: String): InChatOverlayTool? = when {
+    toolName == "write_artifact" || toolName == "read_artifact" || toolName == "delegate_subagent" || toolName == "schedule_task" -> InChatOverlayTool.AUXILIARY
     toolName.startsWith("terminal") || toolName.startsWith("termux") || toolName == "code_exec" -> InChatOverlayTool.TERMINAL
     toolName.startsWith("browser") || toolName.startsWith("web_") || toolName == "deep_research" -> InChatOverlayTool.BROWSER
     toolName.startsWith("file_") || toolName.startsWith("rag_") -> InChatOverlayTool.FILES
@@ -327,6 +329,7 @@ fun EditorialAssistantMessage(
     isStreaming: Boolean,
     isSpeaking: Boolean = false,
     isBookmarked: Boolean = false,
+    clickToLoadExternalImages: Boolean = true,
     sources: List<SourceCitation> = emptyList(),
     onCopy: (String) -> Unit,
     onCopyCode: ((String) -> Unit)? = null,
@@ -336,7 +339,10 @@ fun EditorialAssistantMessage(
     onToggleBookmark: (() -> Unit)? = null,
     onQuote: (() -> Unit)? = null,
     onRetry: (() -> Unit)? = null,
-    onRewind: (() -> Unit)? = null
+    onRewind: (() -> Unit)? = null,
+    onFork: (() -> Unit)? = null,
+    onToggleAutomation: ((String, Boolean) -> Unit)? = null,
+    onRunAutomationNow: ((String) -> Unit)? = null
 ) {
     val cs = MaterialTheme.colorScheme
     val ext = LocalAgentColors
@@ -399,6 +405,9 @@ fun EditorialAssistantMessage(
             },
             onOpenUrl = onOpenUrl,
             onExpandCode = onExpandCode,
+            clickToLoadExternalImages = clickToLoadExternalImages,
+            onToggleAutomation = onToggleAutomation,
+            onRunAutomationNow = onRunAutomationNow,
             textColor = if (isStreaming && content == "Thinking...") cs.onSurfaceVariant else cs.onBackground
         )
 
@@ -561,6 +570,100 @@ fun EditorialAssistantMessage(
                     ) {
                         Icon(Icons.AutoMirrored.Filled.Undo, contentDescription = "Rewind", tint = cs.onSurfaceVariant, modifier = Modifier.size(13.dp))
                         Text("Rewind", fontSize = 11.sp, color = cs.onSurfaceVariant)
+                    }
+                }
+
+                if (onFork != null) {
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable {
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onFork()
+                            }
+                            .padding(horizontal = 4.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(Icons.AutoMirrored.Filled.CallSplit, contentDescription = "Fork from here", tint = cs.onSurfaceVariant, modifier = Modifier.size(13.dp))
+                        Text("Fork", fontSize = 11.sp, color = cs.onSurfaceVariant)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Antigravity v2.43.0 Ephemeral `/btw` Side Question Card rendered above the chat composer
+ * without polluting canonical conversation history or active plans.
+ */
+@Composable
+fun EphemeralSideQuestionCard(
+    sideQuestion: com.localagent.app.core.model.SideQuestionTurn,
+    onPromoteToChat: () -> Unit,
+    onCopy: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val cs = MaterialTheme.colorScheme
+    val ext = LocalAgentColors
+    Surface(
+        color = cs.surfaceVariant.copy(alpha = 0.72f),
+        shape = RoundedCornerShape(StudioRadii.card),
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(StudioBorders.subtle, cs.tertiary.copy(alpha = 0.55f), RoundedCornerShape(StudioRadii.card))
+    ) {
+        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Icon(Icons.Default.QuestionAnswer, contentDescription = null, tint = cs.tertiary, modifier = Modifier.size(15.dp))
+                Text(
+                    "Side Question (/btw) · Not added to history",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = cs.tertiary,
+                    modifier = Modifier.weight(1f)
+                )
+                IconButton(onClick = onDismiss, modifier = Modifier.size(24.dp)) {
+                    Icon(Icons.Default.Close, contentDescription = "Dismiss /btw", modifier = Modifier.size(15.dp))
+                }
+            }
+            Text(
+                sideQuestion.question,
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.Medium,
+                color = cs.onSurface
+            )
+            when {
+                sideQuestion.isLoading -> {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                        Text("Answering side question…", fontSize = 12.sp, color = cs.onSurfaceVariant)
+                    }
+                }
+                !sideQuestion.error.isNullOrBlank() -> {
+                    Text(sideQuestion.error, fontSize = 12.sp, color = ext.danger)
+                }
+                else -> {
+                    SelectionContainer {
+                        Text(
+                            sideQuestion.answer,
+                            fontSize = 13.sp,
+                            lineHeight = 19.sp,
+                            color = cs.onSurface
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        TextButton(onClick = { onCopy(sideQuestion.answer) }) {
+                            Text("Copy", fontSize = 11.sp)
+                        }
+                        TextButton(onClick = onPromoteToChat) {
+                            Text("Promote to Chat", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = cs.primary)
+                        }
                     }
                 }
             }

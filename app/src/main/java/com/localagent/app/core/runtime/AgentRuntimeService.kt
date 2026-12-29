@@ -192,14 +192,7 @@ class AgentRuntimeService : Service() {
     private fun ensureChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val nm = getSystemService(NotificationManager::class.java) ?: return
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                "Agent Runtime",
-                NotificationManager.IMPORTANCE_LOW
-            ).apply {
-                description = "Keeps active AI Assistant Local agent runs alive in the background"
-            }
-            nm.createNotificationChannel(channel)
+            ensureAllChannels(nm)
         }
     }
 
@@ -236,11 +229,99 @@ class AgentRuntimeService : Service() {
 
     companion object {
         private const val CHANNEL_ID = "local_agent_runtime_channel"
+        const val CHANNEL_NEEDS_YOU = "local_agent_needs_you"
+        const val CHANNEL_FINISHED_RUNS = "local_agent_finished_runs"
         private const val NOTIFICATION_ID = 4102
+        private const val NEEDS_YOU_NOTIFICATION_ID = 4103
+        private const val FINISHED_RUN_NOTIFICATION_ID = 4104
         const val ACTION_START_OR_UPDATE = "com.localagent.app.ACTION_RUNTIME_UPDATE"
         const val ACTION_STOP_RUN = "com.localagent.app.ACTION_RUNTIME_STOP"
         const val ACTION_FINISH = "com.localagent.app.ACTION_RUNTIME_FINISH"
         const val EXTRA_STATUS = "extra_status"
+
+        fun ensureAllChannels(nm: NotificationManager) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+            nm.createNotificationChannel(
+                NotificationChannel(CHANNEL_ID, "Agent Runtime", NotificationManager.IMPORTANCE_LOW).apply {
+                    description = "Keeps active AI Assistant Local agent runs alive in the background"
+                }
+            )
+            nm.createNotificationChannel(
+                NotificationChannel(CHANNEL_NEEDS_YOU, "Needs You (Approvals & Questions)", NotificationManager.IMPORTANCE_HIGH).apply {
+                    description = "Alerts when an agent run pauses for approval or clarification"
+                    lockscreenVisibility = Notification.VISIBILITY_PRIVATE
+                }
+            )
+            nm.createNotificationChannel(
+                NotificationChannel(CHANNEL_FINISHED_RUNS, "Finished Runs", NotificationManager.IMPORTANCE_DEFAULT).apply {
+                    description = "Notifies when a background agent run completes"
+                    lockscreenVisibility = Notification.VISIBILITY_PRIVATE
+                }
+            )
+        }
+
+        fun notifyNeedsYou(context: Context, title: String, detail: String, redactLockScreen: Boolean = true) {
+            runCatching {
+                val nm = context.getSystemService(NotificationManager::class.java) ?: return
+                ensureAllChannels(nm)
+                val openPending = PendingIntent.getActivity(
+                    context,
+                    1003,
+                    Intent(context, MainActivity::class.java).apply {
+                        flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                    },
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                val publicStub = NotificationCompat.Builder(context, CHANNEL_NEEDS_YOU)
+                    .setSmallIcon(android.R.drawable.ic_dialog_alert)
+                    .setContentTitle("AI Assistant Local")
+                    .setContentText("An agent run needs your attention")
+                    .build()
+                val builder = NotificationCompat.Builder(context, CHANNEL_NEEDS_YOU)
+                    .setSmallIcon(android.R.drawable.ic_dialog_alert)
+                    .setContentTitle(title.take(80))
+                    .setContentText(detail.take(180))
+                    .setAutoCancel(true)
+                    .setPriority(NotificationCompat.PRIORITY_HIGH)
+                    .setContentIntent(openPending)
+                if (redactLockScreen) {
+                    builder.setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+                    builder.setPublicVersion(publicStub)
+                }
+                nm.notify(NEEDS_YOU_NOTIFICATION_ID, builder.build())
+            }
+        }
+
+        fun notifyFinishedRun(context: Context, title: String, summary: String, redactLockScreen: Boolean = true) {
+            runCatching {
+                val nm = context.getSystemService(NotificationManager::class.java) ?: return
+                ensureAllChannels(nm)
+                val openPending = PendingIntent.getActivity(
+                    context,
+                    1004,
+                    Intent(context, MainActivity::class.java).apply {
+                        flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                    },
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                val publicStub = NotificationCompat.Builder(context, CHANNEL_FINISHED_RUNS)
+                    .setSmallIcon(android.R.drawable.stat_sys_download_done)
+                    .setContentTitle("AI Assistant Local")
+                    .setContentText("Background run finished")
+                    .build()
+                val builder = NotificationCompat.Builder(context, CHANNEL_FINISHED_RUNS)
+                    .setSmallIcon(android.R.drawable.stat_sys_download_done)
+                    .setContentTitle(title.take(80))
+                    .setContentText(summary.take(180))
+                    .setAutoCancel(true)
+                    .setContentIntent(openPending)
+                if (redactLockScreen) {
+                    builder.setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+                    builder.setPublicVersion(publicStub)
+                }
+                nm.notify(FINISHED_RUN_NOTIFICATION_ID, builder.build())
+            }
+        }
 
         @Volatile
         private var activeInstance: WeakReference<AgentRuntimeService>? = null

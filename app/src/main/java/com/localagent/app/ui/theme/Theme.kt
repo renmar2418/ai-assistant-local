@@ -24,6 +24,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
+import com.localagent.app.core.theme.CustomThemeManager
+import com.localagent.app.core.theme.CustomThemePreset
 import com.localagent.app.ui.designsystem.StudioAdaptiveLayout
 import com.localagent.app.ui.designsystem.StudioPalette
 
@@ -53,7 +55,9 @@ data class ExtendedColors(
     val terminalCommand: Color = StudioPalette.TerminalCommand,
     val terminalSuccess: Color = StudioPalette.TerminalSuccess,
     val terminalError: Color = StudioPalette.TerminalError,
-    val isOled: Boolean = false
+    val isOled: Boolean = false,
+    val wallpaperStart: Color? = null,
+    val wallpaperEnd: Color? = null
 )
 
 private val ObsidianExtended = ExtendedColors(
@@ -206,17 +210,56 @@ private val StudioTypography = Typography(
 
 fun resolveStudioPalettePair(
     preference: ThemePreference,
-    systemDark: Boolean
-): Pair<androidx.compose.material3.ColorScheme, ExtendedColors> = when (preference) {
-    ThemePreference.OLED -> OledColors to OledExtended
-    ThemePreference.DARK -> ObsidianColors to ObsidianExtended
-    ThemePreference.LIGHT -> PaperColors to PaperExtended
-    ThemePreference.SYSTEM -> if (systemDark) ObsidianColors to ObsidianExtended else PaperColors to PaperExtended
+    systemDark: Boolean,
+    themePreset: CustomThemePreset? = null
+): Pair<androidx.compose.material3.ColorScheme, ExtendedColors> {
+    val (baseColors, baseExt) = when (preference) {
+        ThemePreference.OLED -> OledColors to OledExtended
+        ThemePreference.DARK -> ObsidianColors to ObsidianExtended
+        ThemePreference.LIGHT -> PaperColors to PaperExtended
+        ThemePreference.SYSTEM -> if (systemDark) ObsidianColors to ObsidianExtended else PaperColors to PaperExtended
+    }
+    if (themePreset == null || themePreset.id == "studio_default") {
+        return baseColors to baseExt
+    }
+    val isDark = when (preference) {
+        ThemePreference.LIGHT -> false
+        ThemePreference.DARK, ThemePreference.OLED -> true
+        ThemePreference.SYSTEM -> systemDark
+    }
+    val primaryOverride = CustomThemeManager.parseColorArgb(
+        if (isDark) themePreset.darkPrimaryHex else themePreset.lightPrimaryHex
+    )?.let { Color(it) }
+    val codeBgOverride = CustomThemeManager.parseColorArgb(
+        if (isDark) themePreset.darkCodeBgHex else themePreset.lightCodeBgHex
+    )?.let { Color(it) }
+    val linkOverride = CustomThemeManager.parseColorArgb(
+        if (isDark) themePreset.darkLinkHex else themePreset.lightLinkHex
+    )?.let { Color(it) }
+    val wpStart = if (isDark) CustomThemeManager.parseColorArgb(themePreset.wallpaperGradientStartHex)?.let { Color(it) } else null
+    val wpEnd = if (isDark) CustomThemeManager.parseColorArgb(themePreset.wallpaperGradientEndHex)?.let { Color(it) } else null
+
+    val tunedColors = if (primaryOverride != null) {
+        baseColors.copy(
+            primary = primaryOverride,
+            primaryContainer = primaryOverride.copy(alpha = if (isDark) 0.22f else 0.14f),
+            tertiary = linkOverride ?: baseColors.tertiary
+        )
+    } else baseColors
+    val tunedExt = baseExt.copy(
+        sparkleStart = primaryOverride ?: baseExt.sparkleStart,
+        codeBg = if (preference == ThemePreference.OLED) baseExt.codeBg else (codeBgOverride ?: baseExt.codeBg),
+        linkAccent = linkOverride ?: baseExt.linkAccent,
+        wallpaperStart = if (preference == ThemePreference.OLED) null else wpStart,
+        wallpaperEnd = if (preference == ThemePreference.OLED) null else wpEnd
+    )
+    return tunedColors to tunedExt
 }
 
 @Composable
 fun LocalAgentTheme(
     preference: ThemePreference = ThemePreference.SYSTEM,
+    themePreset: CustomThemePreset? = null,
     content: @Composable () -> Unit
 ) {
     val systemDark = isSystemInDarkTheme()
@@ -225,7 +268,7 @@ fun LocalAgentTheme(
         ThemePreference.DARK, ThemePreference.OLED -> true
         ThemePreference.LIGHT -> false
     }
-    val (colors, extended) = resolveStudioPalettePair(preference, systemDark)
+    val (colors, extended) = resolveStudioPalettePair(preference, systemDark, themePreset)
 
     // Dynamic Status & Navigation Bar icon contrast sync (v1.4.5 Tactile Polish Pack)
     val view = LocalView.current

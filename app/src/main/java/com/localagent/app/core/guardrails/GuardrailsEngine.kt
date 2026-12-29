@@ -111,6 +111,62 @@ object GuardrailsEngine {
      *   unless the host is explicitly allowlisted by the user in [PermissionPolicy.allowedDomains].
      * - Enforces [PermissionPolicy.allowedDomains] when non-empty in non-UNRESTRICTED modes.
      */
+    /**
+     * Antigravity v2.42.0 browser safety: block agent access to 16 password manager vault domains
+     * across regional hosts so automated browsing/fetching never touches credential vaults.
+     */
+    val PASSWORD_VAULT_DOMAINS: Set<String> = setOf(
+        "1password.com",
+        "1password.eu",
+        "1password.ca",
+        "bitwarden.com",
+        "bitwarden.eu",
+        "lastpass.com",
+        "dashlane.com",
+        "keepersecurity.com",
+        "keepersecurity.eu",
+        "keepersecurity.com.au",
+        "nordpass.com",
+        "roboform.com",
+        "pass.proton.me",
+        "passwords.google.com",
+        "enpass.io",
+        "vault.zoho.com"
+    )
+
+    fun isPasswordVaultHost(rawHost: String): Boolean {
+        val host = normalizeHost(rawHost)
+        if (host.isBlank()) return false
+        return PASSWORD_VAULT_DOMAINS.any { domainMatches(host, it) }
+    }
+
+    /**
+     * Antigravity v2.43.0 click-to-load external Markdown image helper:
+     * returns the destination host for remote HTTP(S) images (null for local/workspace paths),
+     * and detects obvious 1x1 tracking pixels so they are skipped cleanly.
+     */
+    fun isLikelyTrackingPixelUrl(url: String): Boolean {
+        val lower = url.trim().lowercase()
+        return lower.contains("1x1") ||
+            lower.contains("pixel.gif") ||
+            lower.contains("spacer.gif") ||
+            lower.contains("/open.gif") ||
+            lower.contains("w=1&h=1") ||
+            lower.contains("width=1&height=1")
+    }
+
+    fun extractExternalImageHost(url: String): String? {
+        val trimmed = url.trim()
+        if (!trimmed.startsWith("http://", ignoreCase = true) &&
+            !trimmed.startsWith("https://", ignoreCase = true)
+        ) {
+            return null
+        }
+        return runCatching {
+            URI(trimmed).host?.lowercase()?.takeIf { it.isNotBlank() }
+        }.getOrNull()
+    }
+
     fun checkEgressAllowed(url: String, policy: PermissionPolicy = PermissionPolicy()): Result<String> = runCatching {
         val trimmed = url.trim()
         val uri = URI(trimmed)
@@ -123,6 +179,11 @@ object GuardrailsEngine {
         val host = normalizeHost(rawHost)
         if (host.isBlank()) {
             throw SecurityException("Invalid URL host: $trimmed")
+        }
+
+        if (isPasswordVaultHost(host)) {
+            recordSecurityEvent("PASSWORD_VAULT_BLOCK", "egress", "Blocked agent access to password manager vault domain: $host")
+            throw SecurityException("Blocked agent access to password manager vault domain: $host")
         }
 
         if (policy.blockedDomains.any { domainMatches(host, it) }) {

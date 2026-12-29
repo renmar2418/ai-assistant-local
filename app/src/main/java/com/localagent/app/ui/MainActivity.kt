@@ -57,6 +57,16 @@ class MainActivity : ComponentActivity() {
             MainViewModel.SHORTCUT_QUICK_TERMINAL -> {
                 mainViewModel.triggerShortcutAction(action)
             }
+            Intent.ACTION_VIEW -> {
+                val qsShortcut = intent.getStringExtra("shortcut_action")
+                if (!qsShortcut.isNullOrBlank()) {
+                    mainViewModel.triggerShortcutAction(qsShortcut)
+                }
+                val dataUri = intent.dataString.orEmpty()
+                if (dataUri.startsWith("antigravity-local://", ignoreCase = true)) {
+                    mainViewModel.importWorkstationPairing(dataUri)
+                }
+            }
         }
     }
 

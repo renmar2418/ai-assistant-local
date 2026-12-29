@@ -160,7 +160,13 @@ class SnapshotRewindManager(
         }
     }
 
+    fun markSnapshotsPreForkReadOnly(snapshots: List<FileRollbackSnapshot>): List<FileRollbackSnapshot> =
+        snapshots.map { it.copy(preForkReadOnly = true) }
+
     fun restoreSnapshot(snap: FileRollbackSnapshot, allFilesAccessEnabled: Boolean): Result<String> = runCatching {
+        if (snap.preForkReadOnly) {
+            throw IllegalStateException("Cannot restore '${snap.path}': snapshot predates this conversation fork (protected).")
+        }
         if (!snap.skippedReason.isNullOrBlank()) {
             throw IllegalStateException("Cannot restore '${snap.path}': ${snap.skippedReason}")
         }

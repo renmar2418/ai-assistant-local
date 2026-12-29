@@ -52,6 +52,7 @@ import com.localagent.app.ui.theme.ThemePreference
 
 enum class SidebarGroupBy(val label: String) {
     PROJECT("Project"),
+    STATUS("Status"),
     NONE("None")
 }
 
@@ -63,6 +64,7 @@ enum class SidebarSortBy(val label: String) {
 
 enum class SidebarFilterMode(val label: String) {
     ALL("All"),
+    NEEDS_YOU("Needs You"),
     PINNED("Pinned"),
     SAVED("Saved")
 }
@@ -122,6 +124,18 @@ fun AntigravitySidebarDrawer(
         }
     }
 
+    val needsYouCount = remember(state.allThreads) {
+        state.allThreads.count { cp ->
+            val meta = state.threadMetadata[cp.threadId]
+            meta?.archived != true && (
+                cp.status == GraphRunStatus.WAITING_APPROVAL ||
+                    cp.state.pendingApproval != null ||
+                    cp.state.pendingQuestion != null ||
+                    cp.state.plan?.awaitingApproval == true
+                )
+        }
+    }
+
     val filteredSortedThreads = remember(
         state.allThreads,
         state.threadMetadata,
@@ -138,13 +152,18 @@ fun AntigravitySidebarDrawer(
             val isArchived = meta?.archived == true
             val archiveMatch = if (archivedOnly) isArchived else !isArchived
             val pinMatch = filterMode != SidebarFilterMode.PINNED || meta?.pinned == true
+            val needsYouMatch = filterMode != SidebarFilterMode.NEEDS_YOU ||
+                cp.status == GraphRunStatus.WAITING_APPROVAL ||
+                cp.state.pendingApproval != null ||
+                cp.state.pendingQuestion != null ||
+                cp.state.plan?.awaitingApproval == true
             val queryMatch = if (q.isEmpty()) true else {
                 val title = meta?.customTitle.orEmpty()
                 cp.threadId in ftsHits ||
                     title.lowercase().contains(q) ||
                     cp.state.userPrompt.lowercase().contains(q)
             }
-            archiveMatch && pinMatch && queryMatch
+            archiveMatch && pinMatch && needsYouMatch && queryMatch
         }
 
         val comparator = when (sortBy) {
@@ -253,7 +272,80 @@ fun AntigravitySidebarDrawer(
                 }
             }
 
-            Spacer(Modifier.height(12.dp))
+            Spacer(Modifier.height(8.dp))
+
+            // Antigravity Mobile Triage & Devices Switcher Strip
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Surface(
+                    color = if (filterMode == SidebarFilterMode.NEEDS_YOU) ext.warning.copy(alpha = 0.2f) else cs.surfaceVariant.copy(alpha = 0.5f),
+                    shape = RoundedCornerShape(StudioRadii.pill),
+                    modifier = Modifier
+                        .border(
+                            StudioBorders.hairline,
+                            if (filterMode == SidebarFilterMode.NEEDS_YOU || needsYouCount > 0) ext.warning.copy(alpha = 0.6f) else ext.hairline,
+                            RoundedCornerShape(StudioRadii.pill)
+                        )
+                        .clickable {
+                            filterMode = if (filterMode == SidebarFilterMode.NEEDS_YOU) SidebarFilterMode.ALL else SidebarFilterMode.NEEDS_YOU
+                        }
+                ) {
+                    Text(
+                        if (needsYouCount > 0) "Needs You · $needsYouCount" else "Needs You",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (needsYouCount > 0 || filterMode == SidebarFilterMode.NEEDS_YOU) ext.warning else cs.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                    )
+                }
+                Surface(
+                    color = if (groupBy == SidebarGroupBy.STATUS) cs.primaryContainer.copy(alpha = 0.45f) else cs.surfaceVariant.copy(alpha = 0.5f),
+                    shape = RoundedCornerShape(StudioRadii.pill),
+                    modifier = Modifier
+                        .border(StudioBorders.hairline, ext.hairline, RoundedCornerShape(StudioRadii.pill))
+                        .clickable {
+                            groupBy = if (groupBy == SidebarGroupBy.STATUS) SidebarGroupBy.PROJECT else SidebarGroupBy.STATUS
+                        }
+                ) {
+                    Text(
+                        "By ${groupBy.label}",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = cs.onSurface,
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                    )
+                }
+                if (state.pairedWorkstations.isNotEmpty()) {
+                    val activeWs = state.pairedWorkstations.firstOrNull { it.id == state.activeWorkstationId }
+                    Surface(
+                        color = if (activeWs != null) ext.success.copy(alpha = 0.16f) else cs.surfaceVariant.copy(alpha = 0.5f),
+                        shape = RoundedCornerShape(StudioRadii.pill),
+                        modifier = Modifier
+                            .border(StudioBorders.hairline, ext.hairline, RoundedCornerShape(StudioRadii.pill))
+                            .clickable {
+                                if (activeWs != null) {
+                                    vm.selectWorkstation("")
+                                } else {
+                                    onSelectTab(AppTab.SETTINGS)
+                                    onCloseDrawer()
+                                }
+                            }
+                    ) {
+                        Text(
+                            activeWs?.name?.take(12) ?: "On-Device",
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (activeWs != null) ext.success else cs.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(10.dp))
 
             // === PROJECTS HEADER (1:1 Antigravity: "Projects" + [folder+] + [sliders]) ===
             Row(

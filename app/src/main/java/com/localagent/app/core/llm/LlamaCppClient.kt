@@ -323,7 +323,8 @@ class LlamaCppClient : LlmClient {
         fun normalizeMessagesForPrompt(
             messages: List<ChatMessage>,
             tools: List<com.localagent.app.core.tools.ToolDefinition>,
-            ultraCompactTools: Boolean = true
+            ultraCompactTools: Boolean = true,
+            thinkingEffort: ThinkingEffort = ThinkingEffort.AUTO
         ): List<Pair<String, String>> {
             val toolSpec = ToolSchemaParser.buildCompactToolPrompt(tools, ultraCompact = ultraCompactTools)
             val systemParts = mutableListOf<String>()
@@ -337,6 +338,12 @@ class LlamaCppClient : LlmClient {
             }
             if (toolSpec.isNotBlank()) {
                 systemParts.add(toolSpec)
+            }
+            when (thinkingEffort) {
+                ThinkingEffort.LOW -> systemParts.add("/no_think Keep reasoning brief and direct.")
+                ThinkingEffort.HIGH -> systemParts.add("/think Reason carefully step-by-step before answering.")
+                ThinkingEffort.EXTRA -> systemParts.add("/think Perform thorough multi-step reasoning and self-verification before answering.")
+                else -> Unit
             }
 
             val out = mutableListOf<Pair<String, String>>()
@@ -377,7 +384,7 @@ class LlamaCppClient : LlmClient {
             config: LlmConfig
         ): Pair<String, Int> {
             val ultraCompact = config.contextLength <= 4096
-            val normalized = normalizeMessagesForPrompt(messages, tools, ultraCompactTools = ultraCompact)
+            val normalized = normalizeMessagesForPrompt(messages, tools, ultraCompactTools = ultraCompact, thinkingEffort = config.thinkingEffort)
             val roles = normalized.map { it.first }.toTypedArray()
             val contents = normalized.map { it.second }.toTypedArray()
 
@@ -391,7 +398,7 @@ class LlamaCppClient : LlmClient {
                 return nativeFormatted to sysBytes
             }
 
-            val fallback = formatChatPrompt(messages, tools, config.modelName, ultraCompactTools = ultraCompact)
+            val fallback = formatChatPrompt(messages, tools, config.modelName, ultraCompactTools = ultraCompact, thinkingEffort = config.thinkingEffort)
             val sysApproxBytes = if (normalized.firstOrNull()?.first == "system") {
                 normalized.first().second.toByteArray(Charsets.UTF_8).size + 32
             } else 0
@@ -406,9 +413,10 @@ class LlamaCppClient : LlmClient {
             messages: List<ChatMessage>,
             tools: List<com.localagent.app.core.tools.ToolDefinition>,
             modelName: String,
-            ultraCompactTools: Boolean = true
+            ultraCompactTools: Boolean = true,
+            thinkingEffort: ThinkingEffort = ThinkingEffort.AUTO
         ): String {
-            val normalized = normalizeMessagesForPrompt(messages, tools, ultraCompactTools = ultraCompactTools)
+            val normalized = normalizeMessagesForPrompt(messages, tools, ultraCompactTools = ultraCompactTools, thinkingEffort = thinkingEffort)
             val isGemma = modelName.contains("gemma", ignoreCase = true)
             val isLlama3 = modelName.contains("llama-3", ignoreCase = true) || modelName.contains("llama3", ignoreCase = true)
 

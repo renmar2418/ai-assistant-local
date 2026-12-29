@@ -49,6 +49,7 @@ fun FilesRagScreen(state: MainUiState, vm: MainViewModel) {
     var showCreateFile by remember { mutableStateOf(false) }
     var newFileName by remember { mutableStateOf("notes.md") }
     var newFileBody by remember { mutableStateOf("") }
+    var fileTreeFilter by remember { mutableStateOf("") }
     var previewFile by remember { mutableStateOf<File?>(null) }
 
     previewFile?.let { f ->
@@ -72,6 +73,12 @@ fun FilesRagScreen(state: MainUiState, vm: MainViewModel) {
 
     val safLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) vm.addSafFolder(uri)
+    }
+
+    val filteredEntries = remember(state.workspaceEntries, fileTreeFilter) {
+        val q = fileTreeFilter.trim().lowercase()
+        if (q.isEmpty()) state.workspaceEntries
+        else state.workspaceEntries.filter { it.name.lowercase().contains(q) || it.path.lowercase().contains(q) }
     }
 
     LazyColumn(
@@ -148,9 +155,27 @@ fun FilesRagScreen(state: MainUiState, vm: MainViewModel) {
             }
         }
 
-        // Workspace Files (keyed LazyColumn)
-        item { StudioSectionHeader(title = "Workspace Files (${state.workspaceEntries.size})") }
-        items(state.workspaceEntries, key = { "${it.source}:${it.path}" }) { entry ->
+        // Workspace Files with Antigravity v2.43.0 file-tree filter bar
+        item {
+            StudioSectionHeader(title = "Workspace Files (${filteredEntries.size}/${state.workspaceEntries.size})")
+            OutlinedTextField(
+                value = fileTreeFilter,
+                onValueChange = { fileTreeFilter = it },
+                placeholder = { Text("Filter files & folders…", fontSize = 12.sp) },
+                leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                trailingIcon = {
+                    if (fileTreeFilter.isNotEmpty()) {
+                        IconButton(onClick = { fileTreeFilter = "" }) {
+                            Icon(Icons.Default.Close, contentDescription = "Clear filter", modifier = Modifier.size(16.dp))
+                        }
+                    }
+                },
+                singleLine = true,
+                shape = RoundedCornerShape(StudioRadii.md),
+                modifier = Modifier.fillMaxWidth().padding(top = 6.dp)
+            )
+        }
+        items(filteredEntries, key = { "${it.source}:${it.path}" }) { entry ->
             Surface(
                 color = cs.surface,
                 shape = RoundedCornerShape(StudioRadii.md),

@@ -10,7 +10,8 @@ data class ToolDefinition(
     val description: String,
     val category: ToolCategory,
     val riskLevel: ToolRiskLevel,
-    val parametersSchemaJson: String = """{"type":"object","properties":{}}"""
+    val parametersSchemaJson: String = """{"type":"object","properties":{}}""",
+    val readOnlyVerified: Boolean = false
 )
 
 data class ToolExecutionContext(
@@ -35,7 +36,8 @@ data class ToolResult(
     val diagnosticHint: String? = null,
     val updatedPlan: com.localagent.app.core.model.ExecutionPlan? = null,
     val askedQuestion: com.localagent.app.core.model.PendingUserQuestion? = null,
-    val loadedSkill: LoadedSkillScope? = null
+    val loadedSkill: LoadedSkillScope? = null,
+    val updatedFocus: String? = null
 )
 
 interface AgentTool {

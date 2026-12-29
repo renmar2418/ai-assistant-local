@@ -33,7 +33,8 @@ sealed class ControlsDecision {
 class ControlsNode(
     private val toolRegistry: ToolRegistry,
     private val fileAccessManager: FileAccessManager? = null,
-    private val hookEngine: HookEngine? = null
+    private val hookEngine: HookEngine? = null,
+    private val workspaceTrustedProvider: () -> Boolean = { true }
 ) {
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -78,8 +79,14 @@ class ControlsNode(
             )
         }
 
-        // 1b) Deterministic Lifecycle Hooks (`.harness/hooks.json` PreToolUse — runs outside LLM discretion)
-        if (toolCall.id !in state.approvedToolCallIds) {
+        // 1b) Deterministic Lifecycle Hooks (`.harness/hooks.json` PreToolUse — skipped in Restricted Mode)
+        val workspaceTrusted = workspaceTrustedProvider()
+        if (!workspaceTrusted && def.category == ToolCategory.MCP && !def.name.startsWith("mcp_local_")) {
+            return ControlsDecision.Deny(
+                "Workspace is in Restricted Mode (untrusted external folder). Trust the workspace to run external repository MCP tool '${def.name}'."
+            )
+        }
+        if (workspaceTrusted && toolCall.id !in state.approvedToolCallIds) {
             when (val verdict = hookEngine?.evaluatePreToolUse(toolCall)) {
                 is PreHookVerdict.Deny -> return ControlsDecision.Deny("Hook '${verdict.ruleId}': ${verdict.reason}")
                 is PreHookVerdict.RequireApproval -> {
@@ -221,6 +228,16 @@ class ControlsNode(
 
         // 6) Session-level allow ("Allow <tool> for this chat") — applies to non-destructive tools
         if (toolCall.name in state.sessionAllowedTools && def.riskLevel != ToolRiskLevel.DESTRUCTIVE) {
+            return ControlsDecision.Allow
+        }
+
+        // 6b) Antigravity v2.43.0 Read-Only MCP Auto-Approval: auto-approve MCP tools explicitly annotated
+        // `readOnlyHint=true` & `destructiveHint!=true` in Balanced/Auto mode (never bypasses Lethal Trifecta).
+        if (def.category == ToolCategory.MCP &&
+            def.readOnlyVerified &&
+            def.riskLevel != ToolRiskLevel.DESTRUCTIVE &&
+            policy.mode != PermissionMode.SANDBOXED
+        ) {
             return ControlsDecision.Allow
         }
 

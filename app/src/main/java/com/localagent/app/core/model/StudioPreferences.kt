@@ -72,5 +72,10 @@ data class StudioUxPreferences(
     val power: PowerControlPrefs = PowerControlPrefs(),
     val browserDesktopMode: Boolean = false,
     val launcherIcon: LauncherIconVariant = LauncherIconVariant.DEFAULT,
-    val appLanguageTag: String = "en"
+    val appLanguageTag: String = "en",
+    val activeThemePresetId: String = "studio_default",
+    val externalMarkdownImagesClickToLoad: Boolean = true,
+    val redactLockScreenNotifications: Boolean = true,
+    val activeWorkstationId: String = "",
+    val activeOutputStyleId: String = "default"
 )

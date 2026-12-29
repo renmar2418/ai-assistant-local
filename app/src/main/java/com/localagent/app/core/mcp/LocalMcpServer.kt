@@ -32,6 +32,7 @@ class LocalMcpServer(
                     putJsonObject("capabilities") {
                         putJsonObject("tools") {}
                         putJsonObject("resources") {}
+                        putJsonObject("prompts") {}
                     }
                 }
             )
@@ -69,6 +70,62 @@ class LocalMcpServer(
                                 put("uri", uri)
                                 put("mimeType", "application/json")
                                 put("text", text)
+                            }
+                        }
+                    }
+                )
+            }
+            "prompts/list" -> JsonRpcResponse(
+                id = request.id,
+                result = buildJsonObject {
+                    putJsonArray("prompts") {
+                        addJsonObject {
+                            put("name", "daily-brief")
+                            put("description", "Synthesize open tasks, saved notes, and workspace status into a focused daily brief")
+                            putJsonArray("arguments") {
+                                addJsonObject {
+                                    put("name", "focus")
+                                    put("description", "Optional priority area")
+                                    put("required", false)
+                                }
+                            }
+                        }
+                        addJsonObject {
+                            put("name", "task-triage")
+                            put("description", "Prioritize pending local tasks into P0 / P1 / P2 action items")
+                        }
+                    }
+                }
+            )
+            "prompts/get" -> {
+                val pName = request.params?.get("name")?.jsonPrimitive?.contentOrNull.orEmpty()
+                val focusArg = request.params?.get("arguments")?.jsonObject?.get("focus")?.jsonPrimitive?.contentOrNull.orEmpty()
+                val openTasks = store.listTasks().filter { !it.completed }.take(10)
+                val recentNotes = store.listNotes().take(5)
+                val promptBody = when (pName) {
+                    "daily-brief" -> buildString {
+                        appendLine("Create a crisp daily brief using my local notes and open tasks.")
+                        if (focusArg.isNotBlank()) appendLine("Priority focus: $focusArg")
+                        appendLine("Open tasks (${openTasks.size}): ${openTasks.joinToString("; ") { it.title }.ifBlank { "none" }}")
+                        appendLine("Recent notes (${recentNotes.size}): ${recentNotes.joinToString("; ") { it.title }.ifBlank { "none" }}")
+                    }.trim()
+                    "task-triage" -> buildString {
+                        appendLine("Triage and sequence my open tasks into P0 (Now), P1 (Next), and P2 (Later):")
+                        openTasks.forEach { appendLine("- [P${it.priority}] ${it.title}: ${it.details}") }
+                    }.trim()
+                    else -> return JsonRpcResponse(id = request.id, error = JsonRpcError(-32602, "Unknown MCP prompt: $pName"))
+                }
+                JsonRpcResponse(
+                    id = request.id,
+                    result = buildJsonObject {
+                        put("description", "MCP prompt '$pName'")
+                        putJsonArray("messages") {
+                            addJsonObject {
+                                put("role", "user")
+                                putJsonObject("content") {
+                                    put("type", "text")
+                                    put("text", promptBody)
+                                }
                             }
                         }
                     }

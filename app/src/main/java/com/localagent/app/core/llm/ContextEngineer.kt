@@ -39,7 +39,7 @@ object ContextEngineer {
         ToolCategory.MCP to listOf("note", "remember", "task", "todo", "reminder", "preference", "mcp", "memory"),
         ToolCategory.RAG to listOf("rag", "knowledge", "search doc", "indexed", "ingest", "document"),
         ToolCategory.ANDROID to listOf("clipboard", "copy", "paste", "share", "intent", "alarm", "timer", "android", "phone"),
-        ToolCategory.HARNESS to listOf("plan", "delegate", "subagent", "memory", "agents.md", "skill", "hook", "custom", "forget")
+        ToolCategory.HARNESS to listOf("plan", "delegate", "subagent", "memory", "agents.md", "claude.md", "skill", "hook", "custom", "forget", "artifact", "schedule", "timer", "cron", "worktree", "focus", "question")
     )
 
     fun isTrivialGreeting(prompt: String): Boolean {

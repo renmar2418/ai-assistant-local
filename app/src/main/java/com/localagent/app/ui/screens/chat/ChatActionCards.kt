@@ -138,6 +138,42 @@ fun PlanChecklistCard(
 }
 
 @Composable
+fun LiveFocusStatusPill(
+    focus: String,
+    modifier: Modifier = Modifier
+) {
+    if (focus.isBlank()) return
+    val cs = MaterialTheme.colorScheme
+    val ext = LocalAgentColors
+    Surface(
+        color = cs.primaryContainer.copy(alpha = 0.28f),
+        shape = RoundedCornerShape(StudioRadii.pill),
+        modifier = modifier
+            .border(StudioBorders.hairline, cs.primary.copy(alpha = 0.4f), RoundedCornerShape(StudioRadii.pill))
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(7.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(7.dp)
+                    .clip(CircleShape)
+                    .background(ext.success)
+            )
+            Text(
+                text = focus,
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.Medium,
+                color = cs.onSurface,
+                maxLines = 1
+            )
+        }
+    }
+}
+
+@Composable
 fun PendingQuestionCard(
     question: PendingUserQuestion,
     onPickOption: (String) -> Unit
@@ -145,6 +181,30 @@ fun PendingQuestionCard(
     val cs = MaterialTheme.colorScheme
     val ext = LocalAgentColors
     val haptics = LocalHapticFeedback.current
+    val items = remember(question.questionId) { question.effectiveItems() }
+    var currentIndex by remember(question.questionId) { mutableIntStateOf(0) }
+    val selectedByStep = remember(question.questionId) { mutableStateMapOf<Int, Set<String>>() }
+    val customByStep = remember(question.questionId) { mutableStateMapOf<Int, String>() }
+    var showCustomInput by remember(question.questionId, currentIndex) { mutableStateOf(false) }
+
+    val activeItem = items.getOrElse(currentIndex) { items.first() }
+    val isMulti = activeItem.isMultiSelect
+    val isMultiStep = items.size > 1
+    val currentSelected = selectedByStep[currentIndex].orEmpty()
+    val currentCustom = customByStep[currentIndex].orEmpty()
+
+    fun formatCombinedSubmission(): String {
+        if (!isMultiStep) {
+            val parts = (currentSelected.toList() + listOfNotNull(currentCustom.trim().takeIf { it.isNotEmpty() }))
+            return parts.joinToString(", ")
+        }
+        return items.mapIndexed { idx, qItem ->
+            val picks = selectedByStep[idx].orEmpty().toList()
+            val extra = customByStep[idx].orEmpty().trim().takeIf { it.isNotEmpty() }
+            val joined = (picks + listOfNotNull(extra)).joinToString(", ").ifBlank { "(skipped)" }
+            "Q${idx + 1} (${qItem.question}): $joined"
+        }.joinToString("\n")
+    }
 
     Surface(
         color = cs.surface,
@@ -156,30 +216,51 @@ fun PendingQuestionCard(
         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Icon(Icons.AutoMirrored.Filled.HelpOutline, contentDescription = null, tint = cs.primary, modifier = Modifier.size(17.dp))
-                Text("Clarification Needed", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = cs.primary)
+                Text(
+                    buildString {
+                        append("Clarification Needed")
+                        if (isMultiStep) append(" · ${currentIndex + 1}/${items.size}")
+                        if (isMulti) append(" · Select all that apply")
+                    },
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = cs.primary
+                )
             }
             SelectionContainer {
-                Text(question.question, fontSize = 14.5.sp, lineHeight = 21.sp, color = cs.onSurface, fontWeight = FontWeight.Medium)
+                Text(activeItem.question, fontSize = 14.5.sp, lineHeight = 21.sp, color = cs.onSurface, fontWeight = FontWeight.Medium)
             }
-            if (question.options.isNotEmpty()) {
+            if (activeItem.options.isNotEmpty()) {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    question.options.forEachIndexed { idx, opt ->
+                    activeItem.options.forEachIndexed { idx, opt ->
                         val isRecommended = opt.startsWith("(Recommended)", ignoreCase = true)
                         val displayLabel = opt.removePrefix("(Recommended)").removePrefix("(recommended)").trim()
+                        val isChecked = opt in currentSelected
                         Surface(
-                            color = if (isRecommended) cs.primaryContainer.copy(alpha = 0.3f) else cs.surfaceVariant.copy(alpha = 0.5f),
+                            color = when {
+                                isChecked -> cs.primaryContainer.copy(alpha = 0.45f)
+                                isRecommended -> cs.primaryContainer.copy(alpha = 0.25f)
+                                else -> cs.surfaceVariant.copy(alpha = 0.5f)
+                            },
                             shape = RoundedCornerShape(StudioRadii.md),
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .heightIn(min = 46.dp)
                                 .border(
-                                    if (isRecommended) StudioBorders.subtle else StudioBorders.hairline,
-                                    if (isRecommended) cs.primary else ext.hairline,
+                                    if (isChecked || isRecommended) StudioBorders.subtle else StudioBorders.hairline,
+                                    if (isChecked || isRecommended) cs.primary else ext.hairline,
                                     RoundedCornerShape(StudioRadii.md)
                                 )
                                 .clickable {
                                     haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    onPickOption(opt)
+                                    if (!isMulti && !isMultiStep) {
+                                        onPickOption(opt)
+                                    } else if (isMulti) {
+                                        val next = if (isChecked) currentSelected - opt else currentSelected + opt
+                                        selectedByStep[currentIndex] = next
+                                    } else {
+                                        selectedByStep[currentIndex] = setOf(opt)
+                                    }
                                 }
                         ) {
                             Row(
@@ -187,19 +268,28 @@ fun PendingQuestionCard(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(22.dp)
-                                        .clip(CircleShape)
-                                        .background(if (isRecommended) cs.primary else cs.surface),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Text(
-                                        "${idx + 1}",
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = if (isRecommended) cs.onPrimary else cs.onSurfaceVariant
+                                if (isMulti) {
+                                    Icon(
+                                        imageVector = if (isChecked) Icons.Default.CheckBox else Icons.Default.CheckBoxOutlineBlank,
+                                        contentDescription = null,
+                                        tint = if (isChecked) cs.primary else cs.onSurfaceVariant,
+                                        modifier = Modifier.size(20.dp)
                                     )
+                                } else {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(22.dp)
+                                            .clip(CircleShape)
+                                            .background(if (isChecked || isRecommended) cs.primary else cs.surface),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            "${idx + 1}",
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = if (isChecked || isRecommended) cs.onPrimary else cs.onSurfaceVariant
+                                        )
+                                    }
                                 }
                                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                     if (isRecommended) {
@@ -207,9 +297,75 @@ fun PendingQuestionCard(
                                     }
                                     Text(displayLabel, fontSize = 13.sp, lineHeight = 18.sp, color = cs.onSurface)
                                 }
-                                Icon(Icons.Default.ChevronRight, contentDescription = null, tint = cs.onSurfaceVariant, modifier = Modifier.size(16.dp))
+                                if (!isMulti && !isMultiStep) {
+                                    Icon(Icons.Default.ChevronRight, contentDescription = null, tint = cs.onSurfaceVariant, modifier = Modifier.size(16.dp))
+                                }
                             }
                         }
+                    }
+                }
+            }
+
+            if (question.allowCustomAnswer) {
+                if (!showCustomInput && currentCustom.isEmpty()) {
+                    TextButton(
+                        onClick = { showCustomInput = true },
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+                    ) {
+                        Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(14.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Other / type custom answer...", fontSize = 12.sp)
+                    }
+                } else {
+                    OutlinedTextField(
+                        value = currentCustom,
+                        onValueChange = { customByStep[currentIndex] = it },
+                        placeholder = { Text("Type your custom answer...", fontSize = 12.5.sp) },
+                        singleLine = false,
+                        maxLines = 3,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            }
+
+            if (isMulti || isMultiStep || currentCustom.isNotBlank()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (isMultiStep && currentIndex > 0) {
+                        OutlinedButton(
+                            onClick = { currentIndex -= 1 },
+                            shape = RoundedCornerShape(StudioRadii.sm)
+                        ) {
+                            Text("Back", fontSize = 12.sp)
+                        }
+                    }
+                    val canAdvance = currentSelected.isNotEmpty() || currentCustom.isNotBlank() || activeItem.options.isEmpty()
+                    Button(
+                        onClick = {
+                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                            if (isMultiStep && currentIndex < items.lastIndex) {
+                                currentIndex += 1
+                            } else {
+                                val answer = formatCombinedSubmission().ifBlank { currentCustom.trim() }
+                                if (answer.isNotBlank()) onPickOption(answer)
+                            }
+                        },
+                        enabled = canAdvance,
+                        shape = RoundedCornerShape(StudioRadii.sm),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(
+                            when {
+                                isMultiStep && currentIndex < items.lastIndex -> "Next Question (${currentIndex + 2}/${items.size})"
+                                isMulti && currentSelected.size > 1 -> "Submit ${currentSelected.size} Selected"
+                                else -> "Submit Answer"
+                            },
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
                     }
                 }
             }

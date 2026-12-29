@@ -62,7 +62,9 @@ class AgentGraphEngine(
     private val hookEngine: HookEngine? = null,
     private val llmClientForConfigProvider: ((LlmConfig) -> LlmClient)? = null,
     private val secretHydrator: (LlmConfig) -> LlmConfig = { it },
-    private val activePersonaPromptProvider: () -> String = { "" }
+    private val activePersonaPromptProvider: () -> String = { "" },
+    private val activeOutputStylePromptProvider: () -> String = { "" },
+    private val workspaceTrustedProvider: () -> Boolean = { true }
 ) {
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private val snapshotManager = SnapshotRewindManager(workspaceDir, fileAccessManager, json)
@@ -152,6 +154,18 @@ class AgentGraphEngine(
         saveCheckpoint(state, parentId)
     }
 
+    fun recordThreadArtifact(threadId: String, artifact: AgentArtifactRecord) {
+        val latest = checkpointStore.getLatestCheckpoint(threadId) ?: return
+        val nextList = listOf(artifact) + latest.state.artifacts.filterNot { it.id == artifact.id }
+        saveCheckpoint(latest.state.copy(artifacts = nextList, updatedAtMs = System.currentTimeMillis()), latest.checkpointId)
+    }
+
+    fun recordThreadWorktree(threadId: String, worktree: SubagentWorktreeRecord) {
+        val latest = checkpointStore.getLatestCheckpoint(threadId) ?: return
+        val nextList = listOf(worktree) + latest.state.worktrees.filterNot { it.worktreeId == worktree.worktreeId }
+        saveCheckpoint(latest.state.copy(worktrees = nextList, updatedAtMs = System.currentTimeMillis()), latest.checkpointId)
+    }
+
     /**
      * Bug #2 Fix: Marks an active/canceled thread as STOPPED in SQLite so reopening the thread
      * never auto-restarts it, and optionally preserves partial streamed text/thinking so the user
@@ -198,9 +212,17 @@ class AgentGraphEngine(
      */
     fun compactThread(threadId: String, targetTokenBudget: Int = 900): AgentGraphState? {
         val latest = checkpointStore.getLatestCheckpoint(threadId) ?: return null
+        val preCompactNote = hookEngine?.evaluatePreCompact(workspaceTrustedProvider()).orEmpty()
         val compacted = TokenBudgetManager.compactMessages(latest.state.messages, targetTokenBudget)
+        val withHookNote = if (preCompactNote.isNotBlank()) {
+            compacted + ChatMessage(
+                id = "hook-precompact-${UUID.randomUUID().toString().take(8)}",
+                role = ChatRole.SYSTEM,
+                content = "[PreCompact Hook Context]: $preCompactNote"
+            )
+        } else compacted
         val nextState = latest.state.copy(
-            messages = compacted,
+            messages = withHookNote,
             updatedAtMs = System.currentTimeMillis()
         )
         saveCheckpoint(nextState, parentId = latest.checkpointId)
@@ -264,6 +286,10 @@ class AgentGraphEngine(
 
         if (restoreFiles && snapshotsToUndo.isNotEmpty()) {
             for (snap in snapshotsToUndo.asReversed()) {
+                if (snap.preForkReadOnly) {
+                    warnings.add("Protected '${snap.path}': modified before this conversation was forked")
+                    continue
+                }
                 if (!snap.skippedReason.isNullOrBlank()) {
                     warnings.add("Skipped rollback for '${snap.path}': ${snap.skippedReason}")
                     continue
@@ -299,6 +325,49 @@ class AgentGraphEngine(
         )
     }
 
+    /**
+     * Antigravity v2.42.0 / v2.43.0 Conversation Forking (`/fork` & "Fork from here"):
+     * Creates an independent child thread branching up to [upToMessageId] (inclusive, or the latest message
+     * when null), marking all inherited file rollback snapshots as [FileRollbackSnapshot.preForkReadOnly]
+     * so undoing/rewinding inside the forked thread never reverts files modified before the fork point.
+     */
+    fun forkThread(
+        sourceThreadId: String,
+        upToMessageId: String? = null,
+        newThreadId: String = "thread-${UUID.randomUUID().toString().take(8)}"
+    ): AgentGraphState? {
+        val latest = checkpointStore.getLatestCheckpoint(sourceThreadId) ?: return null
+        val src = latest.state
+        val cutIndex = if (upToMessageId.isNullOrBlank()) {
+            src.messages.lastIndex
+        } else {
+            src.messages.indexOfFirst { it.id == upToMessageId }.takeIf { it >= 0 } ?: src.messages.lastIndex
+        }
+        val forkedMessages = if (cutIndex >= 0) src.messages.take(cutIndex + 1) else emptyList()
+        val forkPointId = forkedMessages.lastOrNull()?.id
+        val protectedSnapshots = snapshotManager.markSnapshotsPreForkReadOnly(src.fileSnapshots)
+        val forkedState = src.copy(
+            threadId = newThreadId,
+            traceId = "tr-fork-${UUID.randomUUID().toString().take(8)}",
+            messages = forkedMessages,
+            userPrompt = forkedMessages.lastOrNull { it.role == ChatRole.USER }?.content.orEmpty(),
+            finalAnswer = forkedMessages.lastOrNull { it.role == ChatRole.ASSISTANT }?.content,
+            pendingApproval = null,
+            pendingQuestion = null,
+            pendingToolCalls = emptyList(),
+            pendingTeamSession = null,
+            fileSnapshots = protectedSnapshots,
+            status = GraphRunStatus.COMPLETED,
+            currentNode = GraphNodeName.END,
+            errorMessage = null,
+            forkedFromThreadId = sourceThreadId,
+            forkPointMessageId = forkPointId,
+            updatedAtMs = System.currentTimeMillis()
+        )
+        saveCheckpoint(forkedState, parentId = null)
+        return forkedState
+    }
+
     fun startRun(
         threadId: String,
         userPrompt: String,
@@ -321,10 +390,17 @@ class AgentGraphEngine(
         val rawHistory = previousState?.messages?.takeIf { it.isNotEmpty() } ?: existingMessages
         val baseHistory = sanitizeToolMessageHistory(rawHistory)
 
+        val sessionStartContext = if (baseHistory.isEmpty() && subagentDepth == 0) {
+            hookEngine?.evaluateSessionStart(workspaceTrustedProvider()).orEmpty()
+        } else ""
+        val effectiveUserPrompt = if (sessionStartContext.isNotBlank()) {
+            "[SessionStart Hook Context]: $sessionStartContext\n\n$userPrompt"
+        } else userPrompt
+
         val initialMessages = baseHistory + ChatMessage(
             id = "msg-${UUID.randomUUID().toString().take(8)}",
             role = ChatRole.USER,
-            content = userPrompt,
+            content = effectiveUserPrompt,
             attachedChips = attachedChips,
             attachments = attachments
         )
@@ -353,6 +429,9 @@ class AgentGraphEngine(
             plan = previousState?.plan,
             sessionAllowedTools = inheritedSessionAllowed,
             fileSnapshots = previousState?.fileSnapshots.orEmpty(),
+            artifacts = previousState?.artifacts.orEmpty(),
+            worktrees = previousState?.worktrees.orEmpty(),
+            swarmBoard = previousState?.swarmBoard.orEmpty(),
             untrustedTaint = previousState?.untrustedTaint == true,
             privateDataTaint = previousState?.privateDataTaint == true,
             currentNode = startNode,
@@ -609,7 +688,8 @@ class AgentGraphEngine(
                         specialistRole = specialistRole,
                         workspaceDir = workspaceDir,
                         ragBlock = ragPack.block,
-                        personaPrompt = if (specialistRole == null) activePersonaPromptProvider() else ""
+                        personaPrompt = if (specialistRole == null) activePersonaPromptProvider() else "",
+                        outputStylePrompt = if (specialistRole == null) activeOutputStylePromptProvider() else ""
                     )
                     val reqMessages = listOf(ChatMessage("sys-agent", ChatRole.SYSTEM, systemPrompt)) + dedupHistory
                     val effectiveMaxTokens = if (llmConfig.providerType == ModelProviderType.OPENAI_COMPATIBLE) {
@@ -689,7 +769,12 @@ class AgentGraphEngine(
                         perfSummary = perfSummary,
                         durationMs = elapsedMs,
                         modelLabel = resolvedModelLabel,
-                        runtimeInfo = resolvedRuntime
+                        runtimeInfo = resolvedRuntime,
+                        promptTokens = resp.promptTokens,
+                        completionTokens = resp.completionTokens,
+                        cachedTokens = resp.cachedTokens,
+                        cacheWriteTokens = resp.cacheWriteTokens,
+                        citations = resp.citations
                     )
                     emit(GraphStreamEvent.AssistantMessage(assistantMsg))
 
@@ -884,12 +969,12 @@ class AgentGraphEngine(
                     val parallelBatch = mutableListOf<ToolCallRequest>()
                     parallelBatch.add(firstCall)
                     val firstDef = toolRegistry.get(firstCall.name)?.definition
-                    val firstCanParallel = firstCall.name != "ask_user" && firstCall.name != "update_plan" &&
+                    val firstCanParallel = firstCall.name !in setOf("ask_user", "ask_question", "update_plan") &&
                         firstDef?.riskLevel in setOf(ToolRiskLevel.READ_ONLY, ToolRiskLevel.NETWORK_READ)
                     if (firstCanParallel && state.pendingToolCalls.size > 1) {
                         for (candidate in state.pendingToolCalls.drop(1)) {
                             val cDef = toolRegistry.get(candidate.name)?.definition
-                            val isReadOnly = candidate.name != "ask_user" && candidate.name != "update_plan" &&
+                            val isReadOnly = candidate.name !in setOf("ask_user", "ask_question", "update_plan") &&
                                 cDef?.riskLevel in setOf(ToolRiskLevel.READ_ONLY, ToolRiskLevel.NETWORK_READ)
                             if (!isReadOnly) break
                             val cDecision = controlsNode.evaluate(state, candidate, llmClient, llmConfig)
@@ -922,7 +1007,12 @@ class AgentGraphEngine(
                         var untrusted = state.untrustedTaint
                         var privateTaint = state.privateDataTaint
 
+                        var latestFocus = state.activeFocus
                         for (out in batchOutcomes) {
+                            out.updatedFocus?.takeIf { it.isNotBlank() }?.let { f ->
+                                latestFocus = f
+                                emit(GraphStreamEvent.FocusUpdated(f))
+                            }
                             out.injectionWarning?.let { w ->
                                 newWarnings.add(w)
                                 emit(GraphStreamEvent.GuardrailWarning(w))
@@ -968,6 +1058,7 @@ class AgentGraphEngine(
                         state = state.copy(
                             policy = updatedBatchPolicy,
                             activeLoadedSkills = nextBatchSkillNames,
+                            activeFocus = latestFocus,
                             pendingToolCalls = remaining,
                             messages = newMessages,
                             lastToolResults = batchOutcomes.map { it.result },
@@ -1008,6 +1099,9 @@ class AgentGraphEngine(
                     if (inlinePlanUpdate != null) {
                         emit(GraphStreamEvent.PlanUpdated(inlinePlanUpdate))
                     }
+                    val nextFocus = outcome.updatedFocus?.takeIf { it.isNotBlank() }?.also { f ->
+                        emit(GraphStreamEvent.FocusUpdated(f))
+                    } ?: state.activeFocus
                     if (outcome.postValidationIssues.isNotEmpty()) {
                         val warn = "Post-tool validation failed: ${outcome.postValidationIssues.joinToString("; ") { it.message }}"
                         newWarnings.add(warn)
@@ -1064,6 +1158,7 @@ class AgentGraphEngine(
                     state = state.copy(
                         policy = nextSinglePolicy,
                         activeLoadedSkills = nextSingleSkills,
+                        activeFocus = nextFocus,
                         plan = inlinePlanUpdate ?: state.plan,
                         pendingQuestion = askedQuestion,
                         pendingToolCalls = if (askedQuestion != null) emptyList() else remaining,

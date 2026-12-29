@@ -28,6 +28,7 @@ sealed class TimelineEntry {
         override val key: String,
         val steps: List<ChatMessage>,
         val toolCount: Int,
+        val subagentCount: Int = 0,
         val totalDurationMs: Long,
         val lastPerfSummary: String,
         val unresolvedError: Boolean,
@@ -72,11 +73,16 @@ object TurnTimelineGrouper {
             val latestPlan = toolSteps.lastOrNull { it.planSnapshot != null }?.planSnapshot
             lastTurnSources = extractCitationsFromToolSteps(toolSteps)
 
+            val subagentCount = toolSteps.count {
+                it.toolName == "delegate_subagent" || it.toolName == "run_workflow" || it.toolName == "swarm_post"
+            }
+
             result.add(
                 TimelineEntry.ActivityGroup(
                     key = "act_${steps.first().id}_${steps.size}",
                     steps = steps,
                     toolCount = toolSteps.size,
+                    subagentCount = subagentCount,
                     totalDurationMs = totalMs,
                     lastPerfSummary = lastPerf,
                     unresolvedError = unresolved,

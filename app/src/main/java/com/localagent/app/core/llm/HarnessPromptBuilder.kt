@@ -58,17 +58,33 @@ object HarnessPromptBuilder {
         specialistRole: SpecialistRole? = null,
         workspaceDir: File? = null,
         ragBlock: String = "",
-        personaPrompt: String = ""
+        personaPrompt: String = "",
+        outputStylePrompt: String = ""
     ): String {
         val compact = isCompactLocalTier(config)
         val staticCore = buildStaticBehavioralCore(specialistRole, compact)
         val personaBlock = personaPrompt.trim().take(if (compact) 320 else 900)
-        val agentsInstructions = loadAgentsInstructions(workspaceDir, maxChars = if (compact) 450 else 1600)
+        val styleBlock = outputStylePrompt.trim().take(if (compact) 260 else 750)
+        val touchedPaths = buildSet {
+            state.fileSnapshots.forEach { add(it.path) }
+            state.messages.takeLast(6).forEach { m ->
+                addAll(com.localagent.app.core.skills.UnifiedRulesAndMemoryEngine.extractReferencedPaths(m.content))
+            }
+        }
+        val rulesBundle = com.localagent.app.core.skills.UnifiedRulesAndMemoryEngine.loadRulesBundle(
+            workspaceDir = workspaceDir,
+            userQuery = state.userPrompt,
+            touchedPaths = touchedPaths,
+            maxChars = if (compact) 550 else 16_000,
+            maxTokensBudget = if (compact) 180 else com.localagent.app.core.skills.UnifiedRulesAndMemoryEngine.CLOUD_RULES_TOKEN_BUDGET
+        )
+        val agentsInstructions = rulesBundle.injectedBlock
         val envBlock = buildEnvironmentSnapshot(state.policy, workspaceDir, compact, config)
         val progressiveIndex = if (!compact && workspaceDir != null) {
             listOf(
                 SkillEngine(workspaceDir).buildCompactSkillIndex(),
-                CustomAgentRegistry(workspaceDir).buildCompactIndex()
+                CustomAgentRegistry(workspaceDir).buildCompactIndex(),
+                rulesBundle.progressiveIndexBlock
             ).filter { it.isNotBlank() }.joinToString("\n\n")
         } else ""
 
@@ -76,7 +92,7 @@ object HarnessPromptBuilder {
         val memoryBlock = loadRelevantMemory(
             workspaceDir = workspaceDir,
             query = state.userPrompt,
-            maxChars = if (compact) 450 else 1400
+            maxChars = if (compact) 450 else 1600
         )
         val planBlock = state.plan?.let { p ->
             val steps = p.steps.joinToString("\n") { s ->
@@ -92,7 +108,7 @@ object HarnessPromptBuilder {
             "Active Plan (rev ${p.revision} — ${p.goal}):\n$steps"
         }.orEmpty()
 
-        return listOf(staticCore, personaBlock, agentsInstructions, envBlock, progressiveIndex, memoryBlock, planBlock, ragBlock)
+        return listOf(staticCore, personaBlock, styleBlock, agentsInstructions, envBlock, progressiveIndex, memoryBlock, planBlock, ragBlock)
             .filter { it.isNotBlank() }
             .joinToString("\n\n")
     }
@@ -125,6 +141,7 @@ object HarnessPromptBuilder {
                - Format paths, identifiers, and commands in Markdown backticks; cite real URLs as clickable `[Title](https://...)` links.
             2. Smart Tool Routing & Parallel Mastery:
                - For prices, product comparisons, specs, or multi-source web lookups -> prefer `deep_research(topic, queries=[...])` in ONE parallel call, or emit multiple read-only calls (`web_search`, `web_fetch(..., focusQuery=...)`, `file_read`) in the SAME turn so the harness runs them concurrently.
+               - Built-in Chromium browser tools (`browser_open`, `browser_read_page`, `browser_click`, `browser_fill`, `browser_scroll`, `browser_screenshot`) run persistently in the background without requiring the user to open the Browser overlay first. Use element indices from `browser_read_page` to click/fill interactively; if a page reports `[HUMAN HANDOFF REQUIRED]` (login wall or CAPTCHA), ask the user to open the Live Browser overlay to sign in or verify manually, then resume seamlessly using the saved session.
                - For calculations, CSV/JSON transforms, data analysis, regex, or algorithm verification -> use `code_exec` (sandboxed on-device JS) instead of guessing math in prose.
                - Reserve `github_*` tools STRICTLY for software repositories, issues, PRs, and source code.
                - Never repeat the same search tool more than twice if it returns empty results — pivot to `web_search` / `deep_research` or call `ask_user`.
@@ -195,18 +212,16 @@ object HarnessPromptBuilder {
         }.trimEnd()
     }
 
-    fun loadAgentsInstructions(workspaceDir: File?, maxChars: Int = 1600): String {
+    fun loadAgentsInstructions(workspaceDir: File?, maxChars: Int = 1600, userQuery: String = ""): String {
         if (workspaceDir == null || !workspaceDir.exists()) return ""
-        val agentsFile = File(workspaceDir, "AGENTS.md")
-        if (!agentsFile.exists() || !agentsFile.isFile) return ""
-        val text = runCatching { agentsFile.readText(Charsets.UTF_8).trim() }.getOrDefault("")
-        if (text.isEmpty()) return ""
-        return "Workspace Instructions ([AGENTS.md]):\n${text.take(maxChars)}"
+        return com.localagent.app.core.skills.UnifiedRulesAndMemoryEngine
+            .loadRulesBundle(workspaceDir = workspaceDir, userQuery = userQuery, maxChars = maxChars)
+            .injectedBlock
     }
 
     /**
-     * Relevance-ranked + recency-aware memory loader for `.harness/memory.md`.
-     * Prevents newer or query-relevant memories from being silently dropped when memory grows large.
+     * Relevance-ranked + recency-aware memory loader across `.harness/memory.md` and
+     * topic files in `.harness/memory/<topic>.md` (shared across forks & worktrees).
      */
     fun loadRelevantMemory(
         workspaceDir: File?,
@@ -214,22 +229,19 @@ object HarnessPromptBuilder {
         maxChars: Int = 1400
     ): String {
         if (workspaceDir == null || !workspaceDir.exists()) return ""
-        val memFile = File(workspaceDir, ".harness/memory.md")
-        if (!memFile.exists() || !memFile.isFile) return ""
-        val raw = runCatching { memFile.readText(Charsets.UTF_8).trim() }.getOrDefault("")
-        if (raw.isEmpty()) return ""
-        if (raw.length <= maxChars) {
-            return "Persistent Memory ([memory.md]):\n$raw"
+        val allEntries = com.localagent.app.core.skills.UnifiedRulesAndMemoryEngine.loadAllMemoryBullets(workspaceDir)
+        if (allEntries.isEmpty()) return ""
+        val formattedAll = allEntries.map { (src, line) ->
+            if (src == "memory.md") line else "($src) $line"
+        }
+        val joinedRaw = formattedAll.joinToString("\n")
+        if (joinedRaw.length <= maxChars) {
+            return "Persistent Memory ([memory.md]):\n$joinedRaw"
         }
 
-        val bullets = raw.lines()
-            .map { it.trim() }
-            .filter { it.isNotEmpty() && !it.startsWith("#") }
-        if (bullets.isEmpty()) return "Persistent Memory ([memory.md]):\n${raw.take(maxChars)}"
-
         val queryVec = if (query.isNotBlank()) LocalEmbedder.embed(query) else emptyList()
-        val total = bullets.size.coerceAtLeast(1)
-        val ranked = bullets.mapIndexed { idx, line ->
+        val total = formattedAll.size.coerceAtLeast(1)
+        val ranked = formattedAll.mapIndexed { idx, line ->
             val recencyBoost = 0.25 * (idx.toDouble() / total.toDouble())
             val semantic = if (queryVec.isNotEmpty()) {
                 LocalEmbedder.cosineSimilarity(queryVec, LocalEmbedder.embed(line))
@@ -246,7 +258,7 @@ object HarnessPromptBuilder {
             if (used >= maxChars - 40) break
         }
         val ordered = selected.sortedBy { it.first }.joinToString("\n") { it.second }
-        val omitted = (bullets.size - selected.size).coerceAtLeast(0)
+        val omitted = (formattedAll.size - selected.size).coerceAtLeast(0)
         val suffix = if (omitted > 0) "\n...($omitted older memories omitted — use `memory_search` to inspect all)" else ""
         return "Persistent Memory ([memory.md]):\n$ordered$suffix"
     }

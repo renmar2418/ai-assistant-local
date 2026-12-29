@@ -44,11 +44,13 @@ class OpenAiCompatibleClient(
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
     private val anthropicClient = AnthropicMessagesClient(httpClient)
 
-    private fun buildRequestBody(
+    internal fun buildRequestBody(
         request: LlmRequest,
         stream: Boolean,
         includeStreamOptions: Boolean = stream,
-        forceXmlTools: Boolean = false
+        forceXmlTools: Boolean = false,
+        reasoningEffortOverride: String? = null,
+        omitReasoningEffort: Boolean = false
     ): String {
         val cfg = request.config
         val baseMessages = if (forceXmlTools && request.tools.isNotEmpty()) {
@@ -57,10 +59,15 @@ class OpenAiCompatibleClient(
             request.messages
         }
         val compacted = TokenBudgetManager.compactMessages(baseMessages, cfg.contextLength)
+        val effectiveEffort = if (omitReasoningEffort) null
+            else (reasoningEffortOverride ?: cfg.thinkingEffort.apiValue).takeIf { it.isNotBlank() }
         val bodyJson = buildJsonObject {
             put("model", cfg.modelName)
             put("temperature", cfg.temperature)
             put("max_tokens", cfg.maxTokens)
+            if (effectiveEffort != null) {
+                put("reasoning_effort", effectiveEffort)
+            }
             if (stream) {
                 put("stream", true)
                 if (includeStreamOptions) {
@@ -171,19 +178,41 @@ class OpenAiCompatibleClient(
         return executeGenerate(request, normalizedBase, forceXmlTools = false)
     }
 
+    private fun isReasoningEffortUnsupportedBody(body: String): Boolean {
+        val lower = body.lowercase()
+        return lower.contains("reasoning_effort") ||
+            lower.contains("xhigh") ||
+            lower.contains("thinking") ||
+            (lower.contains("unsupported") && lower.contains("effort")) ||
+            (lower.contains("unknown") && lower.contains("parameter") && lower.contains("reasoning"))
+    }
+
     private suspend fun executeGenerate(
         request: LlmRequest,
         normalizedBase: String,
-        forceXmlTools: Boolean
+        forceXmlTools: Boolean,
+        reasoningEffortOverride: String? = null,
+        omitReasoningEffort: Boolean = false
     ): LlmResponse = coroutineScope {
         val start = System.currentTimeMillis()
         val cfg = request.config
         val endpoint = "$normalizedBase/chat/completions"
         val compacted = TokenBudgetManager.compactMessages(request.messages, cfg.contextLength)
+        val sentEffort = if (omitReasoningEffort) null
+            else (reasoningEffortOverride ?: cfg.thinkingEffort.apiValue).takeIf { it.isNotBlank() }
 
         val reqBuilder = Request.Builder()
             .url(endpoint)
-            .post(buildRequestBody(request, stream = false, includeStreamOptions = false, forceXmlTools = forceXmlTools).toRequestBody(jsonMediaType))
+            .post(
+                buildRequestBody(
+                    request = request,
+                    stream = false,
+                    includeStreamOptions = false,
+                    forceXmlTools = forceXmlTools,
+                    reasoningEffortOverride = reasoningEffortOverride,
+                    omitReasoningEffort = omitReasoningEffort
+                ).toRequestBody(jsonMediaType)
+            )
         applyCommonHeaders(reqBuilder, normalizedBase, cfg.apiKey)
 
         val call = httpClient.newCall(reqBuilder.build())
@@ -195,8 +224,15 @@ class OpenAiCompatibleClient(
                 call.execute().use { resp ->
                     val rawBody = resp.body?.string().orEmpty()
                     if (!resp.isSuccessful) {
+                        if (sentEffort != null && resp.code in setOf(400, 422) && isReasoningEffortUnsupportedBody(rawBody)) {
+                            return@withContext if (sentEffort == "xhigh") {
+                                executeGenerate(request, normalizedBase, forceXmlTools, reasoningEffortOverride = "high", omitReasoningEffort = false)
+                            } else {
+                                executeGenerate(request, normalizedBase, forceXmlTools, reasoningEffortOverride = null, omitReasoningEffort = true)
+                            }
+                        }
                         if (!forceXmlTools && request.tools.isNotEmpty() && resp.code in setOf(400, 422) && isToolUnsupportedBody(rawBody)) {
-                            return@withContext executeGenerate(request, normalizedBase, forceXmlTools = true)
+                            return@withContext executeGenerate(request, normalizedBase, forceXmlTools = true, reasoningEffortOverride = reasoningEffortOverride, omitReasoningEffort = omitReasoningEffort)
                         }
                         throw IllegalStateException(formatHttpError(endpoint, resp.code, rawBody, resp.header("Retry-After")))
                     }
@@ -221,17 +257,30 @@ class OpenAiCompatibleClient(
         request: LlmRequest,
         normalizedBase: String,
         includeStreamOptions: Boolean,
-        forceXmlTools: Boolean
+        forceXmlTools: Boolean,
+        reasoningEffortOverride: String? = null,
+        omitReasoningEffort: Boolean = false
     ): Flow<LlmStreamChunk> = channelFlow {
         val start = System.currentTimeMillis()
         val cfg = request.config
         val endpoint = "$normalizedBase/chat/completions"
         val compacted = TokenBudgetManager.compactMessages(request.messages, cfg.contextLength)
+        val sentEffort = if (omitReasoningEffort) null
+            else (reasoningEffortOverride ?: cfg.thinkingEffort.apiValue).takeIf { it.isNotBlank() }
 
         val reqBuilder = Request.Builder()
             .url(endpoint)
             .header("Accept", "text/event-stream")
-            .post(buildRequestBody(request, stream = true, includeStreamOptions = includeStreamOptions, forceXmlTools = forceXmlTools).toRequestBody(jsonMediaType))
+            .post(
+                buildRequestBody(
+                    request = request,
+                    stream = true,
+                    includeStreamOptions = includeStreamOptions,
+                    forceXmlTools = forceXmlTools,
+                    reasoningEffortOverride = reasoningEffortOverride,
+                    omitReasoningEffort = omitReasoningEffort
+                ).toRequestBody(jsonMediaType)
+            )
         applyCommonHeaders(reqBuilder, normalizedBase, cfg.apiKey)
 
         val call = httpClient.newCall(reqBuilder.build())
@@ -243,10 +292,20 @@ class OpenAiCompatibleClient(
             withContext(Dispatchers.IO) {
                 var retryWithoutStreamOptions = false
                 var retryWithXmlTools = false
+                var retryDowngradeEffort = false
+                var retryOmitEffort = false
 
                 call.execute().use { resp ->
                     if (!resp.isSuccessful) {
                         val errBody = resp.body?.string().orEmpty()
+                        if (sentEffort != null && resp.code in setOf(400, 422) && isReasoningEffortUnsupportedBody(errBody)) {
+                            if (sentEffort == "xhigh") {
+                                retryDowngradeEffort = true
+                            } else {
+                                retryOmitEffort = true
+                            }
+                            return@use
+                        }
                         if (includeStreamOptions && resp.code in setOf(400, 422) && errBody.contains("stream_options", ignoreCase = true)) {
                             retryWithoutStreamOptions = true
                             return@use
@@ -273,6 +332,7 @@ class OpenAiCompatibleClient(
                     val toolAccum = LinkedHashMap<Int, ToolCallAccumulator>()
                     var promptTokens = 0
                     var completionTokens = 0
+                    var cachedTokens = 0
                     var reportedModel: String? = null
 
                     val reader = BufferedReader(InputStreamReader(resp.body!!.byteStream(), Charsets.UTF_8))
@@ -297,6 +357,8 @@ class OpenAiCompatibleClient(
                         root["usage"]?.jsonObject?.let { u ->
                             u["prompt_tokens"]?.jsonPrimitive?.intOrNull?.let { promptTokens = it }
                             u["completion_tokens"]?.jsonPrimitive?.intOrNull?.let { completionTokens = it }
+                            (u["prompt_tokens_details"]?.jsonObject?.get("cached_tokens")?.jsonPrimitive?.intOrNull
+                                ?: u["prompt_cache_hit_tokens"]?.jsonPrimitive?.intOrNull)?.let { cachedTokens = it }
                         }
                         val delta = root["choices"]?.jsonArray?.firstOrNull()?.jsonObject?.get("delta")?.jsonObject ?: continue
 
@@ -391,6 +453,7 @@ class OpenAiCompatibleClient(
                                 toolCalls = if (parsedCalls.isNotEmpty()) parsedCalls else fallbackCalls,
                                 promptTokens = if (promptTokens > 0) promptTokens else TokenBudgetManager.estimateTokens(compacted),
                                 completionTokens = compToks,
+                                cachedTokens = cachedTokens,
                                 tokensPerSec = tps,
                                 latencyMs = elapsed,
                                 providerName = "${runtimeInfo.providerId} (${runtimeInfo.effectiveModelId()}$modeTag)",
@@ -400,10 +463,14 @@ class OpenAiCompatibleClient(
                     )
                 }
 
-                if (retryWithoutStreamOptions) {
-                    streamOpenAi(request, normalizedBase, includeStreamOptions = false, forceXmlTools = forceXmlTools).collect { send(it) }
+                if (retryDowngradeEffort) {
+                    streamOpenAi(request, normalizedBase, includeStreamOptions = includeStreamOptions, forceXmlTools = forceXmlTools, reasoningEffortOverride = "high", omitReasoningEffort = false).collect { send(it) }
+                } else if (retryOmitEffort) {
+                    streamOpenAi(request, normalizedBase, includeStreamOptions = includeStreamOptions, forceXmlTools = forceXmlTools, reasoningEffortOverride = null, omitReasoningEffort = true).collect { send(it) }
+                } else if (retryWithoutStreamOptions) {
+                    streamOpenAi(request, normalizedBase, includeStreamOptions = false, forceXmlTools = forceXmlTools, reasoningEffortOverride = reasoningEffortOverride, omitReasoningEffort = omitReasoningEffort).collect { send(it) }
                 } else if (retryWithXmlTools) {
-                    streamOpenAi(request, normalizedBase, includeStreamOptions = includeStreamOptions, forceXmlTools = true).collect { send(it) }
+                    streamOpenAi(request, normalizedBase, includeStreamOptions = includeStreamOptions, forceXmlTools = true, reasoningEffortOverride = reasoningEffortOverride, omitReasoningEffort = omitReasoningEffort).collect { send(it) }
                 }
             }
         } finally {
@@ -474,12 +541,16 @@ class OpenAiCompatibleClient(
             config = request.config,
             reportedModel = reportedModel
         )
+        val cachedToks = usage?.get("prompt_tokens_details")?.jsonObject?.get("cached_tokens")?.jsonPrimitive?.intOrNull
+            ?: usage?.get("prompt_cache_hit_tokens")?.jsonPrimitive?.intOrNull
+            ?: 0
         return LlmResponse(
             content = cleanContent,
             thinking = combinedThink,
             toolCalls = if (parsedCalls.isNotEmpty()) parsedCalls else fallbackCalls,
             promptTokens = usage?.get("prompt_tokens")?.jsonPrimitive?.intOrNull ?: TokenBudgetManager.estimateTokens(compacted),
             completionTokens = usage?.get("completion_tokens")?.jsonPrimitive?.intOrNull ?: TokenBudgetManager.estimateTokens(rawContent),
+            cachedTokens = cachedToks,
             latencyMs = System.currentTimeMillis() - start,
             providerName = "${runtimeInfo.providerId} (${runtimeInfo.effectiveModelId()})",
             runtimeInfo = runtimeInfo

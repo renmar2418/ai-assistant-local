@@ -24,6 +24,7 @@ data class ExecutedToolOutcome(
     val updatedPlan: ExecutionPlan?,
     val askedQuestion: PendingUserQuestion?,
     val loadedSkill: LoadedSkillScope? = null,
+    val updatedFocus: String? = null,
     val result: ToolCallResult,
     val injectionWarning: String?,
     val postValidationIssues: List<HookValidationIssue>,
@@ -55,6 +56,7 @@ class ToolExecutionBatcher(
         var inlinePlan: ExecutionPlan? = null
         var askedQuestion: PendingUserQuestion? = null
         var loadedSkill: LoadedSkillScope? = null
+        var updatedFocus: String? = null
         var diagnosticHint: String? = null
 
         val result = if (tool == null) {
@@ -69,17 +71,19 @@ class ToolExecutionBatcher(
             inlinePlan = res.updatedPlan
             askedQuestion = res.askedQuestion
             loadedSkill = res.loadedSkill
+            updatedFocus = res.updatedFocus
             diagnosticHint = res.diagnosticHint
-            rawUnframed = res.output
+            val redactedOut = hookEngine?.redactToolOutput(call.name, res.output) ?: res.output
+            rawUnframed = redactedOut
 
             val truncatedOut = if (res.success) {
                 TokenBudgetManager.truncateToolOutputWithSpill(
-                    output = res.output,
+                    output = redactedOut,
                     toolCallId = call.id,
                     maxChars = maxToolChars,
                     scratchDir = scratchDir
                 )
-            } else res.output
+            } else redactedOut
 
             val formattedOut = if (res.success && res.untrustedContent) {
                 GuardrailsEngine.frameUntrustedContent(call.name, truncatedOut)
@@ -152,6 +156,7 @@ class ToolExecutionBatcher(
             updatedPlan = inlinePlan,
             askedQuestion = askedQuestion,
             loadedSkill = loadedSkill,
+            updatedFocus = updatedFocus,
             result = result,
             injectionWarning = injectionWarning,
             postValidationIssues = postValidationIssues,

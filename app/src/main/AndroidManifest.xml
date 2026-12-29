@@ -61,6 +61,12 @@
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="*/*" />
             </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="antigravity-local" />
+            </intent-filter>
             <meta-data
                 android:name="android.app.shortcuts"
                 android:resource="@xml/shortcuts" />
@@ -113,6 +119,29 @@
             android:name=".core.runtime.AgentRuntimeService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
+
+        <!-- Antigravity Mobile Android Quick Settings Tiles -->
+        <service
+            android:name=".core.runtime.NewRunTileService"
+            android:exported="true"
+            android:icon="@android:drawable/ic_input_add"
+            android:label="New AI Run"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+
+        <service
+            android:name=".core.runtime.VoiceRunTileService"
+            android:exported="true"
+            android:icon="@android:drawable/ic_btn_speak_now"
+            android:label="Voice AI Run"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
 
         <receiver
             android:name=".core.runtime.TermuxResultReceiver"

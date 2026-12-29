@@ -301,6 +301,16 @@ fun ToolsAndContextSheet(
 
                 // Built-in Workspace Overlays
                 PlusMenuActionRow(
+                    icon = Icons.Default.DashboardCustomize,
+                    label = "Auxiliary Review Pane",
+                    subtitle = "Artifacts (${state.threadArtifacts.size}), Files Changed, Subagent Worktrees & Schedules",
+                    onClick = {
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onDismiss()
+                        onOpenOverlay(InChatOverlayTool.AUXILIARY)
+                    }
+                )
+                PlusMenuActionRow(
                     icon = Icons.Default.GraphicEq,
                     label = "Live Voice Mode",
                     subtitle = "Full-duplex conversation with hardware echo cancellation",
@@ -391,6 +401,22 @@ fun ToolsAndContextSheet(
                             .padding(horizontal = 10.dp, vertical = 4.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
+                        StudioSectionHeader("Claude Output Style (/output-style)")
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            state.availableOutputStyles.forEach { style ->
+                                FilterChip(
+                                    selected = state.studioPrefs.activeOutputStyleId.equals(style.id, ignoreCase = true),
+                                    onClick = { vm.selectOutputStyle(style.id) },
+                                    label = { Text(style.name, fontSize = 11.5.sp) }
+                                )
+                            }
+                        }
+
                         StudioSectionHeader("Response Style")
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             ExecutionStyle.entries.forEach { st ->

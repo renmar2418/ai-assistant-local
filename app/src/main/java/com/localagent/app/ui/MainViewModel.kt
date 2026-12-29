@@ -184,6 +184,22 @@ data class MainUiState(
     val usbOtgStatus: UsbOtgBridgeStatus = UsbOtgBridgeStatus(),
     val marketplaceItems: List<MarketplaceItem> = emptyList(),
     val installedMarketplaceIds: Set<String> = emptySet(),
+    // v1.4.13 Antigravity Dec 2026 Full Parity Suite
+    val activeSideQuestion: SideQuestionTurn? = null,
+    val availableThemes: List<com.localagent.app.core.theme.CustomThemePreset> = com.localagent.app.core.theme.CustomThemeManager.BUILT_IN_PRESETS,
+    val activeThemePreset: com.localagent.app.core.theme.CustomThemePreset = com.localagent.app.core.theme.CustomThemeManager.BUILT_IN_PRESETS.first(),
+    val activeProjectTrusted: Boolean = true,
+    val pausedPluginIds: Set<String> = emptySet(),
+    val pairedWorkstations: List<PairedWorkstation> = emptyList(),
+    val activeWorkstationId: String = "",
+    val swarmBoard: List<SwarmBoardMessage> = emptyList(),
+    // v1.4.14 Full Claude Code + Antigravity Beginner-to-Latest Suite
+    val activeFocus: String = "",
+    val threadArtifacts: List<AgentArtifactRecord> = emptyList(),
+    val threadWorktrees: List<SubagentWorktreeRecord> = emptyList(),
+    val customSchedules: List<com.localagent.app.core.runtime.CustomPromptSchedule> = emptyList(),
+    val availableOutputStyles: List<com.localagent.app.core.skills.OutputStylePreset> = com.localagent.app.core.skills.OutputStyleEngine.BUILT_IN_STYLES,
+    val mcpPrompts: List<com.localagent.app.core.mcp.McpDiscoveredPrompt> = emptyList(),
     val pendingUndo: UndoableDeleteBanner? = null,
     val statusBanner: String? = null
 )
@@ -232,15 +248,53 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     init {
         val persistedPolicy = container.loadPermissionPolicy()
         val persistedStudioPrefs = container.loadStudioUxPreferences()
+        val loadedThemes = container.customThemeManager.listThemes()
+        val activeTheme = container.customThemeManager.findById(persistedStudioPrefs.activeThemePresetId)
+        val stations = container.workstationBridgeManager.listWorkstations()
         AgentRuntimeService.updatePowerPrefs(persistedStudioPrefs.power)
         _uiState.update {
             it.copy(
                 llmConfig = container.currentLlmConfig,
                 policy = persistedPolicy,
                 studioPrefs = persistedStudioPrefs,
-                cpuTopology = container.cpuTopology
+                cpuTopology = container.cpuTopology,
+                availableThemes = loadedThemes,
+                activeThemePreset = activeTheme,
+                pairedWorkstations = stations,
+                activeWorkstationId = persistedStudioPrefs.activeWorkstationId,
+                pausedPluginIds = container.workspaceTrustManager.pausedPlugins()
             )
         }
+        container.activeProjectTrustProvider = {
+            val s = _uiState.value
+            val proj = s.projects.firstOrNull { it.id == s.activeProjectId }
+            container.workspaceTrustManager.isProjectTrusted(proj)
+        }
+        container.onCustomThemeActivated = { saved ->
+            selectThemePreset(saved.id)
+        }
+        container.onArtifactChanged = { tid, art ->
+            if (tid == _uiState.value.threadId) {
+                _uiState.update { cur ->
+                    cur.copy(threadArtifacts = listOf(art) + cur.threadArtifacts.filterNot { it.id == art.id })
+                }
+            }
+        }
+        container.onWorktreeChanged = { tid, wt ->
+            if (tid == _uiState.value.threadId) {
+                _uiState.update { cur ->
+                    cur.copy(threadWorktrees = listOf(wt) + cur.threadWorktrees.filterNot { it.worktreeId == wt.worktreeId })
+                }
+            }
+        }
+        container.onScheduleChanged = {
+            _uiState.update { it.copy(customSchedules = container.customScheduleManager.listSchedules()) }
+        }
+        container.browserController.policyProvider = { _uiState.value.policy }
+        container.persistentWebViewHost?.setDesktopMode(
+            persistedStudioPrefs.browserDesktopMode,
+            reloadIfChanged = false
+        )
         AgentRuntimeService.onStopRequested = { stopRun() }
         container.onFailoverNotice = { msg ->
             _uiState.update { it.copy(statusBanner = msg) }
@@ -250,20 +304,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         refreshMarketplaceCatalog()
         viewModelScope.launch {
             val tools = container.mcpClientManager.refreshAndRegisterAll()
+            val prompts = container.mcpClientManager.discoveredPrompts()
             _uiState.update {
                 it.copy(
                     discoveredMcpTools = tools,
                     mcpToolInfos = container.mcpClientManager.discoveredToolInfos(),
                     mcpResources = container.mcpClientManager.discoveredResources(),
+                    mcpPrompts = prompts,
                     mcpServerHealth = container.mcpClientManager.serverHealth()
                 )
             }
+            refreshAllState()
         }
     }
 
     override fun onCleared() {
         flushPendingDeleteBlocking()
-        container.usbOtgBridge.stop()
+        container.shutdown()
         AgentRuntimeService.onStopRequested = null
         container.onFailoverNotice = null
         super.onCleared()
@@ -286,9 +343,39 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
                 val usedTok = TokenBudgetManager.estimateTokens(cur.messages)
                 val maxTok = snap.llmConfig.contextLength.coerceAtLeast(1024)
+                val activeProj = cur.projects.firstOrNull { it.id == cur.activeProjectId }
+                val trusted = container.workspaceTrustManager.isProjectTrusted(activeProj)
+                val latestCp = runCatching { container.checkpointStore.getLatestCheckpoint(currentThreadId)?.state }.getOrNull()
+                val latestSwarm = latestCp?.swarmBoard ?: cur.swarmBoard
+                val diskArtifacts = runCatching { container.artifactManager.listArtifacts(currentThreadId) }.getOrDefault(emptyList())
+                val mergedArtifacts = (diskArtifacts + latestCp?.artifacts.orEmpty()).distinctBy { it.id }.sortedByDescending { it.updatedAtMs }
+                val latestWorktrees = latestCp?.worktrees ?: cur.threadWorktrees
+                val discoveredMcpPrompts = container.mcpClientManager.discoveredPrompts()
+                val mcpPromptSkills = discoveredMcpPrompts.map { mp ->
+                    HarnessSkill(
+                        command = mp.slashCommand,
+                        title = "MCP Prompt: ${mp.name} (${mp.serverName})",
+                        description = mp.description.ifBlank { "Run MCP prompt ${mp.name} from ${mp.serverName}" },
+                        filePath = "(mcp:${mp.serverId})",
+                        instructions = "",
+                        isRuntimeAction = true
+                    )
+                }
+                val combinedSkills = (snap.availableSkills + mcpPromptSkills).distinctBy { it.command.lowercase() }
                 cur.copy(
                     llmConfig = snap.llmConfig,
                     cpuTopology = container.cpuTopology,
+                    activeProjectTrusted = trusted,
+                    pausedPluginIds = container.workspaceTrustManager.pausedPlugins(),
+                    availableThemes = container.customThemeManager.listThemes(),
+                    activeThemePreset = container.customThemeManager.findById(cur.studioPrefs.activeThemePresetId),
+                    availableOutputStyles = container.outputStyleEngine.listStyles(),
+                    pairedWorkstations = container.workstationBridgeManager.listWorkstations(),
+                    swarmBoard = latestSwarm,
+                    threadArtifacts = mergedArtifacts,
+                    threadWorktrees = latestWorktrees,
+                    customSchedules = container.customScheduleManager.listSchedules(),
+                    mcpPrompts = discoveredMcpPrompts,
                     nativeBackendCompiled = snap.nativeBackendCompiled,
                     loadedGgufPath = snap.loadedGgufPath,
                     loadedLoraPath = snap.loadedLoraPath,
@@ -323,7 +410,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     activeProjectId = cur.activeProjectId?.takeIf { pid ->
                         pid !in pendingHiddenProjectIds && snap.projects.any { p -> p.id == pid }
                     } ?: snap.threadMetadata[cur.threadId]?.projectId?.takeIf { pid -> pid !in pendingHiddenProjectIds },
-                    availableSkills = snap.availableSkills,
+                    availableSkills = combinedSkills,
                     availablePersonas = snap.availablePersonas,
                     activePersonaId = snap.activePersonaId,
                     customAgents = snap.customAgents,
@@ -595,6 +682,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 guardrailWarnings = emptyList(),
                 multiAgentStatus = emptyMap(),
                 threadSnapshots = emptyList(),
+                threadArtifacts = emptyList(),
+                threadWorktrees = emptyList(),
+                activeFocus = "",
                 isRunning = false,
                 activeNodeLabel = "IDLE"
             )
@@ -632,6 +722,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     pendingQuestion = st.pendingQuestion,
                     guardrailWarnings = st.guardrailWarnings,
                     threadSnapshots = st.fileSnapshots.sortedByDescending { snap -> snap.timestampMs },
+                    threadArtifacts = (container.artifactManager.listArtifacts(hydrated.threadId) + st.artifacts).distinctBy { a -> a.id },
+                    threadWorktrees = st.worktrees,
+                    activeFocus = st.activeFocus,
                     activeSkillBadge = null,
                     activeTurnModelLabel = null,
                     lastPerfSummary = "",
@@ -687,14 +780,131 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if ((rawText.isEmpty() && attachedSkillCommands.isEmpty() && attachedMedia.isEmpty()) || _uiState.value.isRunning) return
         chatCoordinator.setQuotedMessage(null)
 
-        // 1) Resolve multi-skill commands (`/grill-me` + `/plan` stacked together, or `/compact`)
-        val resolvedSkills = container.skillEngine.resolveMultiPrompt(rawText, attachedSkillCommands)
-        if (resolvedSkills?.isCompactAction == true) {
-            compactCurrentThread()
+        // 0) Claude Code Instant Zero-LLM Prefixes (`!<shell>` and `#<memory>`)
+        if (attachedSkillCommands.isEmpty() && attachedMedia.isEmpty()) {
+            when (val instant = com.localagent.app.core.skills.UnifiedRulesAndMemoryEngine.parseInstantPrefix(rawText)) {
+                is com.localagent.app.core.skills.InstantComposerPrefix.ShellCommand -> {
+                    executeInstantShellPrefix(instant.command)
+                    return
+                }
+                is com.localagent.app.core.skills.InstantComposerPrefix.MemoryNote -> {
+                    executeInstantMemoryPrefix(instant.entry, instant.target, instant.topic)
+                    return
+                }
+                null -> Unit
+            }
+        }
+
+        // 0.5) MCP Prompt slash command (`/mcp:<server>:<prompt> [args]`)
+        val mcpSlashMatch = Regex("^/mcp:([a-zA-Z0-9_-]+):([a-zA-Z0-9_-]+)(?:\\s+(.*))?$", RegexOption.IGNORE_CASE)
+            .matchEntire(rawText.trim())
+        if (mcpSlashMatch != null) {
+            val srvId = mcpSlashMatch.groupValues[1]
+            val pName = mcpSlashMatch.groupValues[2]
+            val arg = mcpSlashMatch.groupValues[3].trim()
+            executeMcpPromptSlashCommand(srvId, pName, arg)
             return
         }
 
+        // 1) Resolve multi-skill commands (`/grill-me` + `/plan`, `/compact`, `/btw`, `/fork`, `/effort`, `/theme`, `/swarm`, `/init`, `/clear`, `/output-style`, `/doctor`, `/cost`, `/memory`, `/schedule`)
+        val resolvedSkills = container.skillEngine.resolveMultiPrompt(rawText, attachedSkillCommands)
+        val rtCmd = resolvedSkills?.runtimeActionCommand
+        if (rtCmd != null && rtCmd.startsWith("mcp:", ignoreCase = true)) {
+            val parts = rtCmd.split(':')
+            if (parts.size >= 3) {
+                executeMcpPromptSlashCommand(parts[1], parts[2], resolvedSkills.cleanedUserTask.trim())
+                return
+            }
+        }
+        when (rtCmd) {
+            "compact" -> {
+                compactCurrentThread()
+                return
+            }
+            "clear" -> {
+                clearCurrentSessionMessages()
+                return
+            }
+            "init" -> {
+                runInitBlueprintCommand(resolvedSkills.cleanedUserTask.trim())
+                return
+            }
+            "output-style" -> {
+                handleOutputStyleSlashCommand(resolvedSkills.cleanedUserTask.trim())
+                return
+            }
+            "doctor" -> {
+                runDoctorAuditCommand()
+                return
+            }
+            "cost", "usage" -> {
+                runSessionCostCommand()
+                return
+            }
+            "memory" -> {
+                runMemorySlashCommand(resolvedSkills.cleanedUserTask.trim())
+                return
+            }
+            "schedule" -> {
+                runScheduleSlashCommand(resolvedSkills.cleanedUserTask.trim())
+                return
+            }
+            "btw" -> {
+                val q = resolvedSkills.cleanedUserTask.trim()
+                if (q.isNotBlank()) askSideQuestion(q)
+                else _uiState.update { it.copy(statusBanner = "Usage: /btw <your side question>") }
+                return
+            }
+            "fork" -> {
+                forkConversation(upToMessageId = null, followUpPrompt = resolvedSkills.cleanedUserTask.trim())
+                return
+            }
+            "effort" -> {
+                val arg = resolvedSkills.cleanedUserTask.trim()
+                val parsed = com.localagent.app.core.llm.ThinkingEffort.fromToken(arg)
+                if (parsed != null) {
+                    setThinkingEffort(parsed)
+                } else {
+                    _uiState.update { it.copy(statusBanner = "Usage: /effort auto | low | medium | high | extra") }
+                }
+                return
+            }
+            "theme" -> {
+                val arg = resolvedSkills.cleanedUserTask.trim()
+                val matchedTheme = container.customThemeManager.listThemes().firstOrNull {
+                    it.id.equals(arg, ignoreCase = true) || it.name.equals(arg, ignoreCase = true)
+                }
+                if (arg.isEmpty()) {
+                    val names = container.customThemeManager.listThemes().joinToString(", ") { it.name }
+                    _uiState.update { it.copy(statusBanner = "Themes: $names · Use /theme <name or description>") }
+                    return
+                } else if (matchedTheme != null) {
+                    selectThemePreset(matchedTheme.id)
+                    return
+                }
+                // Otherwise fall through so the agent uses `create_theme` to generate the requested custom theme!
+            }
+            "swarm" -> {
+                setAgentMode(AgentMode.MULTI_AGENT)
+                val task = resolvedSkills.cleanedUserTask.trim()
+                if (task.isEmpty()) {
+                    _uiState.update { it.copy(statusBanner = "Swarm Team mode active — describe a task or open the Swarm board.") }
+                    return
+                }
+                // Fall through into Team multi-agent execution with Swarm board instructions
+            }
+        }
+
         val s = _uiState.value
+        // Evaluate Hooks v3 UserPromptSubmit before starting LLM execution
+        val promptHookVerdict = container.hookEngine.evaluateUserPromptSubmit(rawText, s.activeProjectTrusted)
+        val userPromptHookInjection = when (promptHookVerdict) {
+            is com.localagent.app.core.guardrails.UserPromptHookVerdict.Blocked -> {
+                _uiState.update { it.copy(statusBanner = promptHookVerdict.reason) }
+                return
+            }
+            is com.localagent.app.core.guardrails.UserPromptHookVerdict.Allowed -> promptHookVerdict.injectedContext
+        }
         val maxCtx = s.llmConfig.contextLength.coerceAtLeast(1024)
         val curUsed = TokenBudgetManager.estimateTokens(s.messages)
         val needsAutoCompact = s.messages.size >= 6 && curUsed > (maxCtx * 0.88).toInt()
@@ -835,7 +1045,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } else ""
 
             val baseEffective = resolvedSkills?.effectivePrompt ?: displayUserText
-            val effectivePrompt = listOf(projectPrefix, resolvedPins.block, baseEffective)
+            val hookPrefix = userPromptHookInjection.takeIf { it.isNotBlank() }?.let { "[UserPromptSubmit Hook Context]: $it" }.orEmpty()
+            val effectivePrompt = listOf(projectPrefix, hookPrefix, resolvedPins.block, baseEffective)
                 .filter { it.isNotBlank() }
                 .joinToString("\n\n")
 
@@ -1571,6 +1782,54 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun setThinkingEffort(effort: com.localagent.app.core.llm.ThinkingEffort) {
+        val nextCfg = container.currentLlmConfig.copy(thinkingEffort = effort)
+        container.persistLlmConfig(nextCfg)
+        _uiState.update {
+            it.copy(
+                llmConfig = nextCfg,
+                statusBanner = "Thinking effort set to ${effort.label}" +
+                    if (effort.apiValue.isNotBlank()) " (${effort.apiValue})" else ""
+            )
+        }
+    }
+
+    fun toggleOrchestratorMode(enabled: Boolean) {
+        val targets = _uiState.value.selectableModels
+        val cur = container.loadRoleRoutingConfig()
+        val next = if (enabled) {
+            val cloudTargets = targets.filter { it.providerType == ModelProviderType.OPENAI_COMPATIBLE }
+            val planner = cur.planningTargetId.takeIf { id -> targets.any { it.targetId == id } }
+                ?: cloudTargets.firstOrNull {
+                    val m = it.modelName.lowercase()
+                    m.contains("pro") || m.contains("opus") || m.contains("sonnet") || m.contains("r1") || m.contains("reasoner")
+                }?.targetId
+                ?: targets.firstOrNull()?.targetId.orEmpty()
+            val executor = cur.executionTargetId.takeIf { id -> targets.any { it.targetId == id } }
+                ?: cloudTargets.firstOrNull {
+                    val m = it.modelName.lowercase()
+                    it.targetId != planner && (m.contains("flash") || m.contains("lite") || m.contains("haiku") || m.contains("mini") || m.contains("instant"))
+                }?.targetId
+                ?: targets.firstOrNull { it.targetId != planner }?.targetId
+                ?: planner
+            cur.copy(
+                orchestratorEnabled = true,
+                planningTargetId = planner,
+                executionTargetId = executor,
+                subagentTargetId = cur.subagentTargetId.ifBlank { executor }
+            )
+        } else {
+            cur.copy(orchestratorEnabled = false)
+        }
+        container.saveRoleRoutingConfig(next)
+        _uiState.update {
+            it.copy(
+                roleRouting = next,
+                statusBanner = if (enabled) "Orchestrator active (Planner + fast Executor)" else "Orchestrator paused (using active model)"
+            )
+        }
+    }
+
     fun stopRun() {
         val snap = _uiState.value
         val streamSnap = _streamingState.value
@@ -1731,6 +1990,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     is GraphStreamEvent.QuestionAsked -> _uiState.update {
                         it.copy(pendingQuestion = ev.question)
                     }
+                    is GraphStreamEvent.FocusUpdated -> {
+                        _streamingState.update { it.copy(activeFocus = ev.focus) }
+                        _uiState.update { it.copy(activeFocus = ev.focus) }
+                    }
+                    is GraphStreamEvent.ArtifactSaved -> _uiState.update { cur ->
+                        cur.copy(threadArtifacts = listOf(ev.artifact) + cur.threadArtifacts.filterNot { it.id == ev.artifact.id })
+                    }
+                    is GraphStreamEvent.WorktreeUpdated -> _uiState.update { cur ->
+                        cur.copy(threadWorktrees = listOf(ev.worktree) + cur.threadWorktrees.filterNot { it.worktreeId == ev.worktree.worktreeId })
+                    }
                     is GraphStreamEvent.ToolStarted -> {
                         AgentRuntimeService.startOrUpdate(getApplication(), "Running ${ev.request.name}...")
                         _streamingState.update { it.copy(draftingToolName = ev.request.name) }
@@ -1757,6 +2026,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     is GraphStreamEvent.ApprovalRequired -> {
                         AgentRuntimeService.startOrUpdate(getApplication(), "Approval needed: ${ev.approval.toolCall.name}")
+                        AgentRuntimeService.notifyNeedsYou(
+                            context = getApplication(),
+                            title = "Approval required · ${ev.approval.category.label}",
+                            detail = "${ev.approval.toolCall.name}: ${ev.approval.reason}",
+                            redactLockScreen = _uiState.value.studioPrefs.redactLockScreenNotifications
+                        )
                         _streamingState.update { it.copy(isRunning = false, draftingToolName = null, activeNodeLabel = "HITL_PAUSE") }
                         _uiState.update {
                             it.copy(
@@ -1795,6 +2070,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     is GraphStreamEvent.RunCompleted -> {
                         AgentRuntimeService.finish(getApplication())
                         val elapsed = if (runStartMs > 0L) System.currentTimeMillis() - runStartMs else _streamingState.value.thoughtDurationMs
+                        if (elapsed >= 4_000L) {
+                            AgentRuntimeService.notifyFinishedRun(
+                                context = getApplication(),
+                                title = "Run completed",
+                                summary = ev.state.finalAnswer?.take(140).orEmpty().ifBlank { "Agent response ready" },
+                                redactLockScreen = _uiState.value.studioPrefs.redactLockScreenNotifications
+                            )
+                        }
                         _streamingState.value = StreamingUiState(isRunning = false, activeNodeLabel = "READY", thoughtDurationMs = elapsed, lastPerfSummary = _streamingState.value.lastPerfSummary)
                         _uiState.update {
                             it.copy(
@@ -1803,6 +2086,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 streamingThinking = "",
                                 draftingToolName = null,
                                 thoughtDurationMs = elapsed,
+                                swarmBoard = ev.state.swarmBoard,
                                 activeNodeLabel = "READY"
                             )
                         }
@@ -1860,12 +2144,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     // --- Browser ---
     fun openBrowserUrl(rawInput: String) {
-        val url = if (rawInput.startsWith("http://") || rawInput.startsWith("https://")) rawInput
-        else if (rawInput.contains(".") && !rawInput.contains(" ")) "https://$rawInput"
-        else "https://duckduckgo.com/?q=${java.net.URLEncoder.encode(rawInput, "UTF-8")}"
+        val trimmed = rawInput.trim()
+        if (trimmed.isBlank()) return
+        val url = if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) trimmed
+        else if (trimmed.contains(".") && !trimmed.contains(" ")) "https://$trimmed"
+        else "https://duckduckgo.com/?q=${java.net.URLEncoder.encode(trimmed, "UTF-8")}"
         viewModelScope.launch {
-            container.browserController.navigate(url, _uiState.value.policy)
+            container.browserController.navigate(url, _uiState.value.policy).onFailure { err ->
+                _uiState.update { it.copy(statusBanner = "Navigation blocked: ${err.message}") }
+            }
         }
+    }
+
+    fun dismissBrowserInterventionBanner() {
+        container.persistentWebViewHost?.flushCookies()
+        container.browserController.clearHumanInterventionNotice()
     }
 
     fun ingestCurrentBrowserPageToRag(collection: String = "default") {
@@ -2797,9 +3090,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // --- v1.4.11: Studio UX Prefs, 7-Language UI, Power Controls, Bridges, Marketplace & Launcher Icons ---
 
     fun updateStudioPrefs(transform: (StudioUxPreferences) -> StudioUxPreferences) {
-        val updated = transform(_uiState.value.studioPrefs)
+        val previous = _uiState.value.studioPrefs
+        val updated = transform(previous)
         _uiState.update { it.copy(studioPrefs = updated) }
         AgentRuntimeService.updatePowerPrefs(updated.power)
+        if (updated.browserDesktopMode != previous.browserDesktopMode) {
+            container.persistentWebViewHost?.setDesktopMode(
+                enabled = updated.browserDesktopMode,
+                reloadIfChanged = true
+            )
+        }
         viewModelScope.launch(Dispatchers.IO) {
             container.saveStudioUxPreferences(updated)
         }
@@ -2946,6 +3246,707 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 )
             }
+        }
+    }
+
+    // ==================== v1.4.13 Antigravity Dec 2026 Full Parity Actions ====================
+
+    fun askSideQuestion(question: String) {
+        val clean = question.trim()
+        if (clean.isEmpty()) return
+        val sideId = "btw-${UUID.randomUUID().toString().take(8)}"
+        _uiState.update {
+            it.copy(
+                activeSideQuestion = SideQuestionTurn(
+                    id = sideId,
+                    question = clean,
+                    isLoading = true,
+                    modelLabel = it.llmConfig.modelName
+                )
+            )
+        }
+        viewModelScope.launch {
+            val s = _uiState.value
+            val contextExcerpt = s.messages.takeLast(6).joinToString("\n") { m ->
+                "[${m.role.name}] ${m.content.take(360)}"
+            }
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val cfg = container.hydrateLlmConfigSecrets(container.currentLlmConfig)
+                    val client = container.clientForConfig(cfg, allowFailover = true)
+                    val resp = client.generate(
+                        LlmRequest(
+                            messages = listOf(
+                                ChatMessage(
+                                    "btw-sys",
+                                    ChatRole.SYSTEM,
+                                    "You are answering an ephemeral `/btw` side question. Be concise, direct, and factual. Do not call tools or alter files."
+                                ),
+                                ChatMessage(
+                                    "btw-usr",
+                                    ChatRole.USER,
+                                    buildString {
+                                        if (contextExcerpt.isNotBlank()) {
+                                            appendLine("Recent thread context (read-only):")
+                                            appendLine(contextExcerpt)
+                                            appendLine()
+                                        }
+                                        append("Side question: $clean")
+                                    }
+                                )
+                            ),
+                            tools = emptyList(),
+                            config = cfg.copy(maxTokens = minOf(cfg.maxTokens, 1024))
+                        )
+                    )
+                    resp.content.trim().ifBlank { "(No answer returned)" }
+                }
+            }
+            _uiState.update { cur ->
+                val active = cur.activeSideQuestion
+                if (active?.id != sideId) cur
+                else cur.copy(
+                    activeSideQuestion = result.fold(
+                        onSuccess = { ans -> active.copy(answer = ans, isLoading = false, error = null) },
+                        onFailure = { err -> active.copy(isLoading = false, error = err.message ?: "Side question failed") }
+                    )
+                )
+            }
+        }
+    }
+
+    fun dismissSideQuestion() {
+        _uiState.update { it.copy(activeSideQuestion = null) }
+    }
+
+    fun promoteSideQuestionToChat() {
+        val side = _uiState.value.activeSideQuestion ?: return
+        if (side.answer.isBlank()) return
+        val tid = _uiState.value.threadId
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                val curState = container.graphEngine.getLatestState(tid) ?: AgentGraphState(
+                    threadId = tid,
+                    traceId = "tr-btw-${UUID.randomUUID().toString().take(8)}",
+                    userPrompt = side.question,
+                    policy = _uiState.value.policy
+                )
+                val uMsg = ChatMessage(id = "msg-btw-u-${side.id}", role = ChatRole.USER, content = "/btw ${side.question}")
+                val aMsg = ChatMessage(
+                    id = "msg-btw-a-${side.id}",
+                    role = ChatRole.ASSISTANT,
+                    content = side.answer,
+                    modelLabel = side.modelLabel
+                )
+                container.graphEngine.saveExternalState(
+                    curState.copy(
+                        messages = curState.messages + uMsg + aMsg,
+                        finalAnswer = side.answer,
+                        status = GraphRunStatus.COMPLETED,
+                        updatedAtMs = System.currentTimeMillis()
+                    )
+                )
+            }
+            val updated = withContext(Dispatchers.IO) {
+                container.graphEngine.getLatestState(tid)?.messages?.filter { it.role != ChatRole.SYSTEM }.orEmpty()
+            }
+            _uiState.update {
+                it.copy(
+                    messages = updated,
+                    activeSideQuestion = null,
+                    statusBanner = "Promoted /btw side answer into conversation"
+                )
+            }
+            refreshAllState()
+        }
+    }
+
+    fun forkConversation(upToMessageId: String? = null, followUpPrompt: String = "") {
+        val srcId = _uiState.value.threadId
+        val srcProjectId = _uiState.value.activeProjectId
+        val srcTitle = _uiState.value.threadMetadata[srcId]?.customTitle?.takeIf { it.isNotBlank() }
+            ?: _uiState.value.messages.firstOrNull { it.role == ChatRole.USER }?.content?.take(36)
+            ?: "Conversation"
+        viewModelScope.launch {
+            val forked = withContext(Dispatchers.IO) {
+                container.graphEngine.forkThread(sourceThreadId = srcId, upToMessageId = upToMessageId)
+            }
+            if (forked == null) {
+                _uiState.update { it.copy(statusBanner = "Nothing to fork yet in this conversation") }
+                return@launch
+            }
+            withContext(Dispatchers.IO) {
+                container.renameThread(forked.threadId, "Fork · $srcTitle")
+                container.setThreadProject(forked.threadId, srcProjectId, System.currentTimeMillis())
+            }
+            _streamingState.value = StreamingUiState()
+            _uiState.update {
+                it.copy(
+                    threadId = forked.threadId,
+                    messages = forked.messages.filter { m -> m.role != ChatRole.SYSTEM },
+                    currentPlan = forked.plan,
+                    pendingApproval = null,
+                    pendingQuestion = null,
+                    activeSideQuestion = null,
+                    swarmBoard = forked.swarmBoard,
+                    isRunning = false,
+                    activeNodeLabel = "FORKED",
+                    statusBanner = "Forked conversation (pre-fork file edits protected)"
+                )
+            }
+            refreshAllState()
+            if (followUpPrompt.isNotBlank()) {
+                sendMessage(followUpPrompt)
+            }
+        }
+    }
+
+    fun selectThemePreset(presetId: String) {
+        val preset = container.customThemeManager.findById(presetId)
+        updateStudioPrefs { it.copy(activeThemePresetId = preset.id) }
+        _uiState.update {
+            it.copy(
+                availableThemes = container.customThemeManager.listThemes(),
+                activeThemePreset = preset,
+                statusBanner = "Theme preset: ${preset.name}"
+            )
+        }
+    }
+
+    fun deleteCustomTheme(presetId: String) {
+        val deleted = container.customThemeManager.deleteCustomTheme(presetId)
+        if (deleted) {
+            val fallbackId = if (_uiState.value.activeThemePreset.id == presetId) "studio_default" else _uiState.value.activeThemePreset.id
+            selectThemePreset(fallbackId)
+        }
+    }
+
+    fun inspectActiveProjectHooks(): com.localagent.app.core.guardrails.HookInspectionSummary {
+        val s = _uiState.value
+        val proj = s.projects.firstOrNull { it.id == s.activeProjectId }
+        val dir = proj?.takeIf { !it.isSaf }?.let { File(it.rootPath) } ?: container.workspaceDir
+        return container.workspaceTrustManager.inspectProjectHooks(dir)
+    }
+
+    fun trustActiveProject() {
+        val projId = _uiState.value.activeProjectId ?: return
+        container.workspaceTrustManager.trustProject(projId)
+        _uiState.update {
+            it.copy(
+                activeProjectTrusted = true,
+                statusBanner = "Workspace trusted — project hooks, custom agents & MCP enabled"
+            )
+        }
+    }
+
+    fun restrictActiveProject() {
+        val projId = _uiState.value.activeProjectId ?: return
+        container.workspaceTrustManager.revokeProjectTrust(projId)
+        _uiState.update {
+            it.copy(
+                activeProjectTrusted = false,
+                statusBanner = "Workspace moved to Restricted Mode"
+            )
+        }
+    }
+
+    fun approvePluginAfterReview(pluginId: String) {
+        container.workspaceTrustManager.approvePluginAfterReview(pluginId)
+        _uiState.update {
+            it.copy(
+                pausedPluginIds = container.workspaceTrustManager.pausedPlugins(),
+                statusBanner = "Plugin '$pluginId' reviewed and approved"
+            )
+        }
+    }
+
+    fun importWorkstationPairing(rawLinkOrJson: String) {
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                container.workstationBridgeManager.parseAndImportPairing(rawLinkOrJson)
+            }
+            res.fold(
+                onSuccess = { imported ->
+                    val probed = container.workstationBridgeManager.probeWorkstation(imported.workstation.id)
+                        ?: imported.workstation
+                    _uiState.update {
+                        it.copy(
+                            pairedWorkstations = container.workstationBridgeManager.listWorkstations(),
+                            statusBanner = "Paired workstation '${probed.name}' (${probed.status})"
+                        )
+                    }
+                },
+                onFailure = { err ->
+                    _uiState.update { it.copy(statusBanner = "Pairing failed: ${err.message}") }
+                }
+            )
+        }
+    }
+
+    fun probeWorkstations() {
+        viewModelScope.launch {
+            val stations = withContext(Dispatchers.IO) {
+                container.workstationBridgeManager.listWorkstations().map { st ->
+                    container.workstationBridgeManager.probeWorkstation(st.id) ?: st
+                }
+            }
+            _uiState.update { it.copy(pairedWorkstations = stations) }
+        }
+    }
+
+    fun selectWorkstation(workstationId: String, unlockedNow: Boolean = false) {
+        if (workstationId.isBlank()) {
+            updateStudioPrefs { it.copy(activeWorkstationId = "") }
+            _uiState.update {
+                it.copy(
+                    activeWorkstationId = "",
+                    statusBanner = "Switched to On-Device Local execution"
+                )
+            }
+            return
+        }
+        val station = container.workstationBridgeManager.listWorkstations().firstOrNull { it.id == workstationId }
+            ?: return
+        if (unlockedNow) {
+            container.workstationBridgeManager.markUnlocked(station.id)
+        }
+        if (!container.workstationBridgeManager.isUnlocked(station)) {
+            _uiState.update { it.copy(statusBanner = "Authenticate with biometrics/screen lock to unlock '${station.name}'") }
+            return
+        }
+        val remoteCfg = container.workstationBridgeManager.buildLlmConfigForWorkstation(station, container.currentLlmConfig)
+        container.persistLlmConfig(remoteCfg)
+        updateStudioPrefs { it.copy(activeWorkstationId = station.id) }
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                container.workstationBridgeManager.buildMcpConfigForWorkstation(station)?.let { mcpCfg ->
+                    container.mcpServerConfigStore.upsertServer(mcpCfg)
+                }
+                container.workstationBridgeManager.probeWorkstation(station.id)
+            }
+            syncMcpServers()
+            _uiState.update {
+                it.copy(
+                    llmConfig = remoteCfg,
+                    activeWorkstationId = station.id,
+                    pairedWorkstations = container.workstationBridgeManager.listWorkstations(),
+                    statusBanner = "Connected to workstation '${station.name}'"
+                )
+            }
+        }
+    }
+
+    fun removeWorkstation(workstationId: String) {
+        container.workstationBridgeManager.removeWorkstation(workstationId)
+        val wasActive = _uiState.value.activeWorkstationId == workstationId
+        if (wasActive) updateStudioPrefs { it.copy(activeWorkstationId = "") }
+        _uiState.update {
+            it.copy(
+                activeWorkstationId = if (wasActive) "" else it.activeWorkstationId,
+                pairedWorkstations = container.workstationBridgeManager.listWorkstations(),
+                statusBanner = "Removed paired workstation"
+            )
+        }
+    }
+
+    fun toggleAutomationById(routineId: String, enabled: Boolean) {
+        val existing = _uiState.value.automations.firstOrNull {
+            it.id == routineId || it.type.name.equals(routineId, ignoreCase = true)
+        } ?: return
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                AutomationScheduler.toggleRoutine(getApplication(), existing.id, enabled)
+            }
+            refreshAllState()
+            _uiState.update {
+                it.copy(statusBanner = "${existing.title}: ${if (enabled) "enabled" else "paused"}")
+            }
+        }
+    }
+
+    fun runAutomationNowById(routineId: String) {
+        val existing = _uiState.value.automations.firstOrNull {
+            it.id == routineId || it.type.name.equals(routineId, ignoreCase = true)
+        } ?: return
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                AutomationScheduler.saveAndSchedule(getApplication(), existing.copy(enabled = true))
+            }
+            refreshAllState()
+            _uiState.update { it.copy(statusBanner = "Scheduled '${existing.title}' to run in background") }
+        }
+    }
+
+    fun toggleAutomationRoutine(routineId: String, enabled: Boolean) = toggleAutomationById(routineId, enabled)
+
+    // --- v1.4.14 Claude Code + Google Antigravity Beginner-to-Latest Helpers ---
+
+    private fun appendSyntheticExchange(userText: String, assistantMarkdown: String, badge: String = "Harness") {
+        val tid = _uiState.value.threadId
+        val uMsg = ChatMessage(id = "u-${UUID.randomUUID().toString().take(8)}", role = ChatRole.USER, content = userText)
+        val aMsg = ChatMessage(id = "a-${UUID.randomUUID().toString().take(8)}", role = ChatRole.ASSISTANT, content = assistantMarkdown, modelLabel = badge)
+        val nextMsgs = _uiState.value.messages + uMsg + aMsg
+        _uiState.update { it.copy(messages = nextMsgs) }
+        viewModelScope.launch(Dispatchers.IO) {
+            val latest = container.checkpointStore.getLatestCheckpoint(tid)
+            val baseState = latest?.state ?: AgentGraphState(
+                threadId = tid,
+                traceId = "local-${UUID.randomUUID().toString().take(8)}",
+                userPrompt = userText,
+                policy = _uiState.value.policy
+            )
+            container.graphEngine.saveExternalState(
+                baseState.copy(
+                    messages = baseState.messages + uMsg + aMsg,
+                    finalAnswer = assistantMarkdown,
+                    status = GraphRunStatus.COMPLETED,
+                    currentNode = GraphNodeName.END,
+                    updatedAtMs = System.currentTimeMillis()
+                )
+            )
+        }
+    }
+
+    private fun executeInstantShellPrefix(command: String) {
+        val s = _uiState.value
+        if (!s.activeProjectTrusted) {
+            _uiState.update { it.copy(statusBanner = "Restricted Mode: trust this workspace before running !shell commands.") }
+            return
+        }
+        if (!s.policy.toggles.isEnabled(ToolCategory.TERMINAL) || !s.policy.toggles.isEnabled(ToolCategory.FILES)) {
+            _uiState.update { it.copy(statusBanner = "Enable both Terminal and Files permissions to run !shell commands.") }
+            return
+        }
+        val syntheticCall = ToolCallRequest(
+            id = "bang-${UUID.randomUUID().toString().take(6)}",
+            name = "terminal_exec",
+            argumentsJson = """{"command":${kotlinx.serialization.json.JsonPrimitive(command)}}"""
+        )
+        when (val hookVerdict = container.hookEngine.evaluatePreToolUse(syntheticCall)) {
+            is com.localagent.app.core.guardrails.PreHookVerdict.Deny -> {
+                _uiState.update { it.copy(statusBanner = "Blocked by hook: ${hookVerdict.reason}") }
+                return
+            }
+            is com.localagent.app.core.guardrails.PreHookVerdict.RequireApproval -> {
+                _uiState.update { it.copy(statusBanner = "Command requires interactive approval (${hookVerdict.reason}) — send without `!` so the agent can request approval.") }
+                return
+            }
+            com.localagent.app.core.guardrails.PreHookVerdict.Pass -> Unit
+        }
+
+        viewModelScope.launch {
+            val (ok, out) = withContext(Dispatchers.IO) {
+                container.terminalManager.runCommand(
+                    command = command,
+                    source = "user",
+                    timeoutSec = 20,
+                    allowOutsideWorkspace = s.policy.allFilesAccessEnabled
+                )
+            }
+            val redacted = container.hookEngine.redactToolOutput("terminal_exec", out)
+            val md = buildString {
+                appendLine("```bash")
+                appendLine("$ $command")
+                if (redacted.isNotBlank()) appendLine(redacted.trimEnd())
+                else appendLine("(exit ${if (ok) 0 else 1}, no output)")
+                append("```")
+            }
+            appendSyntheticExchange("!$command", md, badge = "Shell (!)")
+        }
+    }
+
+    private fun executeInstantMemoryPrefix(entry: String, target: String, topic: String) {
+        viewModelScope.launch {
+            val msg = withContext(Dispatchers.IO) {
+                com.localagent.app.core.skills.UnifiedRulesAndMemoryEngine
+                    .saveAutoMemoryNote(container.workspaceDir, entry = entry, target = target, topic = topic)
+                    .second
+            }
+            _uiState.update { it.copy(statusBanner = msg) }
+            appendSyntheticExchange("#$entry", "> [!TIP]\n> $msg", badge = "Auto-Memory (#)")
+            refreshAllState()
+        }
+    }
+
+    private fun executeMcpPromptSlashCommand(serverId: String, promptName: String, arg: String) {
+        if (!_uiState.value.activeProjectTrusted && !serverId.equals("local", ignoreCase = true)) {
+            _uiState.update { it.copy(statusBanner = "Restricted Mode: external MCP prompts are paused until workspace is trusted.") }
+            return
+        }
+        viewModelScope.launch {
+            val resolved = withContext(Dispatchers.IO) {
+                container.mcpClientManager.resolvePrompt(serverId, promptName, arg)
+            }
+            resolved.fold(
+                onSuccess = { promptBody ->
+                    sendMessage(prompt = promptBody)
+                },
+                onFailure = { err ->
+                    _uiState.update { it.copy(statusBanner = "MCP prompt failed: ${err.message}") }
+                }
+            )
+        }
+    }
+
+    private fun clearCurrentSessionMessages() {
+        val tid = _uiState.value.threadId
+        runJob?.cancel()
+        _streamingState.value = StreamingUiState()
+        _uiState.update {
+            it.copy(
+                messages = emptyList(),
+                currentPlan = null,
+                pendingApproval = null,
+                pendingQuestion = null,
+                activeFocus = "",
+                contextUsedTokens = 0,
+                statusBanner = "Session context cleared (saved Auto-Memory & workspace files preserved)"
+            )
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val latest = container.checkpointStore.getLatestCheckpoint(tid)
+            if (latest != null) {
+                container.graphEngine.saveExternalState(
+                    latest.state.copy(
+                        messages = emptyList(),
+                        plan = null,
+                        pendingApproval = null,
+                        pendingQuestion = null,
+                        pendingToolCalls = emptyList(),
+                        activeFocus = "",
+                        status = GraphRunStatus.COMPLETED,
+                        currentNode = GraphNodeName.END,
+                        updatedAtMs = System.currentTimeMillis()
+                    )
+                )
+            }
+        }
+    }
+
+    private fun runInitBlueprintCommand(arg: String) {
+        val overwrite = arg.equals("force", ignoreCase = true) || arg.equals("--overwrite", ignoreCase = true)
+        viewModelScope.launch {
+            val activeProj = _uiState.value.projects.firstOrNull { it.id == _uiState.value.activeProjectId && !it.isSaf }
+            val targetDir = activeProj?.let { File(it.rootPath) } ?: container.workspaceDir
+            val (proposal, written) = withContext(Dispatchers.IO) {
+                val prop = com.localagent.app.core.skills.UnifiedRulesAndMemoryEngine.buildInitProposal(targetDir)
+                val wr = com.localagent.app.core.skills.UnifiedRulesAndMemoryEngine.applyInitProposal(targetDir, overwriteExisting = overwrite)
+                prop to wr
+            }
+            val md = buildString {
+                appendLine("### `/init` — Workspace Blueprint (${proposal.projectName})")
+                appendLine("- **Detected Stack:** ${proposal.detectedStack.joinToString(", ")}")
+                if (written.isNotEmpty()) {
+                    appendLine("- **Created / Updated:** ${written.joinToString(", ") { "`$it`" }}")
+                }
+                val skipped = proposal.drafts.filter { it.existedBefore && it.fileName !in written }
+                if (skipped.isNotEmpty()) {
+                    appendLine()
+                    appendLine("> [!NOTE]")
+                    appendLine("> Preserved existing ${skipped.joinToString(", ") { "`${it.fileName}`" }} without overwriting. Run `/init force` to apply the proposed diff below:")
+                    skipped.forEach { d ->
+                        if (d.unifiedDiff.isNotBlank()) {
+                            appendLine()
+                            appendLine("```diff")
+                            appendLine(d.unifiedDiff)
+                            appendLine("```")
+                        }
+                    }
+                }
+            }.trimEnd()
+            appendSyntheticExchange("/init${if (arg.isNotBlank()) " $arg" else ""}", md, badge = "/init")
+            refreshAllState()
+        }
+    }
+
+    fun selectOutputStyle(styleId: String) {
+        val resolved = container.outputStyleEngine.findById(styleId)
+        updateStudioPrefs { it.copy(activeOutputStyleId = resolved.id) }
+        _uiState.update {
+            it.copy(statusBanner = "Output style set to ${resolved.name} — ${resolved.description}")
+        }
+    }
+
+    private fun handleOutputStyleSlashCommand(arg: String) {
+        if (arg.isBlank()) {
+            val cur = container.outputStyleEngine.findById(_uiState.value.studioPrefs.activeOutputStyleId)
+            val all = container.outputStyleEngine.listStyles()
+            val md = buildString {
+                appendLine("### `/output-style` — Active: **${cur.name}**")
+                appendLine()
+                all.forEach { st ->
+                    val mark = if (st.id == cur.id) "●" else "○"
+                    appendLine("- $mark **`${st.id}`** (${st.name}): ${st.description}")
+                }
+                appendLine()
+                append("Switch anytime with `/output-style <id>` (e.g. `/output-style explanatory`).")
+            }
+            appendSyntheticExchange("/output-style", md, badge = "/output-style")
+            return
+        }
+        val matched = container.outputStyleEngine.listStyles().firstOrNull {
+            it.id.equals(arg, ignoreCase = true) || it.name.equals(arg, ignoreCase = true)
+        }
+        if (matched != null) {
+            selectOutputStyle(matched.id)
+        } else {
+            _uiState.update {
+                it.copy(statusBanner = "Unknown style '$arg'. Try: default, explanatory, learning, concise, proactive")
+            }
+        }
+    }
+
+    private fun runDoctorAuditCommand() {
+        viewModelScope.launch {
+            val s = _uiState.value
+            val report = withContext(Dispatchers.IO) {
+                com.localagent.app.core.evals.HarnessDoctor.runAudit(
+                    workspaceDir = container.workspaceDir,
+                    mcpServers = s.mcpServers,
+                    mcpHealth = s.mcpServerHealth,
+                    workspaceTrusted = s.activeProjectTrusted
+                )
+            }
+            appendSyntheticExchange("/doctor", report.toMarkdown(), badge = "/doctor")
+        }
+    }
+
+    private fun runSessionCostCommand() {
+        val s = _uiState.value
+        val summary = com.localagent.app.core.evals.HarnessDoctor.computeSessionCost(s.messages, s.llmConfig)
+        appendSyntheticExchange("/cost", summary.toMarkdown(), badge = "/cost")
+    }
+
+    private fun runMemorySlashCommand(arg: String) {
+        if (arg.isNotBlank()) {
+            executeInstantMemoryPrefix(arg, target = "memory", topic = "")
+            return
+        }
+        viewModelScope.launch {
+            val bullets = withContext(Dispatchers.IO) {
+                com.localagent.app.core.skills.UnifiedRulesAndMemoryEngine.loadAllMemoryBullets(container.workspaceDir)
+            }
+            val md = if (bullets.isEmpty()) {
+                "> [!NOTE]\n> No Auto-Memory notes saved yet. Type `#<note>` or `#topic:arch <note>` in the chatbox to save instant cross-worktree notes."
+            } else {
+                buildString {
+                    appendLine("### `/memory` — Cross-Worktree Auto-Memory (${bullets.size} notes)")
+                    bullets.groupBy({ it.first }, { it.second }).forEach { (src, lines) ->
+                        appendLine()
+                        appendLine("**`$src`**")
+                        lines.take(25).forEach { appendLine(it) }
+                    }
+                }.trimEnd()
+            }
+            appendSyntheticExchange("/memory", md, badge = "/memory")
+        }
+    }
+
+    private fun runScheduleSlashCommand(arg: String) {
+        if (arg.isBlank()) {
+            val list = container.customScheduleManager.listSchedules()
+            val md = if (list.isEmpty()) {
+                "No custom `/schedule` timers active. Example: `/schedule 5m Check test status` or `/schedule every 1h Summarize open issues`."
+            } else {
+                buildString {
+                    appendLine("### `/schedule` — Active Sandboxed Schedules (${list.size})")
+                    list.forEach { appendLine("- **`${it.id}`** (${it.scheduleSpec}): ${it.prompt}") }
+                }
+            }
+            appendSyntheticExchange("/schedule", md, badge = "/schedule")
+            return
+        }
+        container.customScheduleManager.parseSlashCommandAndAdd(arg).fold(
+            onSuccess = { created ->
+                _uiState.update {
+                    it.copy(
+                        customSchedules = container.customScheduleManager.listSchedules(),
+                        statusBanner = "Scheduled '${created.title}' (${created.scheduleSpec})"
+                    )
+                }
+                appendSyntheticExchange(
+                    "/schedule $arg",
+                    "> [!TIP]\n> Scheduled **${created.title}** (`${created.scheduleSpec}`, id `${created.id}`) under `SANDBOXED` read-only background policy.",
+                    badge = "/schedule"
+                )
+            },
+            onFailure = { err ->
+                _uiState.update { it.copy(statusBanner = err.message ?: "Invalid /schedule syntax") }
+            }
+        )
+    }
+
+    fun readArtifactBody(art: AgentArtifactRecord): String =
+        container.artifactManager.readArtifactContent(art)
+
+    fun approveArtifactAndProceed(art: AgentArtifactRecord) {
+        val updated = container.artifactManager.markFeedbackResolved(art.threadId, art.id)
+        if (updated != null) {
+            container.graphEngine.recordThreadArtifact(art.threadId, updated)
+            _uiState.update { cur ->
+                cur.copy(threadArtifacts = cur.threadArtifacts.map { if (it.id == updated.id) updated else it })
+            }
+        }
+    }
+
+    fun getWorktreeDiffPreview(worktreeId: String): String =
+        container.worktreeSandboxManager.inspectChanges(worktreeId).second
+
+    fun mergeSubagentWorktree(worktreeId: String) {
+        val tid = _uiState.value.threadId
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                container.worktreeSandboxManager.mergeIntoParent(worktreeId)
+            }
+            res.fold(
+                onSuccess = { mergedPaths ->
+                    val existing = _uiState.value.threadWorktrees.firstOrNull { it.worktreeId == worktreeId }
+                    if (existing != null) {
+                        val mergedRec = existing.copy(status = "MERGED", modifiedFiles = mergedPaths, updatedAtMs = System.currentTimeMillis())
+                        withContext(Dispatchers.IO) { container.graphEngine.recordThreadWorktree(tid, mergedRec) }
+                        _uiState.update { cur ->
+                            cur.copy(
+                                threadWorktrees = cur.threadWorktrees.map { if (it.worktreeId == worktreeId) mergedRec else it },
+                                statusBanner = "Merged ${mergedPaths.size} file(s) from worktree '$worktreeId' into workspace"
+                            )
+                        }
+                    }
+                    refreshAllState()
+                },
+                onFailure = { err ->
+                    _uiState.update { it.copy(statusBanner = "Worktree merge failed: ${err.message}") }
+                }
+            )
+        }
+    }
+
+    fun discardSubagentWorktree(worktreeId: String) {
+        val tid = _uiState.value.threadId
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                container.worktreeSandboxManager.discardWorktree(worktreeId)
+            }
+            val existing = _uiState.value.threadWorktrees.firstOrNull { it.worktreeId == worktreeId }
+            if (existing != null) {
+                val disc = existing.copy(status = "DISCARDED", updatedAtMs = System.currentTimeMillis())
+                withContext(Dispatchers.IO) { container.graphEngine.recordThreadWorktree(tid, disc) }
+                _uiState.update { cur ->
+                    cur.copy(
+                        threadWorktrees = cur.threadWorktrees.map { if (it.worktreeId == worktreeId) disc else it },
+                        statusBanner = "Discarded isolated worktree '$worktreeId'"
+                    )
+                }
+            }
+        }
+    }
+
+    fun cancelCustomSchedule(scheduleId: String) {
+        container.customScheduleManager.removeSchedule(scheduleId)
+        _uiState.update {
+            it.copy(
+                customSchedules = container.customScheduleManager.listSchedules(),
+                statusBanner = "Canceled schedule '$scheduleId'"
+            )
         }
     }
 

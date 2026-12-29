@@ -16,6 +16,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.CallSplit
 import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.*
@@ -77,6 +78,8 @@ fun LocalAgentApp(vm: MainViewModel = viewModel()) {
     var renameInputText by remember { mutableStateOf("") }
     var showChatTopMenu by remember { mutableStateOf(false) }
     var showTelemetrySheet by remember { mutableStateOf(false) }
+    var showTrustReviewDialog by remember { mutableStateOf(false) }
+    var showSwarmBoardDialog by remember { mutableStateOf(false) }
     var openFileSnapshotsToken by remember { mutableIntStateOf(0) }
 
     // System Back button: close drawer first, or navigate back to Chat tab before exiting app
@@ -127,7 +130,7 @@ fun LocalAgentApp(vm: MainViewModel = viewModel()) {
         LocalAppStrings provides appStrings,
         LocalLayoutDirection provides layoutDirection
     ) {
-    LocalAgentTheme(preference = state.themePreference) {
+    LocalAgentTheme(preference = state.themePreference, themePreset = state.activeThemePreset) {
         val cs = MaterialTheme.colorScheme
         val ext = LocalAgentColors
         val haptics = LocalHapticFeedback.current
@@ -167,8 +170,27 @@ fun LocalAgentApp(vm: MainViewModel = viewModel()) {
                                 .padding(horizontal = 6.dp, vertical = 6.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            IconButton(onClick = { scope.launch { drawerState.open() } }) {
-                                Icon(Icons.Default.Menu, contentDescription = "Open sidebar", tint = cs.onBackground)
+                            val needsYouCount = remember(state.allThreads, state.pendingApproval, state.pendingQuestion) {
+                                state.allThreads.count {
+                                    it.status == GraphRunStatus.WAITING_APPROVAL ||
+                                        it.state.pendingApproval != null ||
+                                        it.state.pendingQuestion != null
+                                } + if (state.pendingApproval != null || state.pendingQuestion != null) 0 else 0
+                            }
+                            Box {
+                                IconButton(onClick = { scope.launch { drawerState.open() } }) {
+                                    Icon(Icons.Default.Menu, contentDescription = "Open sidebar", tint = cs.onBackground)
+                                }
+                                if (needsYouCount > 0 || state.pendingApproval != null || state.pendingQuestion != null) {
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.TopEnd)
+                                            .padding(top = 10.dp, end = 10.dp)
+                                            .size(8.dp)
+                                            .clip(CircleShape)
+                                            .background(ext.warning)
+                                    )
+                                }
                             }
                             Column(modifier = Modifier.weight(1f)) {
                                 val resolvedHeader = when (activeTab) {
@@ -263,6 +285,22 @@ fun LocalAgentApp(vm: MainViewModel = viewModel()) {
                                     ) {
                                         if (state.messages.any { it.role == ChatRole.USER }) {
                                             DropdownMenuItem(
+                                                text = { Text("Fork Conversation (/fork)", fontSize = 13.sp) },
+                                                leadingIcon = { Icon(Icons.AutoMirrored.Filled.CallSplit, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                                                onClick = {
+                                                    showChatTopMenu = false
+                                                    vm.forkConversation()
+                                                }
+                                            )
+                                            DropdownMenuItem(
+                                                text = { Text("Swarm Board (${state.swarmBoard.size})", fontSize = 13.sp) },
+                                                leadingIcon = { Icon(Icons.Default.Hub, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                                                onClick = {
+                                                    showChatTopMenu = false
+                                                    showSwarmBoardDialog = true
+                                                }
+                                            )
+                                            DropdownMenuItem(
                                                 text = { Text("File Snapshots (${state.threadSnapshots.size})", fontSize = 13.sp) },
                                                 leadingIcon = { Icon(Icons.Default.History, contentDescription = null, modifier = Modifier.size(16.dp)) },
                                                 onClick = {
@@ -348,10 +386,106 @@ fun LocalAgentApp(vm: MainViewModel = viewModel()) {
                                 }
                             }
                         }
+                        if (!state.activeProjectTrusted && activeTab == AppTab.CHAT) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(ext.warning.copy(alpha = 0.14f))
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(Icons.Default.Shield, contentDescription = null, tint = ext.warning, modifier = Modifier.size(15.dp))
+                                Text(
+                                    "Restricted Mode · Repo hooks & external MCP paused",
+                                    fontSize = 11.sp,
+                                    color = cs.onSurface,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Text(
+                                    "Trust",
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = cs.primary,
+                                    modifier = Modifier.clickable { showTrustReviewDialog = true }
+                                )
+                            }
+                        }
                         HorizontalDivider(color = ext.hairline.copy(alpha = 0.55f), thickness = 0.5.dp)
                     }
                 }
             ) { padding ->
+                if (showTrustReviewDialog) {
+                    val hookSummary = remember(state.activeProjectId) { vm.inspectActiveProjectHooks() }
+                    AlertDialog(
+                        onDismissRequest = { showTrustReviewDialog = false },
+                        title = { Text("Trust This Workspace?", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
+                        text = {
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(
+                                    "Trusting this external folder allows project-scoped hooks, custom agents, and repository MCP servers to run.",
+                                    fontSize = 12.5.sp
+                                )
+                                if (hookSummary.hookSummaries.isNotEmpty()) {
+                                    Text("Detected hooks:", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                    hookSummary.hookSummaries.take(6).forEach { h ->
+                                        Text("• $h", fontSize = 11.sp, color = cs.onSurfaceVariant)
+                                    }
+                                } else {
+                                    Text("No executable hooks detected in .harness/hooks.json.", fontSize = 11.5.sp, color = ext.success)
+                                }
+                            }
+                        },
+                        confirmButton = {
+                            Button(onClick = {
+                                showTrustReviewDialog = false
+                                vm.trustActiveProject()
+                            }) { Text("Trust Workspace") }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { showTrustReviewDialog = false }) { Text("Keep Restricted") }
+                        }
+                    )
+                }
+
+                if (showSwarmBoardDialog) {
+                    AlertDialog(
+                        onDismissRequest = { showSwarmBoardDialog = false },
+                        title = { Text("Swarm Board (${state.swarmBoard.size} posts)", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
+                        text = {
+                            if (state.swarmBoard.isEmpty()) {
+                                Text(
+                                    "No swarm board posts yet. Run `/swarm <task>` or enable Team mode to have parallel workers collaborate here.",
+                                    fontSize = 12.5.sp,
+                                    color = cs.onSurfaceVariant
+                                )
+                            } else {
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    state.swarmBoard.takeLast(8).forEach { post ->
+                                        Surface(
+                                            color = cs.surfaceVariant.copy(alpha = 0.5f),
+                                            shape = RoundedCornerShape(StudioRadii.sm),
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                                Text(
+                                                    "@${post.sender} · ${post.role} [${post.status}]",
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = cs.primary
+                                                )
+                                                Text(post.content.take(260), fontSize = 12.sp, color = cs.onSurface)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        confirmButton = {
+                            TextButton(onClick = { showSwarmBoardDialog = false }) { Text("Close") }
+                        }
+                    )
+                }
                 Box(
                     modifier = Modifier
                         .fillMaxSize()

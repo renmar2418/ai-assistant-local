@@ -2,6 +2,7 @@ package com.localagent.app.core.llm
 
 import com.localagent.app.core.model.ChatMessage
 import com.localagent.app.core.model.ChatRole
+import com.localagent.app.core.model.DocumentCitation
 import com.localagent.app.core.model.ModelProviderType
 import com.localagent.app.core.model.ToolCallRequest
 import com.localagent.app.core.tools.ImageAttachmentHelper
@@ -19,14 +20,19 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.BufferedReader
+import java.io.File
 import java.io.InputStreamReader
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 
 /**
  * Native Anthropic Messages API client (`POST /v1/messages`, `x-api-key`, `anthropic-version: 2023-06-01`).
- * Supports streaming SSE (`text_delta`, `thinking_delta`, `input_json_delta` for `tool_use`),
- * `tool_result` multi-turn block merging, usage extraction, and immediate OkHttp call cancellation.
+ * v1.4.14 Pillar 3 upgrades:
+ * - Ephemeral Prompt Caching (`cache_control: {"type": "ephemeral"}`) across system prompt, tool definitions,
+ *   and stable conversation turn prefix (up to 3 breakpoints, with automatic HTTP 400/422 proxy fallback).
+ * - Full cache token telemetry (`cache_read_input_tokens`, `cache_creation_input_tokens`).
+ * - Native PDF (`application/pdf` base64) & Text (`text/plain`) `document` blocks with `citations: {"enabled": true}`
+ *   and structured `citations` / `citations_delta` extraction.
  */
 class AnthropicMessagesClient(
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
@@ -40,8 +46,23 @@ class AnthropicMessagesClient(
     private val json = Json { ignoreUnknownKeys = true }
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
-    private fun buildRequestBody(request: LlmRequest, stream: Boolean): String {
+    private fun ephemeralCacheObj(): JsonObject = buildJsonObject {
+        put("type", "ephemeral")
+    }
+
+    private fun withEphemeralCache(block: JsonObject): JsonObject = buildJsonObject {
+        for ((k, v) in block) put(k, v)
+        put("cache_control", ephemeralCacheObj())
+    }
+
+    internal fun buildRequestBody(
+        request: LlmRequest,
+        stream: Boolean,
+        disableThinking: Boolean = false,
+        disableCacheControl: Boolean = false
+    ): String {
         val cfg = request.config
+        val usePromptCache = cfg.promptCacheEnabled && !disableCacheControl
         val compacted = TokenBudgetManager.compactMessages(request.messages, cfg.contextLength)
         val baseSystemText = compacted
             .filter { it.role == ChatRole.SYSTEM && it.content.isNotBlank() }
@@ -71,21 +92,71 @@ class AnthropicMessagesClient(
                 ChatRole.SYSTEM -> Unit
                 ChatRole.USER -> {
                     for (att in m.attachments) {
-                        if (att.mimeType.startsWith("image/", ignoreCase = true)) {
-                            val b64 = ImageAttachmentHelper.encodeBase64(att.path)
-                            if (b64 != null) {
-                                pushBlock("user", buildJsonObject {
-                                    put("type", "image")
-                                    putJsonObject("source") {
-                                        put("type", "base64")
-                                        put("media_type", att.mimeType)
-                                        put("data", b64)
-                                    }
-                                })
+                        val mime = att.mimeType.lowercase()
+                        val lowerPath = att.path.lowercase()
+                        val title = att.displayName.ifBlank { File(att.path).name.ifBlank { "document" } }
+                        when {
+                            mime.startsWith("image/") -> {
+                                val b64 = ImageAttachmentHelper.encodeBase64(att.path)
+                                if (b64 != null) {
+                                    pushBlock("user", buildJsonObject {
+                                        put("type", "image")
+                                        putJsonObject("source") {
+                                            put("type", "base64")
+                                            put("media_type", att.mimeType)
+                                            put("data", b64)
+                                        }
+                                    })
+                                }
+                            }
+                            !disableCacheControl && (mime == "application/pdf" || lowerPath.endsWith(".pdf")) -> {
+                                val b64 = ImageAttachmentHelper.encodeBase64(att.path)
+                                if (b64 != null) {
+                                    pushBlock("user", buildJsonObject {
+                                        put("type", "document")
+                                        put("title", title)
+                                        putJsonObject("source") {
+                                            put("type", "base64")
+                                            put("media_type", "application/pdf")
+                                            put("data", b64)
+                                        }
+                                        putJsonObject("citations") {
+                                            put("enabled", true)
+                                        }
+                                    })
+                                }
+                            }
+                            !disableCacheControl && (
+                                mime.startsWith("text/") ||
+                                    lowerPath.endsWith(".txt") ||
+                                    lowerPath.endsWith(".md") ||
+                                    lowerPath.endsWith(".csv") ||
+                                    lowerPath.endsWith(".json")
+                                ) -> {
+                                val docFile = File(att.path)
+                                val docText = if (docFile.exists() && docFile.isFile && docFile.length() in 1L..200_000L) {
+                                    runCatching { docFile.readText(Charsets.UTF_8) }.getOrNull()
+                                } else null
+                                if (!docText.isNullOrBlank()) {
+                                    pushBlock("user", buildJsonObject {
+                                        put("type", "document")
+                                        put("title", title)
+                                        putJsonObject("source") {
+                                            put("type", "text")
+                                            put("media_type", "text/plain")
+                                            put("data", docText)
+                                        }
+                                        putJsonObject("citations") {
+                                            put("enabled", true)
+                                        }
+                                    })
+                                }
                             }
                         }
                     }
-                    val txt = m.content.ifBlank { if (m.attachments.isNotEmpty()) "Describe this image." else "(empty)" }
+                    val txt = m.content.ifBlank {
+                        if (m.attachments.isNotEmpty()) "Analyze the attached document or image." else "(empty)"
+                    }
                     pushBlock("user", buildJsonObject {
                         put("type", "text")
                         put("text", txt)
@@ -134,12 +205,57 @@ class AnthropicMessagesClient(
             )
         }
 
+        // Ephemeral prompt cache breakpoint #3: mark the end of the stable prefix right before the latest turn
+        if (usePromptCache && anthMessages.size >= 2) {
+            val prefixIdx = anthMessages.lastIndex - 1
+            val prefixBlocks = anthMessages[prefixIdx].blocks
+            if (prefixBlocks.isNotEmpty()) {
+                val lastBlockIdx = prefixBlocks.lastIndex
+                val targetBlock = prefixBlocks[lastBlockIdx]
+                val bType = targetBlock["type"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                if (bType in setOf("text", "tool_result", "tool_use", "document", "image")) {
+                    prefixBlocks[lastBlockIdx] = withEphemeralCache(targetBlock)
+                }
+            }
+        }
+
+        val useThinking = !disableThinking &&
+            cfg.thinkingEffort != ThinkingEffort.AUTO &&
+            cfg.thinkingEffort.anthropicBudgetTokens > 0
+        val effectiveMaxTokens = if (useThinking) {
+            maxOf(cfg.maxTokens.coerceAtLeast(256), cfg.thinkingEffort.anthropicBudgetTokens + 512).coerceAtMost(64000)
+        } else {
+            cfg.maxTokens.coerceAtLeast(256)
+        }
+        val thinkingBudget = if (useThinking) {
+            cfg.thinkingEffort.anthropicBudgetTokens.coerceAtMost(effectiveMaxTokens - 256).coerceAtLeast(1024)
+        } else 0
+
         val body = buildJsonObject {
             put("model", cfg.modelName)
-            put("max_tokens", cfg.maxTokens.coerceAtLeast(256))
-            put("temperature", cfg.temperature)
+            put("max_tokens", effectiveMaxTokens)
+            put("temperature", if (useThinking) 1.0f else cfg.temperature)
+            if (useThinking) {
+                putJsonObject("thinking") {
+                    put("type", "enabled")
+                    put("budget_tokens", thinkingBudget)
+                }
+            }
             if (stream) put("stream", true)
-            if (systemText.isNotBlank()) put("system", systemText)
+            if (systemText.isNotBlank()) {
+                if (usePromptCache) {
+                    // Ephemeral prompt cache breakpoint #1: static system prompt block
+                    putJsonArray("system") {
+                        addJsonObject {
+                            put("type", "text")
+                            put("text", systemText)
+                            put("cache_control", ephemeralCacheObj())
+                        }
+                    }
+                } else {
+                    put("system", systemText)
+                }
+            }
             putJsonArray("messages") {
                 for (msg in anthMessages) {
                     addJsonObject {
@@ -152,7 +268,7 @@ class AnthropicMessagesClient(
             }
             if (request.tools.isNotEmpty()) {
                 putJsonArray("tools") {
-                    for (tool in request.tools) {
+                    request.tools.forEachIndexed { idx, tool ->
                         val parsedObj = runCatching { json.parseToJsonElement(tool.parametersSchemaJson).jsonObject }.getOrNull()
                         val schemaElem = if (parsedObj != null) {
                             if (parsedObj["type"]?.jsonPrimitive?.contentOrNull == "object") {
@@ -176,6 +292,10 @@ class AnthropicMessagesClient(
                             put("name", tool.name)
                             put("description", tool.description)
                             put("input_schema", schemaElem)
+                            // Ephemeral prompt cache breakpoint #2: final tool schema caches entire tool catalog
+                            if (usePromptCache && idx == request.tools.lastIndex) {
+                                put("cache_control", ephemeralCacheObj())
+                            }
                         }
                     }
                 }
@@ -204,11 +324,38 @@ class AnthropicMessagesClient(
         return b.build()
     }
 
-    override suspend fun generate(request: LlmRequest): LlmResponse = coroutineScope {
+    private fun isCacheOrCitationsUnsupportedError(rawBody: String): Boolean {
+        val lower = rawBody.lowercase()
+        return lower.contains("cache_control") ||
+            lower.contains("citations") ||
+            lower.contains("document") ||
+            lower.contains("ephemeral")
+    }
+
+    override suspend fun generate(request: LlmRequest): LlmResponse =
+        executeGenerate(request, disableThinking = false, disableCacheControl = false)
+
+    private suspend fun executeGenerate(
+        request: LlmRequest,
+        disableThinking: Boolean,
+        disableCacheControl: Boolean
+    ): LlmResponse = coroutineScope {
         val start = System.currentTimeMillis()
         val cfg = request.config
         val endpoint = buildEndpoint(cfg.baseUrl)
-        val call = httpClient.newCall(buildHttpRequest(endpoint, cfg.apiKey, buildRequestBody(request, stream = false), acceptSse = false))
+        val call = httpClient.newCall(
+            buildHttpRequest(
+                endpoint,
+                cfg.apiKey,
+                buildRequestBody(
+                    request = request,
+                    stream = false,
+                    disableThinking = disableThinking,
+                    disableCacheControl = disableCacheControl
+                ),
+                acceptSse = false
+            )
+        )
         val cancelWatcher = launch(start = CoroutineStart.UNDISPATCHED) {
             try { awaitCancellation() } finally { call.cancel() }
         }
@@ -217,6 +364,14 @@ class AnthropicMessagesClient(
                 call.execute().use { resp ->
                     val rawBody = resp.body?.string().orEmpty()
                     if (!resp.isSuccessful) {
+                        if (!disableThinking && cfg.thinkingEffort != ThinkingEffort.AUTO &&
+                            resp.code in setOf(400, 422) && rawBody.contains("thinking", ignoreCase = true)
+                        ) {
+                            return@withContext executeGenerate(request, disableThinking = true, disableCacheControl = disableCacheControl)
+                        }
+                        if (!disableCacheControl && resp.code in setOf(400, 422) && isCacheOrCitationsUnsupportedError(rawBody)) {
+                            return@withContext executeGenerate(request, disableThinking = disableThinking, disableCacheControl = true)
+                        }
                         throw IllegalStateException(formatHttpError(endpoint, resp.code, rawBody, resp.header("Retry-After")))
                     }
                     parseNonStreamingResponse(rawBody, cfg.modelName, request, start)
@@ -227,20 +382,51 @@ class AnthropicMessagesClient(
         }
     }
 
-    override fun streamGenerate(request: LlmRequest): Flow<LlmStreamChunk> = channelFlow {
+    override fun streamGenerate(request: LlmRequest): Flow<LlmStreamChunk> =
+        streamGenerateInternal(request, disableThinking = false, disableCacheControl = false)
+
+    private fun streamGenerateInternal(
+        request: LlmRequest,
+        disableThinking: Boolean,
+        disableCacheControl: Boolean
+    ): Flow<LlmStreamChunk> = channelFlow {
         val start = System.currentTimeMillis()
         val cfg = request.config
         val endpoint = buildEndpoint(cfg.baseUrl)
-        val call = httpClient.newCall(buildHttpRequest(endpoint, cfg.apiKey, buildRequestBody(request, stream = true), acceptSse = true))
+        val call = httpClient.newCall(
+            buildHttpRequest(
+                endpoint,
+                cfg.apiKey,
+                buildRequestBody(
+                    request = request,
+                    stream = true,
+                    disableThinking = disableThinking,
+                    disableCacheControl = disableCacheControl
+                ),
+                acceptSse = true
+            )
+        )
         val cancelWatcher = launch(start = CoroutineStart.UNDISPATCHED) {
             try { awaitCancellation() } finally { call.cancel() }
         }
 
         try {
             withContext(Dispatchers.IO) {
+                var retryWithoutThinking = false
+                var retryWithoutCache = false
                 call.execute().use { resp ->
                     if (!resp.isSuccessful) {
                         val errBody = resp.body?.string().orEmpty()
+                        if (!disableThinking && cfg.thinkingEffort != ThinkingEffort.AUTO &&
+                            resp.code in setOf(400, 422) && errBody.contains("thinking", ignoreCase = true)
+                        ) {
+                            retryWithoutThinking = true
+                            return@use
+                        }
+                        if (!disableCacheControl && resp.code in setOf(400, 422) && isCacheOrCitationsUnsupportedError(errBody)) {
+                            retryWithoutCache = true
+                            return@use
+                        }
                         throw IllegalStateException(formatHttpError(endpoint, resp.code, errBody, resp.header("Retry-After")))
                     }
                     val contentType = resp.header("Content-Type").orEmpty().lowercase()
@@ -256,7 +442,10 @@ class AnthropicMessagesClient(
                     val textBuf = StringBuilder()
                     val thinkBuf = StringBuilder()
                     val toolAccum = LinkedHashMap<Int, ToolUseAccum>()
-                    var promptTokens = 0
+                    val citations = mutableListOf<DocumentCitation>()
+                    var uncachedInputTokens = 0
+                    var cacheReadTokens = 0
+                    var cacheWriteTokens = 0
                     var completionTokens = 0
                     var reportedModel: String? = null
 
@@ -282,8 +471,10 @@ class AnthropicMessagesClient(
                                 msgObj?.get("model")?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotBlank() }?.let {
                                     reportedModel = it
                                 }
-                                msgObj?.get("usage")?.jsonObject?.get("input_tokens")?.jsonPrimitive?.intOrNull?.let {
-                                    promptTokens = it
+                                msgObj?.get("usage")?.jsonObject?.let { u ->
+                                    u["input_tokens"]?.jsonPrimitive?.intOrNull?.let { uncachedInputTokens = it }
+                                    u["cache_read_input_tokens"]?.jsonPrimitive?.intOrNull?.let { cacheReadTokens = it }
+                                    u["cache_creation_input_tokens"]?.jsonPrimitive?.intOrNull?.let { cacheWriteTokens = it }
                                 }
                             }
                             "content_block_start" -> {
@@ -298,6 +489,10 @@ class AnthropicMessagesClient(
                                     val acc = ToolUseAccum(id = id, name = name, initInputJson = initJson)
                                     toolAccum[idx] = acc
                                     if (name.isNotBlank()) send(LlmStreamChunk(toolCallDraftName = name))
+                                } else if (bType == "text") {
+                                    block?.get("citations")?.jsonArray?.forEach { cElem ->
+                                        parseCitationElement(cElem)?.let { citations.add(it) }
+                                    }
                                 }
                             }
                             "content_block_delta" -> {
@@ -327,11 +522,18 @@ class AnthropicMessagesClient(
                                             }
                                         }
                                     }
+                                    "citations_delta" -> {
+                                        delta["citation"]?.let { cElem ->
+                                            parseCitationElement(cElem)?.let { citations.add(it) }
+                                        }
+                                    }
                                 }
                             }
                             "message_delta" -> {
-                                root["usage"]?.jsonObject?.get("output_tokens")?.jsonPrimitive?.intOrNull?.let {
-                                    completionTokens = it
+                                root["usage"]?.jsonObject?.let { u ->
+                                    u["output_tokens"]?.jsonPrimitive?.intOrNull?.let { completionTokens = it }
+                                    u["cache_read_input_tokens"]?.jsonPrimitive?.intOrNull?.let { cacheReadTokens = it }
+                                    u["cache_creation_input_tokens"]?.jsonPrimitive?.intOrNull?.let { cacheWriteTokens = it }
                                 }
                             }
                             "message_stop" -> break
@@ -351,8 +553,15 @@ class AnthropicMessagesClient(
                         )
                     }
 
+                    val distinctCitations = citations.distinctBy { "${it.title}|${it.pageOrLocation}|${it.citedText.take(60)}" }
+                    val finalContent = appendCitationsFooterIfPresent(textBuf.toString(), distinctCitations)
+                    if (finalContent.length > textBuf.length) {
+                        send(LlmStreamChunk(delta = finalContent.substring(textBuf.length)))
+                    }
+
+                    val totalInputToks = uncachedInputTokens + cacheReadTokens + cacheWriteTokens
                     val elapsed = (System.currentTimeMillis() - start).coerceAtLeast(1L)
-                    val outToks = if (completionTokens > 0) completionTokens else TokenBudgetManager.estimateTokens(textBuf.toString() + thinkBuf.toString())
+                    val outToks = if (completionTokens > 0) completionTokens else TokenBudgetManager.estimateTokens(finalContent + thinkBuf.toString())
                     val tps = if (outToks > 0) outToks * 1000.0 / elapsed else 0.0
                     val runtimeInfo = ModelRuntimeInfo.fromConfig(
                         config = cfg.copy(activeCloudPresetId = "anthropic"),
@@ -363,24 +572,65 @@ class AnthropicMessagesClient(
                         LlmStreamChunk(
                             done = true,
                             finalResponse = LlmResponse(
-                                content = textBuf.toString(),
+                                content = finalContent,
                                 thinking = thinkBuf.toString().trim(),
                                 toolCalls = calls,
-                                promptTokens = if (promptTokens > 0) promptTokens else TokenBudgetManager.estimateTokens(request.messages),
+                                promptTokens = if (totalInputToks > 0) totalInputToks else TokenBudgetManager.estimateTokens(request.messages),
                                 completionTokens = outToks,
+                                cachedTokens = cacheReadTokens,
+                                cacheWriteTokens = cacheWriteTokens,
                                 tokensPerSec = tps,
                                 latencyMs = elapsed,
                                 providerName = "anthropic (${runtimeInfo.effectiveModelId()})",
-                                runtimeInfo = runtimeInfo
+                                runtimeInfo = runtimeInfo,
+                                citations = distinctCitations
                             )
                         )
                     )
+                }
+                if (retryWithoutThinking) {
+                    streamGenerateInternal(request, disableThinking = true, disableCacheControl = disableCacheControl).collect { send(it) }
+                } else if (retryWithoutCache) {
+                    streamGenerateInternal(request, disableThinking = disableThinking, disableCacheControl = true).collect { send(it) }
                 }
             }
         } finally {
             cancelWatcher.cancel()
             call.cancel()
         }
+    }
+
+    private fun parseCitationElement(elem: JsonElement): DocumentCitation? {
+        val obj = runCatching { elem.jsonObject }.getOrNull() ?: return null
+        val title = obj["document_title"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        val cited = obj["cited_text"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        val startPage = obj["start_page_number"]?.jsonPrimitive?.intOrNull
+        val endPage = obj["end_page_number"]?.jsonPrimitive?.intOrNull
+        val startChar = obj["start_char_index"]?.jsonPrimitive?.intOrNull
+        val loc = when {
+            startPage != null && endPage != null && endPage > startPage -> "p. $startPage–$endPage"
+            startPage != null -> "p. $startPage"
+            startChar != null -> "offset $startChar"
+            else -> ""
+        }
+        if (title.isEmpty() && cited.isEmpty()) return null
+        return DocumentCitation(title = title.ifBlank { "Document" }, citedText = cited.take(180), pageOrLocation = loc)
+    }
+
+    private fun appendCitationsFooterIfPresent(text: String, citations: List<DocumentCitation>): String {
+        if (citations.isEmpty() || text.isBlank()) return text
+        val footer = buildString {
+            appendLine()
+            appendLine()
+            appendLine("> [!NOTE]")
+            appendLine("> **Document Citations:**")
+            citations.take(6).forEachIndexed { i, c ->
+                val loc = if (c.pageOrLocation.isNotBlank()) " (${c.pageOrLocation})" else ""
+                val snippet = if (c.citedText.isNotBlank()) " — *\"${c.citedText.replace('\n', ' ').take(110)}\"*" else ""
+                appendLine("> ${i + 1}. **${c.title}**$loc$snippet")
+            }
+        }.trimEnd()
+        return text.trimEnd() + footer
     }
 
     private fun parseNonStreamingResponse(
@@ -399,11 +649,17 @@ class AnthropicMessagesClient(
         val textParts = mutableListOf<String>()
         val thinkParts = mutableListOf<String>()
         val calls = mutableListOf<ToolCallRequest>()
+        val citations = mutableListOf<DocumentCitation>()
 
         root["content"]?.jsonArray?.forEach { elem ->
             val obj = elem.jsonObject
             when (obj["type"]?.jsonPrimitive?.contentOrNull) {
-                "text" -> obj["text"]?.jsonPrimitive?.contentOrNull?.let { textParts.add(it) }
+                "text" -> {
+                    obj["text"]?.jsonPrimitive?.contentOrNull?.let { textParts.add(it) }
+                    obj["citations"]?.jsonArray?.forEach { cElem ->
+                        parseCitationElement(cElem)?.let { citations.add(it) }
+                    }
+                }
                 "thinking" -> obj["thinking"]?.jsonPrimitive?.contentOrNull?.let { thinkParts.add(it) }
                 "tool_use" -> {
                     val name = obj["name"]?.jsonPrimitive?.contentOrNull ?: return@forEach
@@ -427,17 +683,26 @@ class AnthropicMessagesClient(
             config = request.config.copy(activeCloudPresetId = "anthropic"),
             reportedModel = reportedModel
         )
-        val inTok = usage?.get("input_tokens")?.jsonPrimitive?.intOrNull ?: TokenBudgetManager.estimateTokens(request.messages)
-        val outTok = usage?.get("output_tokens")?.jsonPrimitive?.intOrNull ?: TokenBudgetManager.estimateTokens(textParts.joinToString(""))
+        val uncachedIn = usage?.get("input_tokens")?.jsonPrimitive?.intOrNull ?: 0
+        val cacheRead = usage?.get("cache_read_input_tokens")?.jsonPrimitive?.intOrNull ?: 0
+        val cacheWrite = usage?.get("cache_creation_input_tokens")?.jsonPrimitive?.intOrNull ?: 0
+        val totalIn = (uncachedIn + cacheRead + cacheWrite).takeIf { it > 0 }
+            ?: TokenBudgetManager.estimateTokens(request.messages)
+        val distinctCitations = citations.distinctBy { "${it.title}|${it.pageOrLocation}|${it.citedText.take(60)}" }
+        val finalContent = appendCitationsFooterIfPresent(textParts.joinToString("\n").trim(), distinctCitations)
+        val outTok = usage?.get("output_tokens")?.jsonPrimitive?.intOrNull ?: TokenBudgetManager.estimateTokens(finalContent)
         return LlmResponse(
-            content = textParts.joinToString("\n").trim(),
+            content = finalContent,
             thinking = thinkParts.joinToString("\n").trim(),
             toolCalls = calls,
-            promptTokens = inTok,
+            promptTokens = totalIn,
             completionTokens = outTok,
+            cachedTokens = cacheRead,
+            cacheWriteTokens = cacheWrite,
             latencyMs = System.currentTimeMillis() - start,
             providerName = "anthropic (${runtimeInfo.effectiveModelId()})",
-            runtimeInfo = runtimeInfo
+            runtimeInfo = runtimeInfo,
+            citations = distinctCitations
         )
     }
 

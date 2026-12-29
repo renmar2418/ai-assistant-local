@@ -18,7 +18,10 @@ enum class ContextPinType(val prefix: String, val badge: String) {
     TERMINAL("@terminal", "CLI"),
     URL("@url", "URL"),
     RAG_DOC("@rag", "RAG"),
-    MEMORY("@memory", "Memory")
+    MEMORY("@memory", "Memory"),
+    CONVERSATION("@conversation", "Chat"),
+    RULE("@rule", "Rule"),
+    MCP("@mcp", "MCP")
 }
 
 data class ComposerContextPin(
@@ -44,7 +47,9 @@ class ContextPinResolver(
     private val terminalManager: TerminalSessionManager,
     private val browserController: BrowserController,
     private val ragEngine: HybridRagEngine,
-    private val toolRegistry: ToolRegistry
+    private val toolRegistry: ToolRegistry,
+    private val conversationLookup: (String) -> String = { "" },
+    private val mcpSummaryLookup: (String) -> String = { "" }
 ) {
     suspend fun resolvePins(
         pins: List<ComposerContextPin>,
@@ -65,6 +70,9 @@ class ContextPinResolver(
                 ContextPinType.URL -> resolveUrlPin(pin.value, policy, userQuery, maxCharsPerPin)
                 ContextPinType.RAG_DOC -> resolveRagPin(pin.value, userQuery, maxCharsPerPin)
                 ContextPinType.MEMORY -> resolveMemoryPin(maxCharsPerPin)
+                ContextPinType.CONVERSATION -> resolveConversationPin(pin.value, maxCharsPerPin)
+                ContextPinType.RULE -> resolveRulePin(pin.value, maxCharsPerPin)
+                ContextPinType.MCP -> resolveMcpPin(pin.value, maxCharsPerPin)
             }
             if (content.isNotBlank()) {
                 labels.add(pin.label)
@@ -81,6 +89,36 @@ class ContextPinResolver(
             block = sections.joinToString("\n\n"),
             resolvedLabels = labels
         )
+    }
+
+    private fun resolveConversationPin(threadId: String, maxChars: Int): String {
+        val summary = conversationLookup(threadId).trim()
+        return if (summary.isNotBlank()) summary.take(maxChars)
+        else "(Referenced conversation '$threadId' has no saved messages.)"
+    }
+
+    private fun resolveRulePin(ruleQuery: String, maxChars: Int): String {
+        val q = ruleQuery.trim()
+        val rules = com.localagent.app.core.skills.UnifiedRulesAndMemoryEngine.listDiscoveredRules(workspaceDir)
+        val matched = rules.firstOrNull {
+            it.id.equals(q, ignoreCase = true) ||
+                it.name.equals(q, ignoreCase = true) ||
+                it.relativePath.equals(q, ignoreCase = true) ||
+                it.relativePath.endsWith("/$q.md", ignoreCase = true)
+        }
+        return if (matched != null) {
+            "[Rule: ${matched.relativePath} · trigger=${matched.trigger.name}]\n${matched.content}".take(maxChars)
+        } else if (rules.isEmpty()) {
+            "(No workspace rules found.)"
+        } else {
+            "Rule '$q' not found. Available rules: ${rules.joinToString(", ") { it.relativePath }}"
+        }
+    }
+
+    private fun resolveMcpPin(serverOrQuery: String, maxChars: Int): String {
+        val summary = mcpSummaryLookup(serverOrQuery.trim()).trim()
+        return if (summary.isNotBlank()) summary.take(maxChars)
+        else "(No connected MCP tools/resources matched '$serverOrQuery'.)"
     }
 
     private fun resolveFilePin(path: String, policy: PermissionPolicy, maxChars: Int): String {
@@ -113,8 +151,10 @@ class ContextPinResolver(
     private suspend fun resolveBrowserPin(maxChars: Int): String {
         val ui = browserController.uiState.value
         val live = browserController.readPageText().getOrNull()
-        val body = live?.takeIf { !it.startsWith("Built-in browser tab is not attached") }
-            ?: ui.lastExtractedText
+        val body = live?.takeIf {
+            !it.startsWith("Built-in browser tab is not attached") &&
+                !it.startsWith("Built-in browser WebView is unavailable")
+        } ?: ui.lastExtractedText
         return buildString {
             appendLine("Active Browser URL: ${ui.currentUrl}")
             appendLine("Title: ${ui.title}")
@@ -201,6 +241,8 @@ class ContextPinResolver(
     companion object {
         private val INLINE_URL_PIN_REGEX = Regex("@url:(https?://\\S+)", RegexOption.IGNORE_CASE)
         private val INLINE_RAG_PIN_REGEX = Regex("@rag:([\\w.-]+)", RegexOption.IGNORE_CASE)
+        private val INLINE_RULE_PIN_REGEX = Regex("@rule:([\\w./-]+)", RegexOption.IGNORE_CASE)
+        private val INLINE_MCP_PIN_REGEX = Regex("@mcp:([\\w.:-]+)", RegexOption.IGNORE_CASE)
 
         fun extractInlineContextPins(
             rawPrompt: String,
@@ -218,6 +260,20 @@ class ContextPinResolver(
                 val col = m.groupValues[1].trim()
                 if (col.isNotEmpty()) {
                     pins.add(ComposerContextPin("rag-$col", ContextPinType.RAG_DOC, "@rag:$col", col))
+                    cleaned = cleaned.replace(m.value, "")
+                }
+            }
+            INLINE_RULE_PIN_REGEX.findAll(rawPrompt).forEach { m ->
+                val r = m.groupValues[1].trim()
+                if (r.isNotEmpty()) {
+                    pins.add(ComposerContextPin("rule-$r", ContextPinType.RULE, "@rule:$r", r))
+                    cleaned = cleaned.replace(m.value, "")
+                }
+            }
+            INLINE_MCP_PIN_REGEX.findAll(rawPrompt).forEach { m ->
+                val s = m.groupValues[1].trim()
+                if (s.isNotEmpty()) {
+                    pins.add(ComposerContextPin("mcp-$s", ContextPinType.MCP, "@mcp:$s", s))
                     cleaned = cleaned.replace(m.value, "")
                 }
             }

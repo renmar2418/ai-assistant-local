@@ -2,6 +2,7 @@ package com.localagent.app.ui.components
 
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.DashboardCustomize
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Terminal
@@ -16,6 +17,7 @@ import com.localagent.app.ui.screens.FilesRagScreen
 import com.localagent.app.ui.screens.TerminalScreen
 
 enum class InChatOverlayTool(val label: String, val subtitle: String) {
+    AUXILIARY("Auxiliary Pane", "Artifacts, files changed, subagent worktrees & schedules"),
     BROWSER("Live Browser", "Embedded WebView with agent JS bridge"),
     TERMINAL("Built-in CLI", "Sandboxed utilities, Termux & code runtime"),
     FILES("Workspace Files & RAG", "Authorized folders & local hybrid search")
@@ -54,6 +56,7 @@ fun InChatToolOverlaySheet(
                 title = tool.label,
                 subtitle = tool.subtitle,
                 icon = when (tool) {
+                    InChatOverlayTool.AUXILIARY -> Icons.Default.DashboardCustomize
                     InChatOverlayTool.BROWSER -> Icons.Default.Public
                     InChatOverlayTool.TERMINAL -> Icons.Default.Terminal
                     InChatOverlayTool.FILES -> Icons.Default.Folder
@@ -62,6 +65,10 @@ fun InChatToolOverlaySheet(
             )
             Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                 when (tool) {
+                    InChatOverlayTool.AUXILIARY -> AuxiliaryReviewPane(state, vm) { prompt ->
+                        onDismiss()
+                        onSendToChat(prompt)
+                    }
                     InChatOverlayTool.BROWSER -> BrowserScreen(vm) { prompt ->
                         onDismiss()
                         onSendToChat(prompt)

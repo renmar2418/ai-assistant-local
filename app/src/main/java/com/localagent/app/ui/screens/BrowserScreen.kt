@@ -1,12 +1,10 @@
 package com.localagent.app.ui.screens
 
-import android.annotation.SuppressLint
-import android.graphics.Bitmap
-import android.graphics.Canvas
-import android.webkit.WebView
-import android.webkit.WebViewClient
+import android.widget.FrameLayout
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -19,23 +17,19 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
-import com.localagent.app.core.tools.BrowserBridgeDelegate
-import com.localagent.app.core.tools.ImageAttachmentHelper
 import com.localagent.app.ui.MainViewModel
-import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.rememberScrollState
-import com.localagent.app.ui.components.applyWebViewDesktopMode
 import com.localagent.app.ui.designsystem.StudioRadii
 import com.localagent.app.ui.designsystem.StudioSpacing
 import com.localagent.app.ui.theme.LocalAgentColors
-import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlin.coroutines.resume
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
-@SuppressLint("SetJavaScriptEnabled")
 @Composable
 fun BrowserScreen(
     vm: MainViewModel,
@@ -43,25 +37,28 @@ fun BrowserScreen(
 ) {
     val cs = MaterialTheme.colorScheme
     val ext = LocalAgentColors
+    val activityContext = LocalContext.current
     val browserState by vm.browserUiState.collectAsState()
     val appState by vm.uiState.collectAsState()
     val desktopMode = appState.studioPrefs.browserDesktopMode
     var urlBar by remember(browserState.currentUrl) { mutableStateOf(browserState.currentUrl) }
-    var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    var hostFrameRef by remember { mutableStateOf<FrameLayout?>(null) }
+    val scope = rememberCoroutineScope()
 
-    LaunchedEffect(desktopMode) {
-        webViewRef?.let { wv ->
-            applyWebViewDesktopMode(wv, desktopMode)
-            wv.reload()
+    LaunchedEffect(browserState.pickerActive) {
+        while (browserState.pickerActive) {
+            delay(350L)
+            vm.container.browserController.pollPickedElement()
         }
     }
 
+    // Detach the persistent WebView cleanly on sheet dismiss without destroying it or clearing delegate.
     DisposableEffect(Unit) {
         onDispose {
-            vm.container.browserController.delegate = null
-            webViewRef?.stopLoading()
-            webViewRef?.destroy()
-            webViewRef = null
+            hostFrameRef?.let { frame ->
+                vm.container.persistentWebViewHost?.detachFromContainer(frame)
+            }
+            hostFrameRef = null
         }
     }
 
@@ -80,10 +77,16 @@ fun BrowserScreen(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(StudioSpacing.xs)
         ) {
-            IconButton(onClick = { webViewRef?.goBack() }, modifier = Modifier.size(40.dp)) {
+            IconButton(
+                onClick = { vm.container.browserController.goBack() },
+                modifier = Modifier.size(40.dp)
+            ) {
                 Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = cs.onSurfaceVariant, modifier = Modifier.size(18.dp))
             }
-            IconButton(onClick = { webViewRef?.reload() }, modifier = Modifier.size(40.dp)) {
+            IconButton(
+                onClick = { vm.container.browserController.reload() },
+                modifier = Modifier.size(40.dp)
+            ) {
                 Icon(Icons.Default.Refresh, contentDescription = "Reload", tint = cs.onSurfaceVariant, modifier = Modifier.size(18.dp))
             }
             OutlinedTextField(
@@ -105,18 +108,55 @@ fun BrowserScreen(
             }
         }
 
-        // Agent banner
-        browserState.agentStatusBanner?.let { banner ->
+        // Human Handoff ("Take Control & Resume") banner for login walls or CAPTCHA challenges
+        if (browserState.needsHumanIntervention && !browserState.humanInterventionReason.isNullOrBlank()) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(cs.primaryContainer.copy(alpha = 0.6f))
-                    .padding(horizontal = StudioSpacing.md, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically
+                    .background(cs.errorContainer.copy(alpha = 0.85f))
+                    .padding(horizontal = StudioSpacing.md, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(StudioSpacing.sm)
             ) {
-                Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = cs.primary, modifier = Modifier.size(15.dp))
-                Spacer(Modifier.width(6.dp))
-                Text(banner, fontSize = 11.sp, color = cs.onPrimaryContainer)
+                Icon(
+                    Icons.Default.VerifiedUser,
+                    contentDescription = null,
+                    tint = cs.onErrorContainer,
+                    modifier = Modifier.size(18.dp)
+                )
+                Text(
+                    text = browserState.humanInterventionReason.orEmpty(),
+                    fontSize = 11.sp,
+                    color = cs.onErrorContainer,
+                    modifier = Modifier.weight(1f)
+                )
+                FilledTonalButton(
+                    onClick = {
+                        vm.dismissBrowserInterventionBanner()
+                        onAskAgentAboutPage(
+                            "I completed the manual sign-in / verification in the Live Browser at ${browserState.currentUrl}. Please read the page and continue."
+                        )
+                    },
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    modifier = Modifier.height(30.dp)
+                ) {
+                    Text("Resume", fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        } else {
+            // Standard Agent status banner
+            browserState.agentStatusBanner?.let { banner ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(cs.primaryContainer.copy(alpha = 0.6f))
+                        .padding(horizontal = StudioSpacing.md, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = cs.primary, modifier = Modifier.size(15.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(banner, fontSize = 11.sp, color = cs.onPrimaryContainer)
+                }
             }
         }
 
@@ -124,7 +164,7 @@ fun BrowserScreen(
             LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = cs.primary, trackColor = cs.surface)
         }
 
-        // Action bar (Wave 3: Clip to RAG + Snap + Desktop Mode + Ask Agent)
+        // Action bar (Clip to RAG + Snap + Desktop Mode + Ask Agent)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -153,6 +193,24 @@ fun BrowserScreen(
                 Spacer(Modifier.width(StudioSpacing.xs))
                 Text(if (desktopMode) "Desktop" else "Mobile", fontSize = 11.sp, color = if (desktopMode) cs.primary else cs.onSurfaceVariant)
             }
+            TextButton(onClick = {
+                scope.launch {
+                    vm.container.browserController.setElementPickerActive(!browserState.pickerActive)
+                }
+            }) {
+                Icon(
+                    Icons.Default.AdsClick,
+                    contentDescription = null,
+                    tint = if (browserState.pickerActive) cs.primary else cs.onSurfaceVariant,
+                    modifier = Modifier.size(15.dp)
+                )
+                Spacer(Modifier.width(StudioSpacing.xs))
+                Text(
+                    if (browserState.pickerActive) "Picking…" else "Pick Element",
+                    fontSize = 11.sp,
+                    color = if (browserState.pickerActive) cs.primary else cs.onSurfaceVariant
+                )
+            }
             TextButton(onClick = { onAskAgentAboutPage("Read the current browser page at ${browserState.currentUrl} and summarize it") }) {
                 Icon(Icons.AutoMirrored.Filled.Chat, contentDescription = null, tint = cs.primary, modifier = Modifier.size(15.dp))
                 Spacer(Modifier.width(StudioSpacing.xs))
@@ -160,58 +218,66 @@ fun BrowserScreen(
             }
         }
 
-        // Live WebView
-        AndroidView(
-            modifier = Modifier.weight(1f).fillMaxWidth(),
-            factory = { ctx ->
-                WebView(ctx).apply {
-                    settings.javaScriptEnabled = true
-                    settings.domStorageEnabled = true
-                    settings.builtInZoomControls = true
-                    settings.displayZoomControls = false
-                    applyWebViewDesktopMode(this, desktopMode)
-                    webViewClient = object : WebViewClient() {
-                        override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
-                            if (url != null) vm.container.browserController.onPageStarted(url)
-                        }
-                        override fun onPageFinished(view: WebView?, url: String?) {
-                            vm.container.browserController.onPageFinished(url.orEmpty(), view?.title.orEmpty())
-                        }
+        // Antigravity v2.42.0 Picked Element Add-to-Chat bar
+        browserState.pickedElement?.let { el ->
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(cs.primaryContainer.copy(alpha = 0.72f))
+                    .padding(horizontal = StudioSpacing.md, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        "Picked <${el.tag}> · ${el.selector}",
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = cs.onPrimaryContainer
+                    )
+                    if (el.text.isNotBlank()) {
+                        Text(
+                            el.text.take(90),
+                            fontSize = 10.5.sp,
+                            color = cs.onPrimaryContainer.copy(alpha = 0.8f),
+                            maxLines = 1
+                        )
                     }
-                    vm.container.browserController.delegate = object : BrowserBridgeDelegate {
-                        override fun loadUrl(url: String) { post { this@apply.loadUrl(url) } }
-                        override suspend fun evaluateJs(script: String): String =
-                            suspendCancellableCoroutine { cont ->
-                                post {
-                                    this@apply.evaluateJavascript(script) { value ->
-                                        if (cont.isActive) cont.resume(value.orEmpty())
-                                    }
-                                }
-                            }
-                        override fun goBack() { post { if (canGoBack()) this@apply.goBack() } }
-                        override fun reload() { post { this@apply.reload() } }
-                        override suspend fun captureScreenshot(): ByteArray? =
-                            suspendCancellableCoroutine { cont ->
-                                post {
-                                    val bytes = runCatching {
-                                        val w = width.coerceAtLeast(1)
-                                        val h = height.coerceAtLeast(1)
-                                        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-                                        val canvas = Canvas(bmp)
-                                        draw(canvas)
-                                        try {
-                                            ImageAttachmentHelper.compressBitmapToJpegBytes(bmp)
-                                        } finally {
-                                            if (!bmp.isRecycled) bmp.recycle()
-                                        }
-                                    }.getOrNull()
-                                    if (cont.isActive) cont.resume(bytes)
-                                }
-                            }
-                    }
-                    loadUrl(browserState.currentUrl)
-                    webViewRef = this
                 }
+                FilledTonalButton(
+                    onClick = {
+                        val ctx = vm.container.browserController.formatPickedElementContext(el)
+                        vm.container.browserController.clearPickedElement()
+                        onAskAgentAboutPage(ctx)
+                    },
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    modifier = Modifier.height(30.dp)
+                ) {
+                    Text("Add to Chat", fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                }
+                IconButton(
+                    onClick = { vm.container.browserController.clearPickedElement() },
+                    modifier = Modifier.size(26.dp)
+                ) {
+                    Icon(Icons.Default.Close, contentDescription = "Dismiss picked element", modifier = Modifier.size(15.dp))
+                }
+            }
+        }
+
+        // Persistent Chromium WebView attached into a live FrameLayout host
+        AndroidView(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
+            factory = { ctx ->
+                FrameLayout(ctx).also { frame ->
+                    hostFrameRef = frame
+                    vm.container.persistentWebViewHost?.attachToContainer(frame, activityContext)
+                }
+            },
+            update = { frame ->
+                hostFrameRef = frame
+                vm.container.persistentWebViewHost?.attachToContainer(frame, activityContext)
             }
         )
     }

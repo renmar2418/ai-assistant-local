@@ -321,15 +321,12 @@ private val SENSITIVE_QUERY_KEYS = setOf(
 
 private class NoFallbackHttpException(message: String) : IllegalStateException(message)
 
-internal fun isEligibleForReaderFallback(targetUrl: String, jinaReaderBaseUrl: String): Boolean {
-    if (jinaReaderBaseUrl.isBlank()) return false
-    val targetUri = runCatching { URI(targetUrl.trim()) }.getOrNull() ?: return false
-    val readerUri = runCatching { URI(jinaReaderBaseUrl.trim()) }.getOrNull() ?: return false
-
+internal fun hasSensitiveUrlCredentials(targetUrl: String): Boolean {
+    val targetUri = runCatching { URI(targetUrl.trim()) }.getOrNull() ?: return true
     // Never send URLs containing credentials in userinfo (user:pass@host)
-    if (!targetUri.rawUserInfo.isNullOrBlank()) return false
+    if (!targetUri.rawUserInfo.isNullOrBlank()) return true
 
-    // Never send URLs carrying auth/token/key query parameters to a third-party reader
+    // Never pass URLs carrying auth/token/key query parameters to fallback renderers
     val rawQuery = targetUri.rawQuery.orEmpty()
     if (rawQuery.isNotBlank()) {
         for (pair in rawQuery.split('&')) {
@@ -338,10 +335,18 @@ internal fun isEligibleForReaderFallback(targetUrl: String, jinaReaderBaseUrl: S
                 .lowercase()
                 .trim()
             if (key in SENSITIVE_QUERY_KEYS || key.endsWith("_token") || key.endsWith("_key") || key.endsWith("_secret")) {
-                return false
+                return true
             }
         }
     }
+    return false
+}
+
+internal fun isEligibleForReaderFallback(targetUrl: String, jinaReaderBaseUrl: String): Boolean {
+    if (jinaReaderBaseUrl.isBlank()) return false
+    if (hasSensitiveUrlCredentials(targetUrl)) return false
+    val targetUri = runCatching { URI(targetUrl.trim()) }.getOrNull() ?: return false
+    val readerUri = runCatching { URI(jinaReaderBaseUrl.trim()) }.getOrNull() ?: return false
 
     val targetHost = targetUri.host?.lowercase().orEmpty()
     if (targetHost.isBlank()) return false
@@ -390,10 +395,12 @@ fun createWebResearchTools(
         .build(),
     searchHtmlBaseUrl: String = "https://html.duckduckgo.com/html/",
     instantApiBaseUrl: String = "https://api.duckduckgo.com/",
-    jinaReaderBaseUrl: String = "https://r.jina.ai"
+    jinaReaderBaseUrl: String = "https://r.jina.ai",
+    webViewSearchTemplates: List<String> = BrowserController.DEFAULT_WEBVIEW_SEARCH_TEMPLATES,
+    webViewSettleMs: Long = 750L
 ): List<AgentTool> {
     val json = Json { ignoreUnknownKeys = true }
-    val ua = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Mobile Safari/537.36"
+    val ua = PersistentWebViewHost.MOBILE_CHROME_UA
 
     // Share connection pool/dispatcher with caller's httpClient while strictly disabling automatic redirects
     val noRedirectClient = httpClient.newBuilder()
@@ -413,13 +420,13 @@ fun createWebResearchTools(
         if (host == "localhost" || host == "127.0.0.1" || host == "::1") "$host:${uri.port}" else null
     }.toSet()
 
-    fun validateEgress(url: String, policy: PermissionPolicy, isRedirect: Boolean): Result<String> {
+    fun effectivePolicyForUrl(url: String, policy: PermissionPolicy, isRedirect: Boolean): PermissionPolicy {
         val uri = runCatching { URI(url.trim()) }.getOrNull()
         val host = uri?.host?.lowercase().orEmpty()
         val authority = if (uri != null) "$host:${uri.port}" else ""
 
         // Redirect targets NEVER inherit injected test loopback exemptions and ALWAYS enforce strict SSRF checks
-        val effectivePolicy = if (!isRedirect &&
+        return if (!isRedirect &&
             policy.mode == PermissionMode.UNRESTRICTED &&
             authority.isNotEmpty() &&
             authority in injectedTestLoopbackAuthorities
@@ -428,6 +435,12 @@ fun createWebResearchTools(
         } else {
             policy
         }
+    }
+
+    fun validateEgress(url: String, policy: PermissionPolicy, isRedirect: Boolean): Result<String> {
+        val uri = runCatching { URI(url.trim()) }.getOrNull()
+        val host = uri?.host?.lowercase().orEmpty()
+        val effectivePolicy = effectivePolicyForUrl(url, policy, isRedirect)
 
         val check = GuardrailsEngine.checkEgressAllowed(url, effectivePolicy)
         if (check.isFailure) return check
@@ -481,45 +494,91 @@ fun createWebResearchTools(
     suspend fun runSingleSearch(query: String, maxResults: Int, context: ToolExecutionContext): List<WebSearchHit> {
         val encoded = URLEncoder.encode(query, "UTF-8")
         val htmlUrl = "${searchHtmlBaseUrl.trimEnd('/')}/?q=$encoded"
-        if (validateEgress(htmlUrl, context.policy, isRedirect = false).isFailure) return emptyList()
 
         val hits = mutableListOf<WebSearchHit>()
-        runCatching {
-            executeWithSafeRedirects(htmlUrl, context.policy) { target ->
-                Request.Builder().url(target).applyBrowserHeaders().get().build()
-            }.use { resp ->
-                if (resp.isSuccessful) {
-                    hits.addAll(WebResearchParser.parseDuckDuckGoHtml(readResponseBodyBounded(resp), maxResults))
+        if (validateEgress(htmlUrl, context.policy, isRedirect = false).isSuccess) {
+            runCatching {
+                executeWithSafeRedirects(htmlUrl, context.policy) { target ->
+                    Request.Builder().url(target).applyBrowserHeaders().get().build()
+                }.use { resp ->
+                    if (resp.isSuccessful) {
+                        hits.addAll(WebResearchParser.parseDuckDuckGoHtml(readResponseBodyBounded(resp), maxResults))
+                    }
                 }
             }
         }
         if (hits.isEmpty()) {
-            runCatching {
-                val apiUrl = "${instantApiBaseUrl.trimEnd('/')}/?q=$encoded&format=json&no_html=1&skip_disambig=1"
-                executeWithSafeRedirects(apiUrl, context.policy) { target ->
-                    Request.Builder().url(target).header("User-Agent", ua).get().build()
-                }.use { resp ->
-                    if (resp.isSuccessful) {
-                        val root = json.parseToJsonElement(readResponseBodyBounded(resp)).jsonObject
-                        val abs = root["AbstractText"]?.jsonPrimitive?.contentOrNull.orEmpty()
-                        val absUrl = root["AbstractURL"]?.jsonPrimitive?.contentOrNull.orEmpty()
-                        val heading = root["Heading"]?.jsonPrimitive?.contentOrNull.orEmpty()
-                        if (abs.isNotBlank()) {
-                            hits.add(WebSearchHit(heading.ifBlank { query }, absUrl.ifBlank { "https://duckduckgo.com/?q=$encoded" }, abs))
-                        }
-                        root["RelatedTopics"]?.jsonArray?.take(maxResults)?.forEach { elem ->
-                            val obj = runCatching { elem.jsonObject }.getOrNull() ?: return@forEach
-                            val text = obj["Text"]?.jsonPrimitive?.contentOrNull.orEmpty()
-                            val firstUrl = obj["FirstURL"]?.jsonPrimitive?.contentOrNull.orEmpty()
-                            if (text.isNotBlank() && firstUrl.startsWith("http") && hits.size < maxResults) {
-                                hits.add(WebSearchHit(text.substringBefore(" - ").take(80), firstUrl, text))
+            val apiUrl = "${instantApiBaseUrl.trimEnd('/')}/?q=$encoded&format=json&no_html=1&skip_disambig=1"
+            if (validateEgress(apiUrl, context.policy, isRedirect = false).isSuccess) {
+                runCatching {
+                    executeWithSafeRedirects(apiUrl, context.policy) { target ->
+                        Request.Builder().url(target).header("User-Agent", ua).get().build()
+                    }.use { resp ->
+                        if (resp.isSuccessful) {
+                            val root = json.parseToJsonElement(readResponseBodyBounded(resp)).jsonObject
+                            val abs = root["AbstractText"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                            val absUrl = root["AbstractURL"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                            val heading = root["Heading"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                            if (abs.isNotBlank()) {
+                                hits.add(WebSearchHit(heading.ifBlank { query }, absUrl.ifBlank { "https://duckduckgo.com/?q=$encoded" }, abs))
+                            }
+                            root["RelatedTopics"]?.jsonArray?.take(maxResults)?.forEach { elem ->
+                                val obj = runCatching { elem.jsonObject }.getOrNull() ?: return@forEach
+                                val text = obj["Text"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                                val firstUrl = obj["FirstURL"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                                if (text.isNotBlank() && firstUrl.startsWith("http") && hits.size < maxResults) {
+                                    hits.add(WebSearchHit(text.substringBefore(" - ").take(80), firstUrl, text))
+                                }
                             }
                         }
                     }
                 }
             }
         }
+        if (hits.isEmpty() && browserController.hasLiveDelegate()) {
+            browserController.searchViaWebView(
+                query = query,
+                policy = context.policy,
+                maxResults = maxResults,
+                settleMs = webViewSettleMs,
+                searchUrlTemplates = webViewSearchTemplates
+            ).onSuccess { webViewHits ->
+                hits.addAll(webViewHits)
+            }
+        }
         return hits
+    }
+
+    suspend fun fetchViaWebView(
+        safeUrl: String,
+        maxChars: Int,
+        focusQuery: String,
+        context: ToolExecutionContext
+    ): Result<String> {
+        if (!browserController.hasLiveDelegate()) {
+            return Result.failure(IllegalStateException("Persistent WebView host is unavailable"))
+        }
+        if (hasSensitiveUrlCredentials(safeUrl)) {
+            return Result.failure(NoFallbackHttpException("WebView fallback skipped for sensitive/authenticated URL"))
+        }
+        val effectivePolicy = effectivePolicyForUrl(safeUrl, context.policy, isRedirect = false)
+        return browserController.renderPageForResearch(
+            url = safeUrl,
+            policy = effectivePolicy,
+            maxChars = maxChars,
+            focusQuery = focusQuery,
+            settleMs = webViewSettleMs
+        ).mapCatching { rendered ->
+            val trimmed = rendered.trim()
+            if (trimmed.isBlank() || trimmed.endsWith("(Page currently has no visible text.)")) {
+                error("WebView rendered empty page body")
+            }
+            if (trimmed.contains("URL:")) {
+                "$trimmed\n\n[Rendered via persistent Chromium WebView]"
+            } else {
+                "URL: $safeUrl (via Chromium WebView)\n\n$trimmed"
+            }
+        }
     }
 
     suspend fun fetchViaJinaReader(safeUrl: String, maxChars: Int, focusQuery: String, context: ToolExecutionContext): Result<String> {
@@ -547,21 +606,49 @@ fun createWebResearchTools(
         }
     }
 
+    suspend fun tryWebViewThenReaderFallback(
+        safeUrl: String,
+        maxChars: Int,
+        focusQuery: String,
+        context: ToolExecutionContext,
+        reason: String
+    ): Result<String> {
+        if (hasSensitiveUrlCredentials(safeUrl)) {
+            return Result.failure(NoFallbackHttpException("$reason (fallback skipped for sensitive/authenticated URL)"))
+        }
+        if (browserController.hasLiveDelegate()) {
+            val webViewTry = fetchViaWebView(safeUrl, maxChars, focusQuery, context)
+            if (webViewTry.isSuccess) return webViewTry
+            val wvErr = webViewTry.exceptionOrNull()
+            if (wvErr is SecurityException) {
+                return Result.failure(wvErr)
+            }
+        }
+        if (isEligibleForReaderFallback(safeUrl, jinaReaderBaseUrl)) {
+            return fetchViaJinaReader(safeUrl, maxChars, focusQuery, context)
+        }
+        return Result.failure(NoFallbackHttpException("$reason (Reader fallback skipped for private/authenticated URL)"))
+    }
+
     suspend fun fetchPageSmart(safeUrl: String, maxChars: Int, focusQuery: String, context: ToolExecutionContext): Result<String> {
-        val allowFallback = isEligibleForReaderFallback(safeUrl, jinaReaderBaseUrl)
+        val sensitiveUrl = hasSensitiveUrlCredentials(safeUrl)
+        val allowReaderFallback = isEligibleForReaderFallback(safeUrl, jinaReaderBaseUrl)
         val directResult = runCatching {
             executeWithSafeRedirects(safeUrl, context.policy) { target ->
                 Request.Builder().url(target).applyBrowserHeaders().get().build()
             }.use { resp ->
                 val code = resp.code
                 if (code == 401) {
-                    throw NoFallbackHttpException("HTTP 401 Unauthorized fetching $safeUrl (Reader fallback disabled for authenticated resources)")
+                    throw NoFallbackHttpException("HTTP 401 Unauthorized fetching $safeUrl (fallback disabled for authenticated resources)")
                 }
                 if (code in WAF_FALLBACK_CODES) {
-                    if (allowFallback) {
-                        return fetchViaJinaReader(safeUrl, maxChars, focusQuery, context)
-                    }
-                    throw NoFallbackHttpException("HTTP $code fetching $safeUrl (Reader fallback skipped for private/authenticated URL)")
+                    return tryWebViewThenReaderFallback(
+                        safeUrl = safeUrl,
+                        maxChars = maxChars,
+                        focusQuery = focusQuery,
+                        context = context,
+                        reason = "HTTP $code fetching $safeUrl"
+                    )
                 }
                 if (!resp.isSuccessful) {
                     throw NoFallbackHttpException("HTTP $code fetching $safeUrl")
@@ -569,9 +656,18 @@ fun createWebResearchTools(
                 val body = readResponseBodyBounded(resp)
                 val ct = resp.header("Content-Type").orEmpty().lowercase()
                 if (ct.contains("html") || body.trimStart().startsWith("<")) {
-                    if (allowFallback && WebResearchParser.hasInsufficientStaticBody(body)) {
-                        val readerTry = fetchViaJinaReader(safeUrl, maxChars, focusQuery, context)
-                        if (readerTry.isSuccess) return readerTry
+                    if (!sensitiveUrl && WebResearchParser.hasInsufficientStaticBody(body)) {
+                        val fallbackTry = tryWebViewThenReaderFallback(
+                            safeUrl = safeUrl,
+                            maxChars = maxChars,
+                            focusQuery = focusQuery,
+                            context = context,
+                            reason = "Insufficient static HTML body"
+                        )
+                        if (fallbackTry.isSuccess) return fallbackTry
+                        if (fallbackTry.exceptionOrNull() is SecurityException) {
+                            return fallbackTry
+                        }
                     }
                     WebResearchParser.extractReadablePage(body, safeUrl, maxChars, focusQuery)
                 } else {
@@ -581,18 +677,28 @@ fun createWebResearchTools(
         }
         if (directResult.isSuccess) return directResult
         val err = directResult.exceptionOrNull()
-        if (err is SecurityException || err is NoFallbackHttpException || !allowFallback) {
+        if (err is SecurityException || err is NoFallbackHttpException || sensitiveUrl) {
             return directResult
         }
-        val fallback = fetchViaJinaReader(safeUrl, maxChars, focusQuery, context)
-        return if (fallback.isSuccess) fallback else directResult
+        if (browserController.hasLiveDelegate() || allowReaderFallback) {
+            val fallback = tryWebViewThenReaderFallback(
+                safeUrl = safeUrl,
+                maxChars = maxChars,
+                focusQuery = focusQuery,
+                context = context,
+                reason = err?.message ?: "Direct fetch failed"
+            )
+            if (fallback.isSuccess) return fallback
+            if (fallback.exceptionOrNull() is SecurityException) return fallback
+        }
+        return directResult
     }
 
     return listOf(
         object : AgentTool {
             override val definition = ToolDefinition(
                 name = "web_search",
-                description = "Search the live web (supports single `query` or parallel `queries` array) and return ranked titles, URLs, and snippets.",
+                description = "Search the live web (supports single `query` or parallel `queries` array) with automatic persistent Chromium WebView fallback when static search returns empty, returning ranked titles, URLs, and snippets.",
                 category = ToolCategory.BROWSER,
                 riskLevel = ToolRiskLevel.NETWORK_READ,
                 parametersSchemaJson = """{"type":"object","properties":{"query":{"type":"string"},"queries":{"type":"array","items":{"type":"string"}},"maxResults":{"type":"integer"}}}"""
@@ -641,7 +747,7 @@ fun createWebResearchTools(
         object : AgentTool {
             override val definition = ToolDefinition(
                 name = "web_fetch",
-                description = "Fetch a webpage with JSON-LD price/metadata extraction, query-focused passage reranking, SSRF redirect protection, and safe Reader fallback on public bot-blocked (403/418) or JS pages.",
+                description = "Fetch a webpage with JSON-LD price/metadata extraction, query-focused passage reranking, SSRF redirect protection, and automatic local Chromium WebView rendering fallback (then Reader fallback) on WAF-blocked (403/418/429/503) or JS-rendered SPA pages.",
                 category = ToolCategory.BROWSER,
                 riskLevel = ToolRiskLevel.NETWORK_READ,
                 parametersSchemaJson = """{"type":"object","properties":{"url":{"type":"string"},"focusQuery":{"type":"string","description":"What facts/prices/specs to prioritize on the page"},"maxChars":{"type":"integer"}},"required":["url"]}"""

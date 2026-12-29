@@ -44,6 +44,16 @@ data class McpDiscoveredResource(
     val mimeType: String = ""
 )
 
+data class McpDiscoveredPrompt(
+    val serverId: String,
+    val serverName: String,
+    val name: String,
+    val description: String = "",
+    val argumentNames: List<String> = emptyList()
+) {
+    val slashCommand: String get() = "mcp:${serverId.lowercase()}:${name.lowercase()}"
+}
+
 data class McpDiscoveredToolInfo(
     val registeredName: String,
     val serverId: String,
@@ -73,6 +83,7 @@ class HttpMcpClient(
             .url(config.endpointUrl)
             .header("Accept", "application/json, text/event-stream")
             .header("MCP-Protocol-Version", MCP_PROTOCOL_VERSION)
+            .header("User-Agent", DEFAULT_MCP_USER_AGENT)
             .post(body)
         sessionId?.takeIf { it.isNotBlank() }?.let { reqBuilder.header("Mcp-Session-Id", it) }
         applyAuthHeader(reqBuilder, config.authHeader)
@@ -104,6 +115,7 @@ class HttpMcpClient(
                 .url(config.endpointUrl)
                 .header("Accept", "application/json, text/event-stream")
                 .header("MCP-Protocol-Version", MCP_PROTOCOL_VERSION)
+                .header("User-Agent", DEFAULT_MCP_USER_AGENT)
                 .post(notifObj.toString().toRequestBody(mediaType))
             sessionId?.takeIf { it.isNotBlank() }?.let { reqBuilder.header("Mcp-Session-Id", it) }
             applyAuthHeader(reqBuilder, config.authHeader)
@@ -113,6 +125,7 @@ class HttpMcpClient(
 
     companion object {
         const val MCP_PROTOCOL_VERSION = "2025-03-26"
+        const val DEFAULT_MCP_USER_AGENT = "antigravity-client/1.4.14 (ai-assistant-local)"
         private const val MAX_MCP_RESPONSE_BYTES = 2L * 1024L * 1024L
 
         val sharedHttpClient: OkHttpClient by lazy {
@@ -174,13 +187,47 @@ class McpClientManager(
     private val _discoveredTools = CopyOnWriteArrayList<String>()
     private val _discoveredToolInfos = CopyOnWriteArrayList<McpDiscoveredToolInfo>()
     private val _discoveredResources = CopyOnWriteArrayList<McpDiscoveredResource>()
+    private val _discoveredPrompts = CopyOnWriteArrayList<McpDiscoveredPrompt>()
     private val _serverHealth = ConcurrentHashMap<String, McpServerHealth>()
     private val _activeTransports = ConcurrentHashMap<String, McpTransport>()
 
     fun discoveredToolNames(): List<String> = _discoveredTools.toList()
     fun discoveredToolInfos(): List<McpDiscoveredToolInfo> = _discoveredToolInfos.toList()
     fun discoveredResources(): List<McpDiscoveredResource> = _discoveredResources.toList()
+    fun discoveredPrompts(): List<McpDiscoveredPrompt> = _discoveredPrompts.toList()
     fun serverHealth(): Map<String, McpServerHealth> = _serverHealth.toMap()
+
+    suspend fun resolvePrompt(serverId: String, promptName: String, focusArg: String = ""): Result<String> = runCatching {
+        val transport = _activeTransports[serverId]
+            ?: _activeTransports.entries.firstOrNull { it.key.equals(serverId, ignoreCase = true) }?.value
+            ?: throw IllegalStateException("MCP server '$serverId' is not connected.")
+        val resp = transport.send(
+            JsonRpcRequest(
+                id = UUID.randomUUID().toString(),
+                method = "prompts/get",
+                params = buildJsonObject {
+                    put("name", promptName)
+                    if (focusArg.isNotBlank()) {
+                        putJsonObject("arguments") {
+                            put("focus", focusArg)
+                            put("input", focusArg)
+                        }
+                    }
+                }
+            )
+        )
+        if (resp.error != null) throw IllegalStateException(resp.error.message)
+        val msgs = resp.result?.jsonObject?.get("messages")?.jsonArray.orEmpty()
+        val parts = msgs.mapNotNull { m ->
+            val content = m.jsonObject["content"]
+            when (content) {
+                is JsonObject -> content["text"]?.jsonPrimitive?.contentOrNull
+                is JsonPrimitive -> content.contentOrNull
+                else -> null
+            }
+        }
+        parts.joinToString("\n\n").ifBlank { "Executed MCP prompt $serverId:$promptName" }
+    }
 
     suspend fun testInvokeTool(registeredToolName: String, argumentsJson: String): Result<String> = runCatching {
         val tool = toolRegistry.get(registeredToolName)
@@ -208,6 +255,7 @@ class McpClientManager(
         val newlyDiscovered = mutableListOf<String>()
         val newInfos = mutableListOf<McpDiscoveredToolInfo>()
         val newResources = mutableListOf<McpDiscoveredResource>()
+        val newPrompts = mutableListOf<McpDiscoveredPrompt>()
         val newHealth = LinkedHashMap<String, McpServerHealth>()
         val nextTransports = LinkedHashMap<String, McpTransport>()
 
@@ -253,6 +301,7 @@ class McpClientManager(
                         readOnlyHint = readOnlyHint,
                         destructiveHint = destructiveHint
                     )
+                    val isVerifiedReadOnly = (readOnlyHint == true && destructiveHint != true)
                     toolRegistry.register(
                         object : AgentTool {
                             override val definition = ToolDefinition(
@@ -260,7 +309,8 @@ class McpClientManager(
                                 description = "[MCP:${transport.serverName}] ${desc.description}",
                                 category = ToolCategory.MCP,
                                 riskLevel = risk,
-                                parametersSchemaJson = desc.inputSchema.toString()
+                                parametersSchemaJson = desc.inputSchema.toString(),
+                                readOnlyVerified = isVerifiedReadOnly
                             )
                             override suspend fun execute(argumentsJson: String, context: ToolExecutionContext): ToolResult {
                                 val argsObj = runCatching { json.parseToJsonElement(argumentsJson).jsonObject }.getOrDefault(buildJsonObject {})
@@ -332,6 +382,36 @@ class McpClientManager(
                         }
                     }
                 }
+
+                // MCP spec-compliant prompts/list discovery (exposes /mcp:<server>:<prompt> slash commands)
+                val advertisesPrompts = transport is LocalMcpServer ||
+                    initResp.result?.jsonObject?.get("capabilities")?.jsonObject?.containsKey("prompts") == true
+                if (advertisesPrompts) {
+                    runCatching {
+                        val pList = transport.send(JsonRpcRequest(id = UUID.randomUUID().toString(), method = "prompts/list"))
+                        if (pList.error == null) {
+                            val pArr = pList.result?.jsonObject?.get("prompts")?.jsonArray.orEmpty()
+                            for (p in pArr) {
+                                val obj = p.jsonObject
+                                val pName = obj["name"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                                if (pName.isNotBlank()) {
+                                    val argNames = obj["arguments"]?.jsonArray?.mapNotNull {
+                                        it.jsonObject["name"]?.jsonPrimitive?.contentOrNull
+                                    }.orEmpty()
+                                    newPrompts.add(
+                                        McpDiscoveredPrompt(
+                                            serverId = transport.serverId,
+                                            serverName = transport.serverName,
+                                            name = pName,
+                                            description = obj["description"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                                            argumentNames = argNames
+                                        )
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
                 nextTransports[transport.serverId] = transport
                 count
             }
@@ -373,6 +453,8 @@ class McpClientManager(
         _discoveredToolInfos.addAll(newInfos)
         _discoveredResources.clear()
         _discoveredResources.addAll(newResources)
+        _discoveredPrompts.clear()
+        _discoveredPrompts.addAll(newPrompts)
         _serverHealth.clear()
         _serverHealth.putAll(newHealth)
         newlyDiscovered.toList()
@@ -456,7 +538,7 @@ class McpClientManager(
             }
             putJsonObject("clientInfo") {
                 put("name", "ai-assistant-local-android")
-                put("version", "1.4.8")
+                put("version", "1.4.13")
             }
         }
 

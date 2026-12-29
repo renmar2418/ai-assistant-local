@@ -99,6 +99,9 @@ fun ComposerChipsBar(
                     ContextPinType.URL -> Icons.Default.Link
                     ContextPinType.RAG_DOC -> Icons.Default.Book
                     ContextPinType.MEMORY -> Icons.Default.Psychology
+                    ContextPinType.CONVERSATION -> Icons.Default.Forum
+                    ContextPinType.RULE -> Icons.Default.Gavel
+                    ContextPinType.MCP -> Icons.Default.Extension
                 }
                 RemovableChipPill(
                     label = pin.label,
@@ -218,7 +221,9 @@ fun MentionAutocompletePalette(
         listOf(
             ComposerContextPin("browser", ContextPinType.BROWSER, "@browser", "browser") to "Pin current Live Browser webpage text",
             ComposerContextPin("terminal", ContextPinType.TERMINAL, "@terminal", "terminal") to "Pin recent built-in CLI output & errors",
-            ComposerContextPin("memory", ContextPinType.MEMORY, "@memory", "memory") to "Pin AGENTS.md & .harness/memory.md",
+            ComposerContextPin("memory", ContextPinType.MEMORY, "@memory", "memory") to "Pin AGENTS.md, CLAUDE.md & Auto-Memory",
+            ComposerContextPin("rule-agents", ContextPinType.RULE, "@rule:AGENTS.md", "AGENTS.md") to "Pin workspace rule (AGENTS.md / CLAUDE.md / .rules)",
+            ComposerContextPin("mcp-local", ContextPinType.MCP, "@mcp:local", "local") to "Pin connected MCP tools, resources & prompts",
             ComposerContextPin("folder-root", ContextPinType.FOLDER, "@folder:workspace", ".") to "Pin workspace directory listing"
         ).filter { (pin, desc) ->
             q.isEmpty() || pin.label.lowercase().contains(q) || desc.lowercase().contains(q)

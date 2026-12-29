@@ -408,6 +408,52 @@ fun SettingsScreen(
                         }
                     }
 
+                    // Antigravity v2.43.0 Custom Theme Presets (.harness/themes/*.json + /theme)
+                    Text("Color & Wallpaper Preset (/theme)", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = cs.onSurface)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        state.availableThemes.forEach { preset ->
+                            FilterChip(
+                                selected = state.activeThemePreset.id == preset.id,
+                                onClick = {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    vm.selectThemePreset(preset.id)
+                                },
+                                label = { Text(preset.name, fontSize = 11.5.sp) }
+                            )
+                        }
+                    }
+
+                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Click-to-Load External Markdown Images", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = cs.onSurface)
+                            Text("Show destination host before fetching remote images in chat; local files render immediately.", fontSize = 11.sp, color = cs.onSurfaceVariant)
+                        }
+                        Switch(
+                            checked = studioPrefs.externalMarkdownImagesClickToLoad,
+                            onCheckedChange = { on ->
+                                vm.updateStudioPrefs { it.copy(externalMarkdownImagesClickToLoad = on) }
+                            }
+                        )
+                    }
+
+                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Redact Lock-Screen Notifications", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = cs.onSurface)
+                            Text("Hide sensitive prompts and tool details on locked screens for Needs You & Finished Run alerts.", fontSize = 11.sp, color = cs.onSurfaceVariant)
+                        }
+                        Switch(
+                            checked = studioPrefs.redactLockScreenNotifications,
+                            onCheckedChange = { on ->
+                                vm.updateStudioPrefs { it.copy(redactLockScreenNotifications = on) }
+                            }
+                        )
+                    }
+
                     HorizontalDivider(color = ext.hairline, thickness = StudioBorders.hairline)
 
                     // Interface Layout Mode (Software Engineering vs Knowledge Work)
@@ -598,6 +644,110 @@ fun SettingsScreen(
                                 },
                                 label = { Text(if (mins == 0) "Immediate" else "${mins}m", fontSize = 11.5.sp) }
                             )
+                        }
+                    }
+                }
+            }
+
+            item {
+                var pairingInput by remember { mutableStateOf("") }
+                var pendingUnlockStationId by remember { mutableStateOf<String?>(null) }
+                val deviceCredentialLauncher = rememberLauncherForActivityResult(
+                    ActivityResultContracts.StartActivityForResult()
+                ) { res ->
+                    val targetId = pendingUnlockStationId
+                    pendingUnlockStationId = null
+                    if (res.resultCode == android.app.Activity.RESULT_OK && targetId != null) {
+                        vm.selectWorkstation(targetId, unlockedNow = true)
+                    }
+                }
+                StudioCard {
+                    StudioSectionHeader(
+                        title = "Connected Machines (Remote Control)",
+                        trailing = {
+                            TextButton(onClick = { vm.probeWorkstations() }) {
+                                Text("Refresh", fontSize = 12.sp)
+                            }
+                        }
+                    )
+                    Text(
+                        "Pair a workstation over LAN/Tailscale by running `python scripts/remote-control-host.py` on your computer and pasting its `antigravity-local://pair?...` link below.",
+                        fontSize = 11.sp,
+                        color = cs.onSurfaceVariant
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        OutlinedTextField(
+                            value = pairingInput,
+                            onValueChange = { pairingInput = it },
+                            placeholder = { Text("antigravity-local://pair?... or https://host", fontSize = 11.5.sp) },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Button(
+                            onClick = {
+                                vm.importWorkstationPairing(pairingInput)
+                                pairingInput = ""
+                            },
+                            enabled = pairingInput.isNotBlank(),
+                            shape = RoundedCornerShape(StudioRadii.sm)
+                        ) { Text("Pair", fontSize = 12.sp) }
+                    }
+                    if (state.activeWorkstationId.isNotBlank()) {
+                        OutlinedButton(
+                            onClick = { vm.selectWorkstation("") },
+                            modifier = Modifier.fillMaxWidth()
+                        ) { Text("Switch Back to On-Device Local", fontSize = 12.sp) }
+                    }
+                    state.pairedWorkstations.forEach { ws ->
+                        val isActive = state.activeWorkstationId == ws.id
+                        val unlocked = vm.container.workstationBridgeManager.isUnlocked(ws)
+                        Surface(
+                            color = if (isActive) cs.primaryContainer.copy(alpha = 0.25f) else cs.surfaceVariant.copy(alpha = 0.4f),
+                            shape = RoundedCornerShape(StudioRadii.sm),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .border(StudioBorders.hairline, if (isActive) cs.primary else ext.hairline, RoundedCornerShape(StudioRadii.sm))
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(ws.name, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = cs.onSurface)
+                                    Text(
+                                        "${ws.baseUrl} · ${if (isActive) "Active" else ws.status}${if (!unlocked) " · Locked" else ""}",
+                                        fontSize = 10.5.sp,
+                                        color = cs.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Button(
+                                    onClick = {
+                                        if (unlocked) {
+                                            vm.selectWorkstation(ws.id)
+                                        } else {
+                                            val km = ctx.getSystemService(android.app.KeyguardManager::class.java)
+                                            @Suppress("DEPRECATION")
+                                            val confirmIntent = km?.createConfirmDeviceCredentialIntent(
+                                                "Unlock ${ws.name}",
+                                                "Verify your identity to connect to this workstation"
+                                            )
+                                            if (confirmIntent != null) {
+                                                pendingUnlockStationId = ws.id
+                                                deviceCredentialLauncher.launch(confirmIntent)
+                                            } else {
+                                                vm.selectWorkstation(ws.id, unlockedNow = true)
+                                            }
+                                        }
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                                ) { Text(if (isActive) "Connected" else if (!unlocked) "Unlock" else "Connect", fontSize = 11.sp) }
+                                IconButton(onClick = { vm.removeWorkstation(ws.id) }, modifier = Modifier.size(28.dp)) {
+                                    Icon(Icons.Default.Delete, contentDescription = "Remove workstation", tint = ext.danger, modifier = Modifier.size(16.dp))
+                                }
+                            }
                         }
                     }
                 }

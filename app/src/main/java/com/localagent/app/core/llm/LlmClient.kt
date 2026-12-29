@@ -10,6 +10,33 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 
 @kotlinx.serialization.Serializable
+enum class ThinkingEffort(
+    val label: String,
+    val apiValue: String,
+    val anthropicBudgetTokens: Int
+) {
+    AUTO("Auto", "", 0),
+    LOW("Low", "low", 1024),
+    MEDIUM("Medium", "medium", 4096),
+    HIGH("High", "high", 10000),
+    EXTRA("Extra", "xhigh", 20000);
+
+    companion object {
+        fun fromToken(raw: String): ThinkingEffort? {
+            val norm = raw.trim().lowercase()
+            return when (norm) {
+                "auto", "default", "off", "none" -> AUTO
+                "low", "l" -> LOW
+                "medium", "med", "m" -> MEDIUM
+                "high", "h" -> HIGH
+                "extra", "extra_high", "xhigh", "max", "xl" -> EXTRA
+                else -> null
+            }
+        }
+    }
+}
+
+@kotlinx.serialization.Serializable
 data class LlmConfig(
     val providerType: ModelProviderType = ModelProviderType.MOCK,
     val baseUrl: String = "http://127.0.0.1:11434/v1",
@@ -25,7 +52,8 @@ data class LlmConfig(
     val activeCloudPresetId: String = "",
     val activeCloudProfileId: String = "",
     val autoFailoverEnabled: Boolean = true,
-    val offlineLocalFallbackEnabled: Boolean = true
+    val offlineLocalFallbackEnabled: Boolean = true,
+    val thinkingEffort: ThinkingEffort = ThinkingEffort.AUTO
 )
 
 data class LlmRequest(
@@ -149,6 +177,7 @@ data class LlmResponse(
     val promptTokens: Int = 0,
     val completionTokens: Int = 0,
     val cachedTokens: Int = 0,
+    val cacheWriteTokens: Int = 0,
     val prefillTokens: Int = 0,
     val prefillMs: Long = 0L,
     val decodeMs: Long = 0L,
@@ -157,7 +186,8 @@ data class LlmResponse(
     val latencyMs: Long = 0L,
     val providerName: String = "unknown",
     val thinking: String = "",
-    val runtimeInfo: ModelRuntimeInfo? = null
+    val runtimeInfo: ModelRuntimeInfo? = null,
+    val citations: List<com.localagent.app.core.model.DocumentCitation> = emptyList()
 )
 
 data class LlmStreamChunk(

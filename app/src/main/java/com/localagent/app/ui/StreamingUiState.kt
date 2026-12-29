@@ -17,7 +17,8 @@ data class StreamingUiState(
     val draftingToolName: String? = null,
     val thoughtDurationMs: Long = 0L,
     val lastPerfSummary: String = "",
-    val activeTurnModelLabel: String? = null
+    val activeTurnModelLabel: String? = null,
+    val activeFocus: String = ""
 )
 
 data class QuotedMessageRef(

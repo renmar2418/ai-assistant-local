@@ -125,14 +125,17 @@ fun MarketplaceScreen(
             }
             items(shelfItems, key = { it.id }) { item ->
                 val isInstalled = item.id in installedIds
+                val needsReview = item.id in state.pausedPluginIds
                 MarketplaceItemCard(
                     item = item,
                     isInstalled = isInstalled,
+                    needsReview = needsReview,
                     installLabel = strings.install,
                     installedLabel = strings.installed,
                     removeLabel = strings.uninstall,
                     onInstall = { vm.installMarketplaceItem(item) },
-                    onUninstall = { vm.uninstallMarketplaceItem(item) }
+                    onUninstall = { vm.uninstallMarketplaceItem(item) },
+                    onApproveReview = { vm.approvePluginAfterReview(item.id) }
                 )
             }
         }
@@ -181,11 +184,13 @@ fun MarketplaceScreen(
 private fun MarketplaceItemCard(
     item: MarketplaceItem,
     isInstalled: Boolean,
+    needsReview: Boolean = false,
     installLabel: String,
     installedLabel: String,
     removeLabel: String,
     onInstall: () -> Unit,
-    onUninstall: () -> Unit
+    onUninstall: () -> Unit,
+    onApproveReview: () -> Unit = {}
 ) {
     val cs = MaterialTheme.colorScheme
     val ext = LocalAgentColors
@@ -230,7 +235,10 @@ private fun MarketplaceItemCard(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false)
                     )
-                    StudioBadge(label = item.badge, color = if (isInstalled) ext.success else cs.tertiary)
+                    StudioBadge(
+                        label = if (needsReview) "Needs review" else item.badge,
+                        color = if (needsReview) ext.warning else if (isInstalled) ext.success else cs.tertiary
+                    )
                 }
                 Text(
                     item.description,
@@ -249,6 +257,14 @@ private fun MarketplaceItemCard(
                         color = cs.onSurfaceVariant
                     )
                     when {
+                        needsReview -> {
+                            Button(
+                                onClick = onApproveReview,
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                            ) {
+                                Text("Review & Enable", fontSize = 11.5.sp)
+                            }
+                        }
                         item.kind == MarketplaceItemKind.BUILT_IN_ANDROID -> {
                             StudioBadge(label = installedLabel, color = ext.success, leadingDot = true)
                         }

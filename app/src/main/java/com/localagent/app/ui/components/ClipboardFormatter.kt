@@ -70,6 +70,18 @@ object ClipboardFormatter {
                     val qLines = block.text.lines().map { "> ${stripInlineMarkdownForPlainText(it)}" }
                     sb.append(qLines.joinToString("\n"))
                 }
+                is MdBlock.AlertBlock -> {
+                    sb.append("[${block.kind}] ").append(stripInlineMarkdownForPlainText(block.body))
+                }
+                is MdBlock.CarouselBlock -> {
+                    val slideTexts = block.slides.mapIndexed { sIdx, sl ->
+                        "--- Slide ${sIdx + 1}/${block.slides.size} ---\n${formatPlainText(sl)}"
+                    }
+                    sb.append(slideTexts.joinToString("\n\n"))
+                }
+                is MdBlock.MathBlock -> {
+                    sb.append(OfflineLatexFormatter.formatLatexToUnicode(block.latex))
+                }
                 is MdBlock.CodeBlock -> {
                     val header = block.lang.trim()
                     if (header.isNotEmpty()) {
@@ -82,6 +94,15 @@ object ClipboardFormatter {
                 }
                 is MdBlock.Table -> {
                     sb.append(formatTablePlainText(block))
+                }
+                is MdBlock.ImageBlock -> {
+                    sb.append("[Image: ${block.alt.ifBlank { block.url }}] (${block.url})")
+                }
+                is MdBlock.AgentEmbed -> {
+                    sb.append("[Interactive Widget: ${block.title}]")
+                }
+                is MdBlock.AutomationCard -> {
+                    sb.append("[Automation: ${block.title} · ${block.schedule} · ${if (block.enabled) "Enabled" else "Paused"}]")
                 }
                 MdBlock.Rule -> {
                     sb.append("---")
@@ -148,6 +169,24 @@ object ClipboardFormatter {
                     sb.append("</p></blockquote>\n")
                     i++
                 }
+                is MdBlock.AlertBlock -> {
+                    sb.append("<blockquote><p><strong>[").append(escapeHtml(block.kind)).append("]</strong> ")
+                    sb.append(block.body.lines().joinToString("<br/>") { formatInlineHtml(it) })
+                    sb.append("</p></blockquote>\n")
+                    i++
+                }
+                is MdBlock.CarouselBlock -> {
+                    block.slides.forEachIndexed { sIdx, sl ->
+                        sb.append("<div><p><strong>Slide ${sIdx + 1}/${block.slides.size}</strong></p>")
+                        sb.append(formatHtml(sl))
+                        sb.append("</div>\n")
+                    }
+                    i++
+                }
+                is MdBlock.MathBlock -> {
+                    sb.append("<pre><code>").append(escapeHtml(OfflineLatexFormatter.formatLatexToUnicode(block.latex))).append("</code></pre>\n")
+                    i++
+                }
                 is MdBlock.CodeBlock -> {
                     sb.append("<pre><code>")
                     sb.append(escapeHtml(block.code))
@@ -169,6 +208,22 @@ object ClipboardFormatter {
                         sb.append("</tr>")
                     }
                     sb.append("</tbody></table>\n")
+                    i++
+                }
+                is MdBlock.ImageBlock -> {
+                    sb.append("<p><em>Image: ").append(escapeHtml(block.alt.ifBlank { block.url }))
+                        .append("</em> (").append(escapeHtml(block.url)).append(")</p>\n")
+                    i++
+                }
+                is MdBlock.AgentEmbed -> {
+                    sb.append("<p><strong>Interactive Widget: ")
+                        .append(escapeHtml(block.title)).append("</strong></p>\n")
+                    i++
+                }
+                is MdBlock.AutomationCard -> {
+                    sb.append("<p><strong>Automation: ")
+                        .append(escapeHtml(block.title)).append("</strong> (")
+                        .append(escapeHtml(block.schedule)).append(")</p>\n")
                     i++
                 }
                 MdBlock.Rule -> {

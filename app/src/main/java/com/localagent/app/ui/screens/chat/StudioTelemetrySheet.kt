@@ -221,6 +221,38 @@ fun StudioTelemetrySheet(
                     }
                 }
 
+                // Session Cost & Prompt Cache Card (/cost & /usage)
+                item {
+                    val costSummary = com.localagent.app.core.evals.HarnessDoctor.computeSessionCost(
+                        messages = state.messages,
+                        config = state.llmConfig
+                    )
+                    StudioCard {
+                        StudioSectionHeader(
+                            title = "Session Cost & Prompt Cache (/cost)",
+                            trailing = {
+                                StudioBadge(
+                                    label = if (costSummary.isLocalFree) "$0.00 Free"
+                                    else String.format(java.util.Locale.US, "$%.4f", costSummary.estimatedCostUsd),
+                                    color = ext.success
+                                )
+                            }
+                        )
+                        RuntimeInfoRow("Session Turns", "${costSummary.turnCount}")
+                        RuntimeInfoRow("Input / Output", "${costSummary.inputTokens} in / ${costSummary.outputTokens} out")
+                        RuntimeInfoRow(
+                            "Prompt Cache",
+                            "${costSummary.cachedReadTokens} read · ${costSummary.cacheWriteTokens} write (${String.format(java.util.Locale.US, "%.1f", costSummary.cacheHitPercent)}%)"
+                        )
+                        if (!costSummary.isLocalFree && costSummary.cacheSavingsUsd > 0.0) {
+                            RuntimeInfoRow(
+                                "Cache Savings",
+                                String.format(java.util.Locale.US, "$%.4f saved", costSummary.cacheSavingsUsd)
+                            )
+                        }
+                    }
+                }
+
                 // Performance & Speed Telemetry Card
                 item {
                     val llmSpans = state.traces.filter { it.name == "agent_llm" }.take(5)

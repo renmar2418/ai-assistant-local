@@ -35,6 +35,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
@@ -361,11 +362,25 @@ fun ChatScreen(
         PermissionMode.UNRESTRICTED -> ext.danger
     }
 
-    Column(
+    val adaptive = com.localagent.app.ui.theme.LocalAdaptiveLayout
+    var splitWeight by remember { mutableFloatStateOf(0.54f) }
+    val showTwoPaneInspector = adaptive.isExpanded && activeOverlayTool != null
+    val bgModifier = if (ext.wallpaperStart != null && ext.wallpaperEnd != null) {
+        Modifier.background(androidx.compose.ui.graphics.Brush.verticalGradient(listOf(ext.wallpaperStart, ext.wallpaperEnd)))
+    } else {
+        Modifier.background(cs.background)
+    }
+
+    Row(
         modifier = Modifier
             .fillMaxSize()
-            .background(cs.background)
+            .then(bgModifier)
             .imePadding()
+    ) {
+    Column(
+        modifier = Modifier
+            .weight(if (showTwoPaneInspector) splitWeight else 1f)
+            .fillMaxHeight()
     ) {
         // Resumable checkpoint banner
         val waitingCp = state.resumableThreads.firstOrNull { it.threadId != state.threadId }
@@ -678,6 +693,7 @@ fun ChatScreen(
                                             isStreaming = false,
                                             isSpeaking = speakingMessageId == msg.id,
                                             isBookmarked = msg.id in bookmarkedSet,
+                                            clickToLoadExternalImages = state.studioPrefs.externalMarkdownImagesClickToLoad,
                                             sources = entry.sources,
                                             onCopy = copyFormattedToClipboard,
                                             onCopyCode = copyCodeToClipboard,
@@ -693,7 +709,12 @@ fun ChatScreen(
                                             } else null,
                                             onRewind = if (!streaming.isRunning) {
                                                 { requestRewind(msg.id, false) }
-                                            } else null
+                                            } else null,
+                                            onFork = if (!streaming.isRunning) {
+                                                { vm.forkConversation(upToMessageId = msg.id) }
+                                            } else null,
+                                            onToggleAutomation = { id, en -> vm.toggleAutomationById(id, en) },
+                                            onRunAutomationNow = { id -> vm.runAutomationNowById(id) }
                                         )
                                     }
                                 }
@@ -706,6 +727,9 @@ fun ChatScreen(
                 if (streaming.isRunning) {
                     item {
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (streaming.activeFocus.isNotBlank()) {
+                                LiveFocusStatusPill(focus = streaming.activeFocus)
+                            }
                             if (streaming.streamingThinking.isNotBlank()) {
                                 ThoughtAccordionCard(
                                     thinking = streaming.streamingThinking,
@@ -836,8 +860,14 @@ fun ChatScreen(
                 onPickSkill = { skill ->
                     showSlashPaletteManual = false
                     stripTrailingSlashToken()
-                    if (skill.command == "compact") vm.compactCurrentThread()
-                    else vm.setDraftSkills((draft.skills + skill.command).distinct())
+                    when (skill.command) {
+                        "compact" -> vm.compactCurrentThread()
+                        "clear" -> vm.sendMessage("/clear")
+                        "doctor" -> vm.sendMessage("/doctor")
+                        "cost", "usage" -> vm.sendMessage("/cost")
+                        "init" -> vm.sendMessage("/init")
+                        else -> vm.setDraftSkills((draft.skills + skill.command).distinct())
+                    }
                 },
                 onDismiss = { showSlashPaletteManual = false }
             )
@@ -865,6 +895,18 @@ fun ChatScreen(
 
         val activeProjectName = remember(state.activeProjectId, state.projects) {
             state.activeProjectId?.let { pid -> state.projects.firstOrNull { it.id == pid }?.name }
+        }
+
+        // Antigravity v2.43.0 Ephemeral `/btw` Side Question Card above composer
+        state.activeSideQuestion?.let { side ->
+            Box(modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)) {
+                EphemeralSideQuestionCard(
+                    sideQuestion = side,
+                    onPromoteToChat = { vm.promoteSideQuestionToChat() },
+                    onCopy = copyFormattedToClipboard,
+                    onDismiss = { vm.dismissSideQuestion() }
+                )
+            }
         }
 
         StudioComposerDock(
@@ -919,14 +961,75 @@ fun ChatScreen(
         )
     }
 
-    activeOverlayTool?.let { tool ->
-        InChatToolOverlaySheet(
-            tool = tool,
-            state = state,
-            vm = vm,
-            onDismiss = { activeOverlayTool = null },
-            onSendToChat = { prompt -> vm.sendMessage(prompt) }
-        )
+        // Antigravity Mobile Android 600dp+ Draggable Two-Pane Split Inspector (Tablets / Foldables)
+        if (showTwoPaneInspector) {
+            val tool = activeOverlayTool!!
+            Box(
+                modifier = Modifier
+                    .fillMaxHeight()
+                    .width(8.dp)
+                    .background(ext.hairline.copy(alpha = 0.6f))
+                    .pointerInput(Unit) {
+                        detectHorizontalDragGestures { _, dragAmount ->
+                            splitWeight = (splitWeight + dragAmount / 1200f).coerceIn(0.38f, 0.72f)
+                        }
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                Box(
+                    modifier = Modifier
+                        .width(3.dp)
+                        .height(36.dp)
+                        .clip(RoundedCornerShape(2.dp))
+                        .background(cs.onSurfaceVariant.copy(alpha = 0.5f))
+                )
+            }
+            Column(
+                modifier = Modifier
+                    .weight(1f - splitWeight)
+                    .fillMaxHeight()
+                    .background(cs.surface)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(cs.surfaceVariant.copy(alpha = 0.5f))
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        tool.label,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = cs.onSurface,
+                        modifier = Modifier.weight(1f)
+                    )
+                    IconButton(onClick = { activeOverlayTool = null }, modifier = Modifier.size(28.dp)) {
+                        Icon(Icons.Default.Close, contentDescription = "Close inspector", modifier = Modifier.size(16.dp))
+                    }
+                }
+                Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                    when (tool) {
+                        InChatOverlayTool.AUXILIARY -> AuxiliaryReviewPane(state = state, vm = vm, onSendToChat = { p -> vm.sendMessage(p) })
+                        InChatOverlayTool.TERMINAL -> TerminalScreen(vm)
+                        InChatOverlayTool.BROWSER -> BrowserScreen(vm = vm, onAskAgentAboutPage = { p -> vm.sendMessage(p) })
+                        InChatOverlayTool.FILES -> FilesRagScreen(state = state, vm = vm)
+                    }
+                }
+            }
+        }
+    }
+
+    if (!showTwoPaneInspector) {
+        activeOverlayTool?.let { tool ->
+            InChatToolOverlaySheet(
+                tool = tool,
+                state = state,
+                vm = vm,
+                onDismiss = { activeOverlayTool = null },
+                onSendToChat = { prompt -> vm.sendMessage(prompt) }
+            )
+        }
     }
 
     activeCodeArtifact?.let { artifact ->

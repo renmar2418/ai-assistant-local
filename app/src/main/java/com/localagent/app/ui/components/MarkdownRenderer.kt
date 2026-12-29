@@ -1,5 +1,12 @@
 package com.localagent.app.ui.components
 
+import android.annotation.SuppressLint
+import android.graphics.BitmapFactory
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -9,11 +16,14 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -21,6 +31,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
@@ -34,10 +46,18 @@ import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import com.localagent.app.core.guardrails.GuardrailsEngine
 import com.localagent.app.ui.designsystem.StudioBorders
 import com.localagent.app.ui.designsystem.StudioRadii
 import com.localagent.app.ui.designsystem.StudioSpacing
 import com.localagent.app.ui.theme.LocalAgentColors
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayInputStream
+import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
 
 sealed class MdBlock {
     data class Heading(val level: Int, val text: String) : MdBlock()
@@ -49,8 +69,20 @@ sealed class MdBlock {
         val indentLevel: Int = 0
     ) : MdBlock()
     data class BlockQuote(val text: String) : MdBlock()
+    data class AlertBlock(val kind: String, val body: String) : MdBlock()
+    data class CarouselBlock(val slides: List<String>) : MdBlock()
+    data class MathBlock(val latex: String) : MdBlock()
     data class CodeBlock(val lang: String, val code: String) : MdBlock()
     data class Table(val headers: List<String>, val rows: List<List<String>>) : MdBlock()
+    data class ImageBlock(val alt: String, val url: String, val externalHost: String?) : MdBlock()
+    data class AgentEmbed(val title: String, val html: String) : MdBlock()
+    data class AutomationCard(
+        val routineId: String,
+        val title: String,
+        val schedule: String,
+        val model: String,
+        val enabled: Boolean
+    ) : MdBlock()
     data object Rule : MdBlock()
 }
 
@@ -161,6 +193,9 @@ fun MarkdownRenderer(
     onCopyTable: ((String) -> Unit)? = null,
     onOpenUrl: ((String) -> Unit)? = null,
     onExpandCode: ((CodeArtifactPreview) -> Unit)? = null,
+    clickToLoadExternalImages: Boolean = true,
+    onToggleAutomation: ((routineId: String, enabled: Boolean) -> Unit)? = null,
+    onRunAutomationNow: ((routineId: String) -> Unit)? = null,
     textColor: Color = MaterialTheme.colorScheme.onBackground,
     modifier: Modifier = Modifier
 ) {
@@ -250,9 +285,124 @@ fun MarkdownRenderer(
                         }
                     }
 
+                    is MdBlock.AlertBlock -> {
+                        val upper = block.kind.uppercase()
+                        val accent = when (upper) {
+                            "TIP" -> ext.success
+                            "IMPORTANT" -> cs.tertiary
+                            "WARNING" -> ext.warning
+                            "CAUTION" -> ext.danger
+                            else -> cs.primary
+                        }
+                        val annotated = remember(block.body, ext.linkAccent, ext.codeBg, onOpenUrl != null) {
+                            parseInlineSpans(block.body, ext.linkAccent, ext.codeBg, onOpenUrl)
+                        }
+                        Surface(
+                            color = accent.copy(alpha = 0.09f),
+                            shape = RoundedCornerShape(StudioRadii.md),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .border(StudioBorders.hairline, accent.copy(alpha = 0.45f), RoundedCornerShape(StudioRadii.md))
+                        ) {
+                            Row(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+                                Box(
+                                    modifier = Modifier
+                                        .width(3.dp)
+                                        .heightIn(min = 24.dp)
+                                        .background(accent, RoundedCornerShape(2.dp))
+                                )
+                                Spacer(Modifier.width(10.dp))
+                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Text(
+                                        text = upper,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = accent
+                                    )
+                                    if (block.body.isNotBlank()) {
+                                        Text(
+                                            text = annotated,
+                                            fontSize = 14.sp,
+                                            lineHeight = 20.5.sp,
+                                            color = cs.onSurface
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    is MdBlock.CarouselBlock -> {
+                        var slideIdx by remember(block.slides) { mutableStateOf(0) }
+                        val safeIdx = slideIdx.coerceIn(0, (block.slides.size - 1).coerceAtLeast(0))
+                        Surface(
+                            color = cs.surfaceVariant.copy(alpha = 0.28f),
+                            shape = RoundedCornerShape(StudioRadii.md),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .border(StudioBorders.hairline, ext.hairline, RoundedCornerShape(StudioRadii.md))
+                        ) {
+                            Column {
+                                DisableSelection {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .background(cs.surfaceVariant.copy(alpha = 0.55f))
+                                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        Text(
+                                            "Carousel · Slide ${safeIdx + 1}/${block.slides.size}",
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = cs.onSurfaceVariant,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        Text(
+                                            "← Prev",
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = if (safeIdx > 0) cs.primary else cs.onSurfaceVariant.copy(alpha = 0.4f),
+                                            modifier = Modifier.clickable(enabled = safeIdx > 0) { slideIdx = safeIdx - 1 }
+                                        )
+                                        Text(
+                                            "Next →",
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = if (safeIdx < block.slides.lastIndex) cs.primary else cs.onSurfaceVariant.copy(alpha = 0.4f),
+                                            modifier = Modifier.clickable(enabled = safeIdx < block.slides.lastIndex) { slideIdx = safeIdx + 1 }
+                                        )
+                                    }
+                                }
+                                Box(modifier = Modifier.padding(12.dp)) {
+                                    MarkdownRenderer(
+                                        markdown = block.slides.getOrElse(safeIdx) { "" },
+                                        onCopy = onCopy,
+                                        onCopyTable = onCopyTable,
+                                        onOpenUrl = onOpenUrl,
+                                        onExpandCode = onExpandCode,
+                                        clickToLoadExternalImages = clickToLoadExternalImages,
+                                        onToggleAutomation = onToggleAutomation,
+                                        onRunAutomationNow = onRunAutomationNow,
+                                        textColor = textColor
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    is MdBlock.MathBlock -> {
+                        OfflineMathDisplayCard(latex = block.latex, onCopy = onCopy)
+                    }
+
                     is MdBlock.CodeBlock -> {
                         if (block.lang.equals("diff", ignoreCase = true)) {
                             UnifiedDiffCard(diffText = block.code, title = "diff", onCopy = onCopy, onExpand = onExpandCode)
+                        } else if (block.lang.equals("mermaid", ignoreCase = true)) {
+                            OfflineMermaidDiagramCard(code = block.code, onCopy = onCopy)
+                        } else if (block.lang.equals("math", ignoreCase = true) || block.lang.equals("latex", ignoreCase = true)) {
+                            OfflineMathDisplayCard(latex = block.code, onCopy = onCopy)
                         } else {
                             Surface(
                                 color = ext.codeBg,
@@ -432,12 +582,322 @@ fun MarkdownRenderer(
                         }
                     }
 
+                    is MdBlock.ImageBlock -> {
+                        MarkdownImagePrivacyCard(
+                            block = block,
+                            clickToLoadExternalImages = clickToLoadExternalImages,
+                            onOpenUrl = onOpenUrl
+                        )
+                    }
+
+                    is MdBlock.AgentEmbed -> {
+                        InlineAgentEmbedCard(
+                            block = block,
+                            onCopy = onCopy,
+                            onExpandCode = onExpandCode
+                        )
+                    }
+
+                    is MdBlock.AutomationCard -> {
+                        InlineAutomationActionCard(
+                            block = block,
+                            onToggle = onToggleAutomation,
+                            onRunNow = onRunAutomationNow
+                        )
+                    }
+
                     MdBlock.Rule -> {
                         HorizontalDivider(color = ext.hairline, modifier = Modifier.padding(vertical = StudioSpacing.xs))
                     }
 
                     else -> Unit
                 }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MarkdownImagePrivacyCard(
+    block: MdBlock.ImageBlock,
+    clickToLoadExternalImages: Boolean,
+    onOpenUrl: ((String) -> Unit)?
+) {
+    val cs = MaterialTheme.colorScheme
+    val ext = LocalAgentColors
+    val isExternal = block.externalHost != null
+    var allowLoad by remember(block.url, clickToLoadExternalImages) {
+        mutableStateOf(!isExternal || !clickToLoadExternalImages)
+    }
+    var loadedBitmap by remember(block.url) { mutableStateOf<android.graphics.Bitmap?>(null) }
+    var loadError by remember(block.url) { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(block.url, allowLoad) {
+        if (!allowLoad) return@LaunchedEffect
+        val res = withContext(Dispatchers.IO) {
+            runCatching {
+                if (!isExternal) {
+                    val file = File(block.url.removePrefix("file://"))
+                    if (file.exists() && file.isFile) BitmapFactory.decodeFile(file.absolutePath) else null
+                } else {
+                    val conn = (URL(block.url).openConnection() as HttpURLConnection).apply {
+                        connectTimeout = 8_000
+                        readTimeout = 10_000
+                        instanceFollowRedirects = false
+                    }
+                    conn.inputStream.use { stream ->
+                        val bytes = stream.readBytes()
+                        if (bytes.size <= 4 * 1024 * 1024) BitmapFactory.decodeByteArray(bytes, 0, bytes.size) else null
+                    }
+                }
+            }
+        }
+        loadedBitmap = res.getOrNull()
+        loadError = if (loadedBitmap == null) res.exceptionOrNull()?.message ?: "Image unavailable" else null
+    }
+
+    DisableSelection {
+        Surface(
+            color = cs.surfaceVariant.copy(alpha = 0.4f),
+            shape = RoundedCornerShape(StudioRadii.md),
+            modifier = Modifier
+                .fillMaxWidth()
+                .border(StudioBorders.hairline, ext.hairline, RoundedCornerShape(StudioRadii.md))
+        ) {
+            if (!allowLoad && isExternal) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            block.alt.ifBlank { "External image" },
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = cs.onSurface
+                        )
+                        Text(
+                            "Host: ${block.externalHost} · Tap Load to fetch",
+                            fontSize = 10.5.sp,
+                            color = cs.onSurfaceVariant
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = { allowLoad = true },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                    ) {
+                        Text("Load", fontSize = 11.sp)
+                    }
+                    if (onOpenUrl != null) {
+                        Text(
+                            "Open",
+                            fontSize = 11.sp,
+                            color = ext.linkAccent,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.clickable { onOpenUrl(block.url) }
+                        )
+                    }
+                }
+            } else if (loadedBitmap != null) {
+                Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Image(
+                        bitmap = loadedBitmap!!.asImageBitmap(),
+                        contentDescription = block.alt.ifBlank { "Image" },
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 80.dp, max = 260.dp)
+                    )
+                    if (block.alt.isNotBlank()) {
+                        Text(block.alt, fontSize = 10.5.sp, color = cs.onSurfaceVariant)
+                    }
+                }
+            } else {
+                Text(
+                    loadError ?: "Loading image…",
+                    fontSize = 11.sp,
+                    color = cs.onSurfaceVariant,
+                    modifier = Modifier.padding(10.dp)
+                )
+            }
+        }
+    }
+}
+
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+private fun InlineAgentEmbedCard(
+    block: MdBlock.AgentEmbed,
+    onCopy: (String) -> Unit,
+    onExpandCode: ((CodeArtifactPreview) -> Unit)?
+) {
+    val cs = MaterialTheme.colorScheme
+    val ext = LocalAgentColors
+    var showCode by remember(block.html) { mutableStateOf(false) }
+
+    val cspWrappedHtml = remember(block.html) {
+        val csp = "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:;\">"
+        if (block.html.contains("<head", ignoreCase = true)) {
+            block.html.replaceFirst(Regex("<head[^>]*>", RegexOption.IGNORE_CASE), "$0$csp")
+        } else {
+            "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">$csp<style>body{margin:8px;font-family:system-ui,sans-serif;}</style></head><body>${block.html}</body></html>"
+        }
+    }
+
+    DisableSelection {
+        Surface(
+            color = cs.surface,
+            shape = RoundedCornerShape(StudioRadii.md),
+            modifier = Modifier
+                .fillMaxWidth()
+                .border(StudioBorders.hairline, cs.primary.copy(alpha = 0.4f), RoundedCornerShape(StudioRadii.md))
+        ) {
+            Column {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(cs.primaryContainer.copy(alpha = 0.28f))
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        block.title.ifBlank { "Interactive Widget" },
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = cs.onSurface,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Text(
+                        if (showCode) "Preview" else "Code",
+                        fontSize = 11.sp,
+                        color = cs.primary,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.clickable { showCode = !showCode }
+                    )
+                    if (onExpandCode != null) {
+                        Text(
+                            "Expand",
+                            fontSize = 11.sp,
+                            color = ext.linkAccent,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.clickable {
+                                onExpandCode(
+                                    CodeArtifactPreview(
+                                        title = block.title.ifBlank { "widget.html" },
+                                        language = "html",
+                                        content = block.html,
+                                        isDiff = false
+                                    )
+                                )
+                            }
+                        )
+                    }
+                    Text(
+                        "Copy",
+                        fontSize = 11.sp,
+                        color = cs.onSurfaceVariant,
+                        modifier = Modifier.clickable { onCopy(block.html) }
+                    )
+                }
+                if (showCode) {
+                    Text(
+                        block.html,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                        lineHeight = 16.sp,
+                        color = cs.onSurface,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(ext.codeBg)
+                            .horizontalScroll(rememberScrollState())
+                            .padding(10.dp)
+                    )
+                } else {
+                    AndroidView(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(220.dp),
+                        factory = { ctx ->
+                            WebView(ctx).apply {
+                                settings.javaScriptEnabled = true
+                                settings.allowFileAccess = false
+                                settings.allowContentAccess = false
+                                settings.domStorageEnabled = false
+                                webViewClient = object : WebViewClient() {
+                                    override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean = true
+                                    override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
+                                        val scheme = request?.url?.scheme?.lowercase().orEmpty()
+                                        if (scheme == "about" || scheme == "data") return null
+                                        return WebResourceResponse("text/plain", "utf-8", 403, "Blocked", emptyMap(), ByteArrayInputStream(ByteArray(0)))
+                                    }
+                                }
+                                loadDataWithBaseURL("about:blank", cspWrappedHtml, "text/html", "utf-8", null)
+                            }
+                        }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun InlineAutomationActionCard(
+    block: MdBlock.AutomationCard,
+    onToggle: ((routineId: String, enabled: Boolean) -> Unit)?,
+    onRunNow: ((routineId: String) -> Unit)?
+) {
+    val cs = MaterialTheme.colorScheme
+    val ext = LocalAgentColors
+    var enabledState by remember(block.routineId, block.enabled) { mutableStateOf(block.enabled) }
+
+    DisableSelection {
+        Surface(
+            color = cs.surfaceVariant.copy(alpha = 0.45f),
+            shape = RoundedCornerShape(StudioRadii.md),
+            modifier = Modifier
+                .fillMaxWidth()
+                .border(StudioBorders.hairline, ext.hairline, RoundedCornerShape(StudioRadii.md))
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(block.title, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = cs.onSurface)
+                    Text(
+                        "${block.schedule} · ${block.model.ifBlank { "Active model" }}",
+                        fontSize = 11.sp,
+                        color = cs.onSurfaceVariant
+                    )
+                }
+                OutlinedButton(
+                    onClick = {
+                        enabledState = !enabledState
+                        onToggle?.invoke(block.routineId, enabledState)
+                    },
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        contentColor = if (enabledState) ext.success else cs.onSurfaceVariant
+                    ),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                ) {
+                    Text(if (enabledState) "Enabled" else "Enable", fontSize = 11.sp)
+                }
+                if (onRunNow != null) {
+                    OutlinedButton(
+                        onClick = { onRunNow(block.routineId) },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                    ) {
+                        Text("Run", fontSize = 11.sp)
+                    }
                 }
             }
         }
@@ -462,6 +922,111 @@ fun parseMarkdownBlocks(raw: String): List<MdBlock> {
         val line = lines[i]
         val trimmed = line.trim()
 
+        if (trimmed.startsWith("<agent-embed", ignoreCase = true)) {
+            flushPara()
+            val titleMatch = Regex("title\\s*=\\s*\"([^\"]+)\"", RegexOption.IGNORE_CASE).find(trimmed)
+            val embedTitle = titleMatch?.groupValues?.get(1).orEmpty().ifBlank { "Interactive Widget" }
+            val afterOpen = trimmed.substringAfter(">", "")
+            val embedLines = mutableListOf<String>()
+            if (afterOpen.contains("</agent-embed>", ignoreCase = true)) {
+                embedLines.add(afterOpen.substringBefore("</agent-embed>"))
+                i++
+            } else {
+                if (afterOpen.isNotBlank()) embedLines.add(afterOpen)
+                i++
+                while (i < lines.size && !lines[i].contains("</agent-embed>", ignoreCase = true)) {
+                    embedLines.add(lines[i])
+                    i++
+                }
+                if (i < lines.size) {
+                    val beforeClose = lines[i].substringBefore("</agent-embed>")
+                    if (beforeClose.isNotBlank()) embedLines.add(beforeClose)
+                    i++
+                }
+            }
+            blocks.add(MdBlock.AgentEmbed(embedTitle, embedLines.joinToString("\n").trim()))
+            continue
+        }
+
+        if (trimmed.startsWith("[automation-card", ignoreCase = true) && trimmed.endsWith("]")) {
+            flushPara()
+            fun attr(key: String): String =
+                Regex("$key\\s*=\\s*\"([^\"]+)\"", RegexOption.IGNORE_CASE).find(trimmed)?.groupValues?.get(1).orEmpty()
+            val id = attr("id").ifBlank { "WORKSPACE_DIGEST" }
+            val title = attr("title").ifBlank { id }
+            val schedule = attr("schedule").ifBlank { "Every 6h" }
+            val model = attr("model")
+            val enabled = attr("enabled").equals("true", ignoreCase = true)
+            blocks.add(MdBlock.AutomationCard(id, title, schedule, model, enabled))
+            i++
+            continue
+        }
+
+        val standaloneImageMatch = Regex("^!\\[([^\\]]*)\\]\\(([^)\\s]+)\\)$").matchEntire(trimmed)
+        if (standaloneImageMatch != null) {
+            flushPara()
+            val alt = standaloneImageMatch.groupValues[1]
+            val url = standaloneImageMatch.groupValues[2]
+            if (!GuardrailsEngine.isLikelyTrackingPixelUrl(url)) {
+                val host = GuardrailsEngine.extractExternalImageHost(url)
+                blocks.add(MdBlock.ImageBlock(alt = alt, url = url, externalHost = host))
+            }
+            i++
+            continue
+        }
+
+        // 4-backtick Antigravity Carousel: ````carousel ... <!-- slide --> ... ````
+        if (trimmed.startsWith("````carousel", ignoreCase = true)) {
+            flushPara()
+            val slideBuf = mutableListOf<String>()
+            i++
+            while (i < lines.size && !lines[i].trim().startsWith("````")) {
+                slideBuf.add(lines[i])
+                i++
+            }
+            if (i < lines.size) i++
+            val slides = slideBuf.joinToString("\n")
+                .split(Regex("<!--\\s*slide\\s*-->", RegexOption.IGNORE_CASE))
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+            if (slides.isNotEmpty()) {
+                blocks.add(MdBlock.CarouselBlock(slides))
+            }
+            continue
+        }
+
+        // Display LaTeX math: $$ ... $$ or \[ ... \]
+        if (trimmed.startsWith("$$") || trimmed.startsWith("\\[")) {
+            flushPara()
+            val isDollar = trimmed.startsWith("$$")
+            val openTok = if (isDollar) "$$" else "\\["
+            val closeTok = if (isDollar) "$$" else "\\]"
+            val afterOpen = trimmed.removePrefix(openTok)
+            if (afterOpen.isNotBlank() && afterOpen.trimEnd().endsWith(closeTok) && (!isDollar || afterOpen.trim() != "$$")) {
+                val inner = afterOpen.trimEnd().removeSuffix(closeTok).trim()
+                if (inner.isNotEmpty()) blocks.add(MdBlock.MathBlock(inner))
+                i++
+                continue
+            }
+            val mathLines = mutableListOf<String>()
+            if (afterOpen.isNotBlank()) mathLines.add(afterOpen)
+            i++
+            while (i < lines.size) {
+                val cur = lines[i].trim()
+                if (cur.endsWith(closeTok)) {
+                    val before = cur.removeSuffix(closeTok).trim()
+                    if (before.isNotEmpty()) mathLines.add(before)
+                    i++
+                    break
+                }
+                mathLines.add(lines[i])
+                i++
+            }
+            val joinedMath = mathLines.joinToString("\n").trim()
+            if (joinedMath.isNotEmpty()) blocks.add(MdBlock.MathBlock(joinedMath))
+            continue
+        }
+
         if (trimmed.startsWith("```")) {
             flushPara()
             val lang = trimmed.removePrefix("```").trim()
@@ -472,7 +1037,12 @@ fun parseMarkdownBlocks(raw: String): List<MdBlock> {
                 i++
             }
             if (i < lines.size) i++
-            blocks.add(MdBlock.CodeBlock(lang, codeLines.joinToString("\n").trimEnd()))
+            val codeBody = codeLines.joinToString("\n").trimEnd()
+            if (lang.equals("agent-embed", ignoreCase = true) || lang.equals("html preview", ignoreCase = true)) {
+                blocks.add(MdBlock.AgentEmbed("Interactive Preview", codeBody))
+            } else {
+                blocks.add(MdBlock.CodeBlock(lang, codeBody))
+            }
             continue
         }
 
@@ -510,14 +1080,26 @@ fun parseMarkdownBlocks(raw: String): List<MdBlock> {
             continue
         }
 
-        if (trimmed.startsWith("> ")) {
+        if (trimmed.startsWith("> ") || trimmed == ">") {
             flushPara()
             val qLines = mutableListOf<String>()
             while (i < lines.size && lines[i].trim().startsWith(">")) {
                 qLines.add(lines[i].trim().removePrefix(">").trim())
                 i++
             }
-            blocks.add(MdBlock.BlockQuote(qLines.joinToString("\n")))
+            val firstLine = qLines.firstOrNull().orEmpty()
+            val alertMatch = Regex("^\\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)]\\s*(.*)$", RegexOption.IGNORE_CASE).matchEntire(firstLine)
+            if (alertMatch != null) {
+                val kind = alertMatch.groupValues[1].uppercase()
+                val firstRemainder = alertMatch.groupValues[2].trim()
+                val bodyLines = buildList {
+                    if (firstRemainder.isNotEmpty()) add(firstRemainder)
+                    addAll(qLines.drop(1))
+                }
+                blocks.add(MdBlock.AlertBlock(kind = kind, body = bodyLines.joinToString("\n").trim()))
+            } else {
+                blocks.add(MdBlock.BlockQuote(qLines.joinToString("\n")))
+            }
             continue
         }
 
@@ -600,6 +1182,51 @@ fun parseInlineSpans(
     )
     var i = 0
     while (i < text.length) {
+        // Escaped literal dollar: \$ -> $
+        if (text.startsWith("\\$", i)) {
+            append('$')
+            i += 2
+            continue
+        }
+        // Inline LaTeX math: \( ... \)
+        if (text.startsWith("\\(", i)) {
+            val close = text.indexOf("\\)", i + 2)
+            if (close > i + 2) {
+                val formatted = OfflineLatexFormatter.formatLatexToUnicode(text.substring(i + 2, close))
+                withStyle(
+                    SpanStyle(
+                        fontFamily = FontFamily.Serif,
+                        fontStyle = FontStyle.Italic,
+                        background = codeBg.copy(alpha = 0.55f),
+                        color = accentColor
+                    )
+                ) {
+                    append(" $formatted ")
+                }
+                i = close + 2
+                continue
+            }
+        }
+        // Inline LaTeX math: $ ... $ (guarded against currency like $100)
+        if (text[i] == '$') {
+            val mathMatch = OfflineLatexFormatter.tryMatchInlineDollarMath(text, i)
+            if (mathMatch != null) {
+                val (endExclusive, inner) = mathMatch
+                val formatted = OfflineLatexFormatter.formatLatexToUnicode(inner)
+                withStyle(
+                    SpanStyle(
+                        fontFamily = FontFamily.Serif,
+                        fontStyle = FontStyle.Italic,
+                        background = codeBg.copy(alpha = 0.55f),
+                        color = accentColor
+                    )
+                ) {
+                    append(" $formatted ")
+                }
+                i = endExclusive
+                continue
+            }
+        }
         // Inline code: `code`
         if (text[i] == '`') {
             val end = text.indexOf('`', i + 1)

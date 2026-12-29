@@ -4,6 +4,70 @@ All notable changes to **AI Assistant Local** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and uses [Semantic Versioning](https://semver.org/).
 
+## [1.4.14] - 2026-12-29
+
+### Added
+- **Pillar 1 — Unified Claude Code + Antigravity Hierarchical Rules, Cross-Worktree Auto-Memory & Instant Prefixes (`UnifiedRulesAndMemoryEngine.kt`, `HarnessPromptBuilder.kt`, `SkillEngine.kt`, `MainViewModel.kt`):**
+  - Unified hierarchical rule loading across `AGENTS.md`, `GEMINI.md`, `CLAUDE.md`, and `CLAUDE.local.md` with canonical workspace-bounded `@relative/path.md` import expansion (blocking sensitive targets and import cycles), modular `.claude/rules/*.md` (`paths:`/`globs:`) & `.agents/rules/*.md` (`trigger: always_on | model_decision | glob`) scoping, on-demand subdirectory rules, and automatic token-budget demotion (`20k` cloud ceiling / compact local GGUF budget).
+  - Structured cross-worktree & cross-fork Auto-Memory supporting `.harness/memory.md`, topic files in `.harness/memory/<topic>.md`, and `.harness/memory/MEMORY.md`.
+  - Zero-LLM `!<command>` instant shell prefix (enforcing Terminal + Files permissions, Workspace Trust, and `PreToolUse` hooks) and `#<note>` (`#topic:<slug>`, `#claude:`, `#agents:`) instant memory prefix, plus diff-gated `/init` blueprint generation and `/clear` session reset.
+- **Pillar 2 — Multi-Select `ask_question`, Live `update_focus` Pill, Claude Output Styles & `/doctor` + `/cost` (`ChatActionCards.kt`, `HarnessMetaTools.kt`, `OutputStyleEngine.kt`, `HarnessDoctor.kt`, `StudioTelemetrySheet.kt`):**
+  - Upgraded `ask_user` (plus `ask_question` Antigravity alias) and `PendingQuestionCard` with `is_multi_select` checkboxes, multi-question stepper (`questions` array), `(Recommended)` badges, and inline `"Other / custom answer"` text input, alongside `update_focus` and `LiveFocusStatusPill`.
+  - Added switchable Claude Output Styles (`/output-style`: `Default`, `Explanatory` with `★ Insight` callouts, `Learning`, `Concise`, `Proactive`, plus `.harness/output-styles/*.md`).
+  - Added `/doctor` (`prompt-audit` + `skill-doctor` + Hook/MCP/Trust health scanner) and `/cost` (`/usage`) prompt-cache hit-rate & session USD cost tracker in Chat and `StudioTelemetrySheet`.
+- **Pillar 3 — Native Claude API Ephemeral Prompt Caching, Document Citations & Model Catalog (`AnthropicMessagesClient.kt`, `OpenAiCompatibleClient.kt`, `LlmClient.kt`, `CloudProviderCatalog.kt`):**
+  - Added automatic Anthropic `cache_control: {"type": "ephemeral"}` breakpoints across system prompt, tool catalog, and stable conversation prefix (with automatic HTTP-400/422 proxy fallback) plus `cache_read_input_tokens` / `cache_creation_input_tokens` and OpenAI `cached_tokens` telemetry.
+  - Added native PDF (`application/pdf` base64) & text (`text/plain`) `document` blocks with `citations: {"enabled": true}` and structured citation footers.
+  - Updated presets with Claude 4.5/4.6 (`claude-sonnet-4-6`, `claude-opus-4-6`, `claude-haiku-4-5-20251001`) and Antigravity Gemini 4 (`gemini-4-neon`, `gemini-4-carbon`, `gemini-4-hydrogen`).
+- **Pillar 4 — Antigravity Persistent Artifacts, 4-Tab Auxiliary Review Pane & 100% Offline Rich Markdown (`ArtifactManager.kt`, `AuxiliaryReviewPane.kt`, `OfflineMermaidAndMathRenderer.kt`, `MarkdownRenderer.kt`, `ClipboardFormatter.kt`, `InChatToolSheets.kt`):**
+  - Added `write_artifact` & `read_artifact` tools saving deliverables to `.harness/artifacts/<thread>/` with `Summary` metadata and optional `RequestFeedback` (**Proceed** / **Request Changes** gate), surfaced in a 4-tab **Auxiliary Review Pane** (`Artifacts`, `Files Changed`, `Worktrees & Swarm`, `Schedules`) across `600dp+` Split View and phone Bottom Sheet.
+  - Upgraded `MarkdownRenderer` with GitHub Alerts (`> [!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]`, `[!CAUTION]`), 4-backtick ````carousel` (`<!-- slide -->`) slide decks, and 100% zero-CDN offline Compose rendering for Mermaid diagrams (`flowchart`/`graph`, `sequenceDiagram`, `stateDiagram`, `classDiagram`/`erDiagram`, `xychart-beta` with `Diagram | Source` toggle) and inline/display LaTeX math with `\$` escaping.
+- **Pillar 5 — Subagent Worktrees (`branch`/`share`), `define_subagent`, Hooks v3, MCP Prompts & `/schedule` (`WorktreeSandboxManager.kt`, `CustomAgentRegistry.kt`, `HookEngine.kt`, `LocalMcpServer.kt`, `McpClientManager.kt`, `ContextPinResolver.kt`, `CustomScheduleManager.kt`):**
+  - Added isolated `.harness/worktrees/<id>/` sandboxes (`workspace = "inherit" | "branch" | "share"`) in `delegate_subagent` with Unified Diff inspection, **Merge to Workspace**, and **Discard**, plus `define_subagent` and `send_message` multi-turn subagent continuation.
+  - Upgraded `HookEngine` to v3 (`SessionStart`, `UserPromptSubmit`, `PreCompact`, `SubagentStop`, `soft_deny` approval gates, `.claude/settings.json` rule compat, deterministic tool-output secret redaction, and `Restricted Mode` isolation).
+  - Added MCP `prompts/list` & `prompts/get` (`/mcp:<server>:<prompt>` slash commands), `@rule:<name>` and `@mcp:<server>` context pins, and `/schedule` + `schedule_task` timers/crons enforced under `SANDBOXED` read-only background guardrails.
+
+## [1.4.13] - 2026-12-29
+
+### Added
+- **Conversation Power Flows — `/fork`, Ephemeral `/btw`, & `@conversation:` (`AgentGraphEngine.kt`, `SnapshotRewindManager.kt`, `ContextPinResolver.kt`, `ChatTimeline.kt`, `MainViewModel.kt`):**
+  - Added `/fork` (via slash command, Chat `⋮` menu, or per-message **Fork** button) with `v2.42.0` pre-fork file rollback protection (`FileRollbackSnapshot.preForkReadOnly`) so undoing or rewinding inside a forked conversation never reverts workspace files modified before the fork point.
+  - Added ephemeral `/btw` side questions rendered in a dismissible card above the composer (read-only against thread context without polluting saved history or active plans, with 1-tap **Promote to Chat** and **Copy**).
+  - Added `@conversation` context pinning in `ContextPinResolver` & `ComposerChipsBar` to reference findings from prior conversations.
+- **Cross-Provider Thinking Effort, 1-Tap Orchestrator & Dec 2026 Model Catalog (`LlmClient.kt`, `OpenAiCompatibleClient.kt`, `AnthropicMessagesClient.kt`, `LlamaCppClient.kt`, `CloudProviderCatalog.kt`, `ModelRosterSheet.kt`):**
+  - Added `ThinkingEffort` (`Auto`, `Low`, `Medium`, `High`, `Extra`/`xhigh`) selector pills in `[✦ Model ▾]` and `/effort` command, emitting `reasoning_effort` (with automatic HTTP-400/422 `xhigh -> high -> omit` retry fallback) on OpenAI-compatible/Gemini/OpenRouter endpoints, `thinking.budget_tokens` (`temperature = 1.0`) with fallback on Anthropic Messages API, and `/no_think` / `/think` steering on local `llama.cpp` GGUFs.
+  - Added 1-tap **Orchestrator (Planner + Executor)** toggle in `ModelRosterSheet` and updated the Gemini preset with `gemini-3.1-flash-lite` & `gemini-3.1-pro-preview`.
+- **Workspace Trust (`Restricted Mode`), 16 Password-Vault Domain Guard & Verified Read-Only MCP Auto-Approval (`WorkspaceTrustManager.kt`, `GuardrailsEngine.kt`, `ControlsNode.kt`, `McpClientManager.kt`, `LocalAgentApp.kt`, `MarketplaceScreen.kt`):**
+  - External SAF/imported folders open in **Restricted Mode** blocking repo hooks and external MCP tools until reviewed and trusted via the top-bar **Trust** dialog; synced/paused plugins display a **Needs review** badge in Marketplace.
+  - Blocked automated agent access to 16 password-manager vault domains across regional hosts (`1password.*`, `bitwarden.*`, `lastpass.com`, `dashlane.com`, `keepersecurity.*`, `nordpass.com`, `roboform.com`, `pass.proton.me`, `passwords.google.com`, `enpass.io`, `vault.zoho.com`).
+  - Auto-approved verified read-only MCP tools (`annotations.readOnlyHint == true && destructiveHint != true`) in Balanced mode and updated default MCP `User-Agent` to `antigravity-client/1.4.13 (ai-assistant-local)`.
+- **Custom Themes (`/theme`), Click-to-Load Markdown Images, Inline `<agent-embed>` UI, Browser Element Picker & Enhanced File Viewer (`CustomThemeManager.kt`, `Theme.kt`, `MarkdownRenderer.kt`, `BrowserController.kt`, `BrowserScreen.kt`, `RichPreviewSheets.kt`, `FilesRagScreen.kt`):**
+  - Added file-backed `.harness/themes/*.json` presets (*Studio Default*, *Zenith Blue*, *Emerald Forest*, *Solarized Warm*, *Neon Violet*, plus `/theme` & `create_theme` tool) with optional subtle dark surface wallpaper gradients in `Settings -> Appearance`.
+  - Added click-to-load confirmation (showing destination host & skipping `1x1` tracking pixels) for external Markdown images, CSP-sandboxed inline `<agent-embed>` HTML/SVG preview widgets (`Preview | Code | Expand`), and interactive `[automation-card]` controls.
+  - Added Browser DOM **Pick Element** mode (`Add to Chat`) and File Viewer **Word-Wrap**, **Git Line-Change Gutter Indicators** (`+`/`~`/`-`), and **File-Tree Filter Bar**.
+- **Antigravity Mobile Android Native Triage, `600dp+` Split View & OS Shortcuts (`AntigravitySidebarDrawer.kt`, `ChatScreen.kt`, `QuickSettingsTileServices.kt`, `AgentRuntimeService.kt`, `AndroidManifest.xml`):**
+  - Added badged **Needs You** filter & **By Status** grouping in Sidebar, draggable **Two-Pane Split Inspector** on `600dp+` tablets/foldables, Android Quick Settings Tiles (**New AI Run**, **Voice AI Run**), and split lock-screen redacted **Needs You** & **Finished Runs** notification channels.
+- **Paired Workstation Remote Control Bridge, Rhino Dynamic Workflows (`run_workflow`), `/swarm` Board & New Skills (`WorkstationBridgeManager.kt`, `scripts/remote-control-host.py`, `DynamicWorkflowEngine.kt`, `HarnessMetaTools.kt`, `SkillEngine.kt`, `TurnTimelineGrouper.kt`, `SettingsScreen.kt`):**
+  - Added `WorkstationBridgeManager` + `Settings -> Power & Bridges -> Connected Machines` (`antigravity-local://pair?...` / JSON pairing, Keystore-encrypted Bearer tokens, Android device-credential/biometric unlock) and zero-dependency `scripts/remote-control-host.py` companion host.
+  - Added Rhino-sandboxed `run_workflow` (`phase`, `log`, `callTool`, `agent`, `parallel`, `pipeline` with hard agent & tool budget caps), `/swarm` shared board (`swarm_post` + Swarm Board dialog), per-subagent `model` pinning, grouped subagent activity counters, and built-in `/boost`, `/learn`, `/goal`, `/btw`, `/fork`, `/effort`, `/theme`, and `/swarm` commands.
+
+## [1.4.12] - 2026-12-29
+
+### Added
+- **Persistent Host-Owned Chromium WebView Architecture (`PersistentWebViewHost.kt`, `AppContainer.kt`, `BrowserScreen.kt`, `MainViewModel.kt`):**
+  - Introduced `PersistentWebViewHost` backed by a `MutableContextWrapper` (application context when detached, active `Activity` context only while attached to `BrowserScreen`'s `FrameLayout`), persistent `CookieManager` + DOM storage, realistic Chrome mobile/desktop User-Agent synced live with `StudioUxPreferences.browserDesktopMode`, and offscreen `1080x1920` virtual viewport layout so agent browsing and screenshots work seamlessly in the background without opening the Browser overlay first.
+  - Refactored `BrowserScreen.kt` to attach/detach the live persistent `WebView` cleanly without destroying it or clearing `BrowserController.delegate` on sheet dismiss, tearing it down only in `AppContainer.shutdown()` (`MainViewModel.onCleared()`).
+- **Host-Level Navigation, Redirect & Subresource Security Enforcement (`PersistentWebViewHost.kt`, `BrowserController.kt`):**
+  - Enforced `GuardrailsEngine.checkEgressAllowed` inside `WebViewClient.shouldOverrideUrlLoading` and `shouldInterceptRequest` (main-frame + subresource SSRF/domain checks), blocking non-HTTP(S) schemes, restricted domains, and cross-origin SSRF redirect hops immediately.
+- **Upgraded Agent Browser Automation & Concurrency Serialization (`BrowserController.kt`, `HarnessPromptBuilder.kt`):**
+  - Upgraded `browser_read_page` to extract clean page title, URL, `JSON-LD` / OpenGraph structured metadata, main visible text, and numbered interactive elements (`[1]`, `[2]`, ...) tagged with `data-la-idx`.
+  - Added `browser_scroll` (`down`/`up`/`top`/`bottom`), upgraded `browser_click` and `browser_fill` to target by element index, CSS selector, ARIA label, placeholder, name, or visible text (with React/Vue-safe value setters and optional `submit=true`), and serialized all WebView operations behind a `Mutex` so parallel calls never clobber page loads.
+- **WebView-Backed Fallback for `web_fetch`, `deep_research` & `web_search` (`WebResearchTools.kt`):**
+  - Added automatic persistent Chromium `WebView` rendering fallback in `web_fetch` / `deep_research` when direct `OkHttp` hits WAF/bot blocks (`403`/`418`/`429`/`503`) or empty JS SPA shells (`hasInsufficientStaticBody`), falling back to `r.jina.ai` only when WebView rendering is unavailable or fails—while preserving strict SSRF, HTTP 401, and sensitive-URL protections.
+  - Added live Chromium `WebView` search fallback (DuckDuckGo -> Brave Search -> Bing DOM extraction) in `web_search` when static `OkHttp` DuckDuckGo HTML + Instant Answer returns zero hits.
+- **Human Handoff ("Take Control & Resume") (`BrowserController.kt`, `BrowserScreen.kt`):**
+  - Added automatic detection of login walls and anti-bot/CAPTCHA interstitials with a clear in-browser warning banner, 1-tap **Resume** handoff button, and `[HUMAN HANDOFF REQUIRED]` agent tool hint so users can sign in or verify manually and let the agent continue using persistent WebView cookies.
+
 ## [1.4.11] - 2026-12-29
 
 ### Added

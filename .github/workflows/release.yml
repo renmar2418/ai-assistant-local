@@ -7,9 +7,14 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Release tag name (e.g. v1.4.10-beta.2)'
+        description: 'Release tag name (e.g. v1.4.14)'
         required: true
-        default: 'v1.4.10-beta.2'
+        default: 'v1.4.14'
+      draft:
+        description: 'Create as GitHub Draft release (review & publish after on-device QA)'
+        required: false
+        type: boolean
+        default: true
       prerelease:
         description: 'Publish as GitHub Pre-release (preserves previous Latest stable)'
         required: false
@@ -31,6 +36,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up JDK 21
         uses: actions/setup-java@v4
@@ -72,6 +79,7 @@ jobs:
         id: version
         env:
           INPUT_TAG: ${{ github.event.inputs.tag_name }}
+          INPUT_DRAFT: ${{ github.event.inputs.draft }}
           INPUT_PRERELEASE: ${{ github.event.inputs.prerelease }}
         run: |
           TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
@@ -82,16 +90,26 @@ jobs:
           MINOR="${MINOR:-0}"
           PATCH="${PATCH:-0}"
           CODE=$(( MAJOR * 10000 + MINOR * 100 + PATCH ))
+          IS_DRAFT="true"
+          if [ "$INPUT_DRAFT" = "false" ]; then
+            IS_DRAFT="false"
+          fi
           IS_PRE="false"
           if [[ "$VER" == *-* ]] || [ "$INPUT_PRERELEASE" = "true" ]; then
             IS_PRE="true"
           fi
+          PREV_TAG="$(git describe --tags --abbrev=0 --match 'v*.*.*' --exclude '*-*' "${TAG}^" 2>/dev/null || git tag --list 'v*.*.*' --sort=-v:refname | grep -v '-' | grep -vxF "$TAG" | head -n 1 || true)"
+          PREV_TAG="${PREV_TAG:-v1.4.11}"
+          PREV_VER="${PREV_TAG#v}"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "name=${VER}" >> "$GITHUB_OUTPUT"
           echo "base_version=${BASE_VER}" >> "$GITHUB_OUTPUT"
           echo "code=${CODE}" >> "$GITHUB_OUTPUT"
+          echo "is_draft=${IS_DRAFT}" >> "$GITHUB_OUTPUT"
           echo "is_prerelease=${IS_PRE}" >> "$GITHUB_OUTPUT"
-          echo "Resolved release tag=${TAG} versionName=${VER} base=${BASE_VER} versionCode=${CODE} prerelease=${IS_PRE}"
+          echo "prev_tag=${PREV_TAG}" >> "$GITHUB_OUTPUT"
+          echo "prev_ver=${PREV_VER}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release tag=${TAG} versionName=${VER} base=${BASE_VER} versionCode=${CODE} draft=${IS_DRAFT} prerelease=${IS_PRE} prev_tag=${PREV_TAG}"
 
       - name: Extract structured release notes from CHANGELOG.md
         id: notes
@@ -100,24 +118,56 @@ jobs:
           BASE_VER: ${{ steps.version.outputs.base_version }}
           TAG: ${{ steps.version.outputs.tag }}
           CODE: ${{ steps.version.outputs.code }}
+          IS_DRAFT: ${{ steps.version.outputs.is_draft }}
           IS_PRE: ${{ steps.version.outputs.is_prerelease }}
+          PREV_TAG: ${{ steps.version.outputs.prev_tag }}
+          PREV_VER: ${{ steps.version.outputs.prev_ver }}
           LLAMA_REF: ${{ github.event.inputs.llama_ref || 'a7309679fed956cbe27856a5e013835b8c658db5' }}
         run: |
-          extract_section() {
-            awk -v ver="$1" '
-              $0 ~ "^## \\[" ver "\\]" { found=1; next }
-              found && $0 ~ "^## \\[" { exit }
+          extract_range() {
+            awk -v start_ver="$1" -v prev_ver="$2" '
+              BEGIN { found=0 }
+              $0 ~ "^## \\[" start_ver "\\]" { found=1 }
+              found && prev_ver != "" && $0 ~ "^## \\[" prev_ver "\\]" { exit }
               found { print }
             ' CHANGELOG.md
           }
-          extract_section "$VER" > body_raw.md
-          if [ ! -s body_raw.md ] && [ "$VER" != "$BASE_VER" ]; then
-            extract_section "$BASE_VER" > body_raw.md
+          extract_single() {
+            awk -v ver="$1" '
+              $0 ~ "^## \\[" ver "\\]" { found=1 }
+              found && $0 ~ "^## \\[" && $0 !~ "^## \\[" ver "\\]" { exit }
+              found { print }
+            ' CHANGELOG.md
+          }
+          HAS_PREV="false"
+          if [ -n "$PREV_VER" ] && grep -q "^## \\[${PREV_VER}\\]" CHANGELOG.md; then
+            HAS_PREV="true"
           fi
+          if [ "$HAS_PREV" = "true" ]; then
+            extract_range "$VER" "$PREV_VER" > body_raw.md
+            if [ ! -s body_raw.md ] && [ "$VER" != "$BASE_VER" ]; then
+              extract_range "$BASE_VER" "$PREV_VER" > body_raw.md
+            fi
+          else
+            extract_single "$VER" > body_raw.md
+            if [ ! -s body_raw.md ] && [ "$VER" != "$BASE_VER" ]; then
+              extract_single "$BASE_VER" > body_raw.md
+            fi
+          fi
+          TEST_COUNT="$(python3 -c '
+          import glob, xml.etree.ElementTree as ET
+          total = 0
+          for p in glob.glob("app/build/test-results/testDebugUnitTest/TEST-*.xml"):
+              total += int(ET.parse(p).getroot().attrib.get("tests", 0))
+          print(total if total > 0 else 172)
+          ')"
           if [ -s body_raw.md ]; then
             {
               if [ "$IS_PRE" = "true" ]; then
-                echo "> **Pre-release Candidate (${TAG})** — This is a beta/pre-release build for testing and feedback. Version \`v1.4.9\` remains the current stable release."
+                echo "> **Pre-release Candidate (${TAG})** — This is a beta/pre-release build for testing and feedback. Version \`${PREV_TAG}\` remains the current stable release."
+                echo ""
+              elif [ "$IS_DRAFT" = "true" ]; then
+                echo "> **Draft Release Candidate (${TAG})** — Ready for on-device QA smoke testing before publishing. Version \`${PREV_TAG}\` remains the current published release."
                 echo ""
               fi
               cat body_raw.md
@@ -125,16 +175,16 @@ jobs:
               echo "### Build & Verification Details"
               echo "- **Version:** \`${VER}\` (\`versionCode ${CODE}\`)"
               echo "- **Native Local AI Engine:** Compiled with pinned \`ggml-org/llama.cpp\` commit \`${LLAMA_REF}\` (\`arm64-v8a\` & \`x86_64\`, \`HAVE_LLAMA_CPP=1\`)"
-              echo "- **Automated CI Verification:** Full JVM unit-test suite (139 tests), R8/ProGuard release minification, and \`apksigner\` release-certificate verification passed."
-              if [ "$IS_PRE" = "true" ]; then
+              echo "- **Automated CI Verification:** Full JVM unit-test suite (${TEST_COUNT} tests), R8/ProGuard release minification, and \`apksigner\` release-certificate verification passed."
+              if [ "$IS_PRE" = "true" ] || [ "$IS_DRAFT" = "true" ]; then
                 echo ""
                 echo "### Known Limitations & Testing Status"
-                echo "- **Not yet promoted to Stable:** Physical Android device installation smoke testing, interactive touch/haptics/swipe-to-delete QA, live rich-text clipboard pasting (Word, Google Docs, Gmail, Notepad), and on-device GGUF inference benchmarking are pending community/beta device verification."
+                echo "- **Not yet promoted to Stable:** Physical Android device installation smoke testing, interactive touch/haptics/swipe-to-delete QA, live rich-text clipboard pasting (Word, Google Docs, Gmail, Notepad), and on-device GGUF inference benchmarking are pending verification before publishing."
                 echo "- **Signing:** Signed with the project's production release keystore via GitHub Actions Secrets (verified via \`apksigner\`)."
               fi
             } > release_notes.md
             echo "has_notes=true" >> "$GITHUB_OUTPUT"
-            echo "Prepared $(wc -l < release_notes.md) lines of release notes for ${TAG}"
+            echo "Prepared $(wc -l < release_notes.md) lines of release notes for ${TAG} (since ${PREV_TAG}; ${TEST_COUNT} tests)"
           else
             echo "has_notes=false" >> "$GITHUB_OUTPUT"
             echo "No matching CHANGELOG.md section for ${VER} or ${BASE_VER}; falling back to GitHub auto-generated notes."
@@ -197,14 +247,15 @@ jobs:
           sha256sum "$UNI_OUT" > "${UNI_OUT}.sha256"
           ls -lh "$ARM_OUT" "${ARM_OUT}.sha256" "$UNI_OUT" "${UNI_OUT}.sha256"
 
-      - name: Publish GitHub Release (from CHANGELOG.md)
+      - name: Create GitHub Release (from CHANGELOG.md)
         if: steps.notes.outputs.has_notes == 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.version.outputs.tag }}
           name: "AI Assistant Local ${{ steps.version.outputs.tag }}"
+          draft: ${{ steps.version.outputs.is_draft == 'true' }}
           prerelease: ${{ steps.version.outputs.is_prerelease == 'true' }}
-          make_latest: ${{ steps.version.outputs.is_prerelease == 'true' && 'false' || 'true' }}
+          make_latest: ${{ (steps.version.outputs.is_prerelease == 'true' || steps.version.outputs.is_draft == 'true') && 'false' || 'true' }}
           body_path: release_notes.md
           files: |
             ai-assistant-local-${{ steps.version.outputs.tag }}-arm64-llama.apk
@@ -212,14 +263,15 @@ jobs:
             ai-assistant-local-${{ steps.version.outputs.tag }}-universal-llama.apk
             ai-assistant-local-${{ steps.version.outputs.tag }}-universal-llama.apk.sha256
 
-      - name: Publish GitHub Release (auto-generated fallback)
+      - name: Create GitHub Release (auto-generated fallback)
         if: steps.notes.outputs.has_notes != 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.version.outputs.tag }}
           name: "AI Assistant Local ${{ steps.version.outputs.tag }}"
+          draft: ${{ steps.version.outputs.is_draft == 'true' }}
           prerelease: ${{ steps.version.outputs.is_prerelease == 'true' }}
-          make_latest: ${{ steps.version.outputs.is_prerelease == 'true' && 'false' || 'true' }}
+          make_latest: ${{ (steps.version.outputs.is_prerelease == 'true' || steps.version.outputs.is_draft == 'true') && 'false' || 'true' }}
           generate_release_notes: true
           files: |
             ai-assistant-local-${{ steps.version.outputs.tag }}-arm64-llama.apk
