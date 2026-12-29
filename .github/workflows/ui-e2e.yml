@@ -1,0 +1,164 @@
+name: UI E2E — Android Emulator & Maestro
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  MAESTRO_CLI_NO_ANALYTICS: "true"
+  MAESTRO_DISABLE_UPDATE_CHECK: "true"
+  MAESTRO_CLI_ANALYSIS_NOTIFICATION_DISABLED: "true"
+  # Phase 1 baseline allows known P1-01 E SQLiteLog warnings; flipped to "true" in Phase 2 (wt-sqlite-fts).
+  STRICT_SQLITE_LOG: "false"
+
+jobs:
+  maestro-e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Enable KVM hardware acceleration permissions
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+          ls -la /dev/kvm || true
+
+      - name: Set up JDK 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Gradle & cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Ensure Android SDK, NDK 28 & CMake 3.22.1
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-36" \
+            "build-tools;36.0.0" \
+            "ndk;28.2.13676358" \
+            "cmake;3.22.1"
+
+      - name: Make gradlew executable
+        run: chmod +x gradlew
+
+      - name: Build Debug APK
+        run: ./gradlew assembleDebug --stacktrace
+
+      - name: Install Maestro CLI
+        run: |
+          curl -fsSL "https://get.maestro.mobile.dev" | bash
+          echo "$HOME/.maestro/bin" >> "$GITHUB_PATH"
+          "$HOME/.maestro/bin/maestro" --version
+
+      - name: Cache AVD snapshot (API 35)
+        uses: actions/cache@v4
+        id: avd-cache
+        with:
+          path: |
+            ~/.android/avd/*
+            ~/.android/adb*
+          key: avd-api-35-x86_64-default-v1
+
+      - name: Run Maestro E2E on Android Emulator (API 35)
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          arch: x86_64
+          target: default
+          disable-animations: true
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          script: |
+            set -euo pipefail
+            export PATH="$HOME/.maestro/bin:$PATH"
+
+            mkdir -p maestro-artifacts/phone maestro-artifacts/600dp
+
+            cleanup() {
+              adb shell wm density reset >/dev/null 2>&1 || true
+              adb logcat -d '*:E' > logcat-errors.txt 2>&1 || true
+            }
+            trap cleanup EXIT
+
+            echo "=== Installing Debug APK ==="
+            adb install -r -g app/build/outputs/apk/debug/app-debug.apk
+            adb logcat -c
+
+            echo "=== Pass 1: Standard Phone Density ==="
+            maestro test .maestro/ \
+              --format junit \
+              --output maestro-report-phone.xml \
+              --debug-output maestro-artifacts/phone
+
+            echo "=== Pass 2: 600dp Portrait Stress Check (density 288) ==="
+            adb shell wm density 288
+            sleep 2
+            maestro test .maestro/ \
+              --include-tags layout600dp \
+              --format junit \
+              --output maestro-report-600dp.xml \
+              --debug-output maestro-artifacts/600dp
+            adb shell wm density reset
+
+            echo "=== Zero-Tolerance Logcat Gate ==="
+            adb logcat -d '*:E' > logcat-errors.txt
+            APP_PID="$(adb shell pidof com.localagent.app 2>/dev/null | tr -d '\r' | awk '{print $1}' || true)"
+
+            FATAL_HIT=0
+            if awk '
+              /FATAL EXCEPTION/ { in_block=1; buf=$0; next }
+              in_block {
+                buf = buf "\n" $0
+                if ($0 ~ /Process:[[:space:]]*com\.localagent\.app/) {
+                  found=1
+                }
+                if (++lines >= 4) { in_block=0; lines=0 }
+              }
+              END { exit(found ? 0 : 1) }
+            ' logcat-errors.txt; then
+              echo "::error::Detected FATAL EXCEPTION in com.localagent.app!"
+              FATAL_HIT=1
+            fi
+
+            if grep -qE "AndroidRuntime.*com\.localagent\.app" logcat-errors.txt; then
+              echo "::error::Detected AndroidRuntime error involving com.localagent.app!"
+              FATAL_HIT=1
+            fi
+
+            SQLITE_ERRORS="$(grep -cE 'E[[:space:]]+SQLiteLog' logcat-errors.txt || true)"
+            echo "Detected SQLiteLog error count: ${SQLITE_ERRORS} (STRICT_SQLITE_LOG=${STRICT_SQLITE_LOG}, app_pid=${APP_PID:-none})"
+            if [ "${SQLITE_ERRORS}" -gt 0 ]; then
+              if [ "${STRICT_SQLITE_LOG}" = "true" ]; then
+                echo "::error::Zero-tolerance SQLiteLog gate failed with ${SQLITE_ERRORS} E SQLiteLog error(s)."
+                grep -nE 'E[[:space:]]+SQLiteLog' logcat-errors.txt || true
+                exit 1
+              else
+                echo "::warning::Phase 1 baseline saw ${SQLITE_ERRORS} E SQLiteLog error(s) (expected until P1-01 fix enables STRICT_SQLITE_LOG=true)."
+              fi
+            fi
+
+            if [ "${FATAL_HIT}" -ne 0 ]; then
+              cat logcat-errors.txt
+              exit 1
+            fi
+
+            echo "=== All Maestro passes and Logcat gates passed ==="
+
+      - name: Upload Maestro reports, screenshots & logcat errors
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: maestro-e2e-results
+          path: |
+            maestro-report-*.xml
+            maestro-artifacts/
+            logcat-errors.txt
+            *.png
+          if-no-files-found: warn
