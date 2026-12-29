@@ -14,6 +14,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -110,7 +111,11 @@ fun ChatEmptyState(
 
         // Clean 3-pill live Studio Tool Strip
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            StudioQuickToolPill(Icons.Default.Public, "Browser") { onOpenToolOverlay(InChatOverlayTool.BROWSER) }
+            StudioQuickToolPill(
+                icon = Icons.Default.Public,
+                label = "Browser",
+                modifier = Modifier.testTag("chat_browser_pill")
+            ) { onOpenToolOverlay(InChatOverlayTool.BROWSER) }
             StudioQuickToolPill(Icons.Default.Terminal, "CLI") { onOpenToolOverlay(InChatOverlayTool.TERMINAL) }
             StudioQuickToolPill(Icons.Default.Folder, "Files") { onOpenToolOverlay(InChatOverlayTool.FILES) }
         }
@@ -267,6 +272,7 @@ fun ChatEmptyState(
 private fun StudioQuickToolPill(
     icon: ImageVector,
     label: String,
+    modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
     val cs = MaterialTheme.colorScheme
@@ -274,7 +280,7 @@ private fun StudioQuickToolPill(
     Surface(
         color = cs.surface,
         shape = RoundedCornerShape(StudioRadii.pill),
-        modifier = Modifier
+        modifier = modifier
             .border(StudioBorders.hairline, ext.hairline, RoundedCornerShape(StudioRadii.pill))
             .clickable { onClick() }
     ) {

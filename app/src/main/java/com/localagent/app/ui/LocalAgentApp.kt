@@ -23,7 +23,10 @@ import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -65,7 +68,29 @@ enum class AppTab(val label: String, val headerTitle: String, val icon: ImageVec
     SETTINGS("Settings", "Settings", Icons.Default.Settings)
 }
 
-@OptIn(ExperimentalFoundationApi::class)
+enum class AppBackAction {
+    CLOSE_DRAWER,
+    DISMISS_CHAT_OVERLAY,
+    NAVIGATE_TO_CHAT,
+    EXIT_APP
+}
+
+/**
+ * Strict system back priority order (P1-06):
+ * 1. Navigation drawer -> 2. Active in-chat overlay / artifact -> 3. Non-Chat tab -> 4. Exit app.
+ */
+fun resolveBackStackAction(
+    isDrawerOpen: Boolean,
+    hasChatOverlay: Boolean,
+    activeTab: AppTab
+): AppBackAction = when {
+    isDrawerOpen -> AppBackAction.CLOSE_DRAWER
+    hasChatOverlay -> AppBackAction.DISMISS_CHAT_OVERLAY
+    activeTab != AppTab.CHAT -> AppBackAction.NAVIGATE_TO_CHAT
+    else -> AppBackAction.EXIT_APP
+}
+
+@OptIn(ExperimentalFoundationApi::class, ExperimentalComposeUiApi::class)
 @Composable
 fun LocalAgentApp(vm: MainViewModel = viewModel()) {
     val state by vm.uiState.collectAsState()
@@ -81,13 +106,21 @@ fun LocalAgentApp(vm: MainViewModel = viewModel()) {
     var showTrustReviewDialog by remember { mutableStateOf(false) }
     var showSwarmBoardDialog by remember { mutableStateOf(false) }
     var openFileSnapshotsToken by remember { mutableIntStateOf(0) }
+    var hasChatOverlayOpen by remember { mutableStateOf(false) }
+    var dismissChatOverlayToken by remember { mutableIntStateOf(0) }
 
-    // System Back button: close drawer first, or navigate back to Chat tab before exiting app
-    BackHandler(enabled = drawerState.isOpen || activeTab != AppTab.CHAT) {
-        if (drawerState.isOpen) {
-            scope.launch { drawerState.close() }
-        } else if (activeTab != AppTab.CHAT) {
-            activeTab = AppTab.CHAT
+    val backAction = resolveBackStackAction(
+        isDrawerOpen = drawerState.isOpen,
+        hasChatOverlay = activeTab == AppTab.CHAT && hasChatOverlayOpen,
+        activeTab = activeTab
+    )
+    // System Back priority: drawer -> in-chat overlay/pane -> Chat tab -> exit app
+    BackHandler(enabled = backAction != AppBackAction.EXIT_APP) {
+        when (backAction) {
+            AppBackAction.CLOSE_DRAWER -> scope.launch { drawerState.close() }
+            AppBackAction.DISMISS_CHAT_OVERLAY -> dismissChatOverlayToken++
+            AppBackAction.NAVIGATE_TO_CHAT -> activeTab = AppTab.CHAT
+            AppBackAction.EXIT_APP -> Unit
         }
     }
 
@@ -155,8 +188,14 @@ fun LocalAgentApp(vm: MainViewModel = viewModel()) {
             }
         ) {
             Scaffold(
+                modifier = Modifier.semantics { testTagsAsResourceId = true },
                 containerColor = cs.background,
-                snackbarHost = { SnackbarHost(snackbarHostState) },
+                snackbarHost = {
+                    SnackbarHost(
+                        hostState = snackbarHostState,
+                        modifier = Modifier.imePadding()
+                    )
+                },
                 topBar = {
                     Column(
                         modifier = Modifier
@@ -510,7 +549,9 @@ fun LocalAgentApp(vm: MainViewModel = viewModel()) {
                                     settingsCategory = SettingsCategory.PERMISSIONS
                                     activeTab = AppTab.SETTINGS
                                 },
-                                openFileSnapshotsToken = openFileSnapshotsToken
+                                openFileSnapshotsToken = openFileSnapshotsToken,
+                                dismissOverlayToken = dismissChatOverlayToken,
+                                onOverlayOpenChanged = { hasChatOverlayOpen = it }
                             )
                             AppTab.MODELS -> ModelsScreen(state, vm)
                             AppTab.MARKETPLACE -> MarketplaceScreen(state, vm)

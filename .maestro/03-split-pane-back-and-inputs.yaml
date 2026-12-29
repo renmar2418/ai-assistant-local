@@ -1,0 +1,25 @@
+appId: com.localagent.app
+tags:
+  - layout600dp
+---
+- launchApp:
+    clearState: true
+    permissions:
+      all: allow
+- extendedWaitUntil:
+    visible: "Ask anything..."
+    timeout: 25000
+- assertVisible: "Browser"
+- tapOn: "Browser"
+- extendedWaitUntil:
+    visible:
+      id: "browser_url_bar"
+    timeout: 15000
+- assertVisible:
+    id: "browser_url_bar"
+- pressKey: Back
+- extendedWaitUntil:
+    visible: "Ask anything..."
+    timeout: 10000
+- assertVisible: "What shall we work on?"
+- takeScreenshot: 03-split-pane-back-and-inputs
