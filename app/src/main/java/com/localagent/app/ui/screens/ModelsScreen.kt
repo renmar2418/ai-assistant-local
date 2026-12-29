@@ -15,6 +15,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -174,16 +175,19 @@ fun ModelsScreen(state: MainUiState, vm: MainViewModel) {
             Tab(
                 selected = selectedTab == 0,
                 onClick = { selectedTab = 0 },
+                modifier = Modifier.testTag("models_tab_installed"),
                 text = { Text("Installed (${state.installedModels.size})", fontSize = 12.sp) }
             )
             Tab(
                 selected = selectedTab == 1,
                 onClick = { selectedTab = 1 },
+                modifier = Modifier.testTag("models_tab_discover"),
                 text = { Text("Discover", fontSize = 12.sp) }
             )
             Tab(
                 selected = selectedTab == 2,
                 onClick = { selectedTab = 2 },
+                modifier = Modifier.testTag("models_tab_providers"),
                 text = { Text("Providers", fontSize = 12.sp) }
             )
         }

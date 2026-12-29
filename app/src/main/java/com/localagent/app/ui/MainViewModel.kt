@@ -28,6 +28,7 @@ import com.localagent.app.core.llm.ContextPinResolver
 import com.localagent.app.core.llm.ContextTokenBreakdown
 import com.localagent.app.core.llm.CpuTopology
 import com.localagent.app.core.llm.GgufRamEstimate
+import com.localagent.app.core.llm.ModelHubRepository
 import com.localagent.app.core.llm.LlamaCppBridge
 import com.localagent.app.core.llm.LlmConfig
 import com.localagent.app.core.llm.LlmRequest
@@ -2578,9 +2579,37 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun deleteLocalModel(model: LocalModelInfo) {
         viewModelScope.launch {
-            withContext(Dispatchers.IO) { modelsCoordinator.deleteInstalledModel(model) }
+            val prevState = _uiState.value
+            val wasLoaded = prevState.loadedGgufPath == model.filePath ||
+                LlamaCppBridge.loadedPath() == model.filePath
+            val nextCfg = ModelHubRepository.resolveConfigAfterModelDeletion(
+                currentConfig = prevState.llmConfig,
+                deletedModel = model,
+                loadedGgufPath = if (wasLoaded) model.filePath else prevState.loadedGgufPath,
+                availableCloudProfiles = prevState.cloudProfiles
+            )
+            withContext(Dispatchers.IO) {
+                modelsCoordinator.deleteInstalledModel(model, forceUnload = wasLoaded)
+            }
+            if (nextCfg != null) {
+                updateLlmConfig(nextCfg)
+            }
+            if (wasLoaded) {
+                _uiState.update {
+                    it.copy(
+                        loadedGgufPath = "",
+                        loadedLoraPath = "",
+                        localBenchmarkResult = null
+                    )
+                }
+            }
             refreshAllState()
-            _uiState.update { it.copy(statusBanner = "Deleted model '${model.name}'") }
+            val suffix = when {
+                nextCfg == null -> ""
+                nextCfg.providerType == ModelProviderType.OPENAI_COMPATIBLE -> " · switched to ${nextCfg.modelName}"
+                else -> " · reset active engine"
+            }
+            _uiState.update { it.copy(statusBanner = "Deleted model '${model.name}'$suffix") }
         }
     }
 

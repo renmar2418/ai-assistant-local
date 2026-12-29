@@ -77,6 +77,9 @@ fun AntigravityModelRosterSheet(
             p.isReady(preset?.requiresApiKey ?: true)
         }
     }
+    val providerCounts = remember(state.cloudProfiles) {
+        CloudProviderCatalog.countConnectedProviders(state.cloudProfiles)
+    }
 
     val targetsByProfile = remember(state.selectableModels, searchQuery) {
         val q = searchQuery.trim().lowercase()
@@ -104,7 +107,7 @@ fun AntigravityModelRosterSheet(
         ) {
             StudioSheetHeader(
                 title = "API Models & Routing",
-                subtitle = "${readyProfiles.size} connected key(s) · ${state.selectableModels.size} chatbox model(s)",
+                subtitle = providerCounts.rosterSubtitle(state.selectableModels.size),
                 icon = Icons.Default.AutoAwesome,
                 onDismiss = onDismiss
             )
@@ -338,8 +341,15 @@ fun AntigravityModelRosterSheet(
 
             // Grouped Connected Cloud APIs & their Multi-Model Rosters
             if (readyProfiles.isNotEmpty()) {
+                val sectionTitle = when {
+                    providerCounts.cloudApiKeyCount > 0 && providerCounts.customEndpointCount > 0 ->
+                        "Connected Cloud APIs & LAN"
+                    providerCounts.customEndpointCount > 0 ->
+                        "Connected LAN / Custom Endpoints"
+                    else -> "Connected Cloud APIs"
+                }
                 item {
-                    Text("Connected Cloud APIs", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = cs.onSurfaceVariant)
+                    Text(sectionTitle, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = cs.onSurfaceVariant)
                 }
                 readyProfiles.forEach { prof ->
                     val effId = prof.effectiveId()
