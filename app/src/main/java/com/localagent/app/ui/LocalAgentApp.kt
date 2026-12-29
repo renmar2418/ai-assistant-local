@@ -29,12 +29,18 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.localagent.app.BuildConfig
+import com.localagent.app.core.i18n.AppLanguage
+import com.localagent.app.core.i18n.AppLanguageManager
+import com.localagent.app.core.i18n.LocalAppLanguage
+import com.localagent.app.core.i18n.LocalAppStrings
 import com.localagent.app.core.model.ChatRole
 import com.localagent.app.core.model.GraphRunStatus
 import com.localagent.app.core.model.ModelProviderType
@@ -54,6 +60,7 @@ import kotlinx.coroutines.launch
 enum class AppTab(val label: String, val headerTitle: String, val icon: ImageVector) {
     CHAT("Chat", "AI Assistant Local", Icons.AutoMirrored.Filled.Chat),
     MODELS("Models", "Models", Icons.Default.Memory),
+    MARKETPLACE("Marketplace", "Marketplace", Icons.Default.Storefront),
     SETTINGS("Settings", "Settings", Icons.Default.Settings)
 }
 
@@ -109,6 +116,17 @@ fun LocalAgentApp(vm: MainViewModel = viewModel()) {
         }
     }
 
+    val activeLanguage = remember(state.studioPrefs.appLanguageTag) {
+        AppLanguage.fromTag(state.studioPrefs.appLanguageTag)
+    }
+    val appStrings = remember(activeLanguage) { AppLanguageManager.stringsFor(activeLanguage) }
+    val layoutDirection = if (activeLanguage.isRtl) LayoutDirection.Rtl else LayoutDirection.Ltr
+
+    CompositionLocalProvider(
+        LocalAppLanguage provides activeLanguage,
+        LocalAppStrings provides appStrings,
+        LocalLayoutDirection provides layoutDirection
+    ) {
     LocalAgentTheme(preference = state.themePreference) {
         val cs = MaterialTheme.colorScheme
         val ext = LocalAgentColors
@@ -153,8 +171,14 @@ fun LocalAgentApp(vm: MainViewModel = viewModel()) {
                                 Icon(Icons.Default.Menu, contentDescription = "Open sidebar", tint = cs.onBackground)
                             }
                             Column(modifier = Modifier.weight(1f)) {
+                                val resolvedHeader = when (activeTab) {
+                                    AppTab.CHAT -> appStrings.appTitle
+                                    AppTab.MODELS -> appStrings.tabModels
+                                    AppTab.MARKETPLACE -> appStrings.tabMarketplace
+                                    AppTab.SETTINGS -> appStrings.settingsTitle
+                                }
                                 Text(
-                                    activeTab.headerTitle,
+                                    resolvedHeader,
                                     fontSize = 16.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     color = cs.onBackground,
@@ -355,6 +379,7 @@ fun LocalAgentApp(vm: MainViewModel = viewModel()) {
                                 openFileSnapshotsToken = openFileSnapshotsToken
                             )
                             AppTab.MODELS -> ModelsScreen(state, vm)
+                            AppTab.MARKETPLACE -> MarketplaceScreen(state, vm)
                             AppTab.SETTINGS -> SettingsScreen(state, vm, initialCategory = settingsCategory)
                         }
                     }
@@ -409,6 +434,7 @@ fun LocalAgentApp(vm: MainViewModel = viewModel()) {
                 )
             }
         }
+    }
     }
 }
 

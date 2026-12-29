@@ -43,6 +43,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.localagent.app.core.i18n.LocalAppLanguage
 import com.localagent.app.core.llm.ComposerContextPin
 import com.localagent.app.core.llm.SelectableModelTarget
 import com.localagent.app.core.model.*
@@ -101,6 +102,8 @@ fun ChatScreen(
     var showPlusSheet by remember { mutableStateOf(false) }
     var showModeSheet by remember { mutableStateOf(false) }
     var showModelSheet by remember { mutableStateOf(false) }
+    var showLiveVoiceSheet by remember { mutableStateOf(false) }
+    var showLocalhostPreviewSheet by remember { mutableStateOf(false) }
     var showSlashPaletteManual by remember { mutableStateOf(false) }
     var showMentionPaletteManual by remember { mutableStateOf(false) }
     var activeOverlayTool by remember { mutableStateOf<InChatOverlayTool?>(null) }
@@ -888,10 +891,13 @@ fun ChatScreen(
             modeAccent = modeAccent,
             activeModelShort = activeModelShort,
             isRunning = streaming.isRunning,
+            showPermissionsSelector = state.studioPrefs.inputBar.showPermissionsSelector,
+            showVoiceButton = state.studioPrefs.inputBar.showVoiceButton,
             onOpenPlusSheet = { showPlusSheet = true },
             onOpenModeSheet = { showModeSheet = true },
             onOpenModelSheet = { showModelSheet = true },
             onVoiceDictate = launchVoiceDictation,
+            onOpenLiveVoice = { showLiveVoiceSheet = true },
             onStop = { vm.stopRun() },
             onSend = {
                 showSlashPaletteManual = false
@@ -955,6 +961,8 @@ fun ChatScreen(
                 showMentionPaletteManual = false
                 showSlashPaletteManual = true
             },
+            onOpenLiveVoice = { showLiveVoiceSheet = true },
+            onOpenLocalhostPreview = { showLocalhostPreviewSheet = true },
             onOpenOverlay = { openOverlay(it, null) },
             onNavigateTab = onNavigateTab,
             onOpenPermissionsSettings = onOpenPermissionsSettings,
@@ -1014,6 +1022,27 @@ fun ChatScreen(
             onRestoreSnapshot = { snapId -> vm.restoreSingleSnapshot(snapId) },
             onRefresh = { vm.refreshThreadSnapshots() },
             onDismiss = { showFileSnapshotsSheet = false }
+        )
+    }
+
+    if (showLiveVoiceSheet) {
+        val activeLang = LocalAppLanguage.current
+        LiveVoiceOverlaySheet(
+            state = state,
+            locale = activeLang.toLocale(),
+            onSendSpokenPrompt = { spoken -> vm.sendMessage(spoken) },
+            onStopAgent = { vm.stopRun() },
+            onDismiss = { showLiveVoiceSheet = false }
+        )
+    }
+
+    if (showLocalhostPreviewSheet) {
+        LocalhostPreviewSheet(
+            desktopMode = state.studioPrefs.browserDesktopMode,
+            onToggleDesktopMode = { enabled ->
+                vm.updateStudioPrefs { it.copy(browserDesktopMode = enabled) }
+            },
+            onDismiss = { showLocalhostPreviewSheet = false }
         )
     }
 }

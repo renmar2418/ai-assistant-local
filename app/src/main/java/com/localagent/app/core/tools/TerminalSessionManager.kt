@@ -72,6 +72,13 @@ class TerminalSessionManager(
         _lines.value = emptyList()
     }
 
+    fun appendExternalOutput(text: String, isError: Boolean = false) {
+        if (text.isBlank()) return
+        text.lines().forEach { line ->
+            appendLine(line, isError = isError, source = "bridge")
+        }
+    }
+
     fun isTermuxInstalled(): Boolean {
         val ctx = context ?: return false
         return runCatching {

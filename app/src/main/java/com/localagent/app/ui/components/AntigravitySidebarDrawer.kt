@@ -34,8 +34,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.localagent.app.core.i18n.LocalAppStrings
 import com.localagent.app.core.model.CheckpointRecord
 import com.localagent.app.core.model.GraphRunStatus
+import com.localagent.app.core.model.InterfaceLayoutMode
 import com.localagent.app.core.model.ProjectFolder
 import com.localagent.app.core.model.ThreadMetadata
 import com.localagent.app.ui.AppTab
@@ -740,15 +742,17 @@ fun AntigravitySidebarDrawer(
             HorizontalDivider(color = ext.hairline, thickness = StudioBorders.hairline)
             Spacer(Modifier.height(8.dp))
 
-            // Compact Navigation Footer: [Models] [Settings] [Theme]
+            // Compact Navigation Footer: [Models] [Market] [Settings] [Theme]
+            val strings = LocalAppStrings.current
+            val showMarketplacePill = state.studioPrefs.layoutMode == InterfaceLayoutMode.SOFTWARE_ENGINEERING
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
             ) {
                 FooterNavPill(
                     icon = Icons.Default.Memory,
-                    label = "Models",
+                    label = strings.tabModels,
                     selected = activeTab == AppTab.MODELS,
                     modifier = Modifier.weight(1f),
                     onClick = {
@@ -756,9 +760,21 @@ fun AntigravitySidebarDrawer(
                         onCloseDrawer()
                     }
                 )
+                if (showMarketplacePill) {
+                    FooterNavPill(
+                        icon = Icons.Default.Storefront,
+                        label = strings.tabMarketplace,
+                        selected = activeTab == AppTab.MARKETPLACE,
+                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            onSelectTab(AppTab.MARKETPLACE)
+                            onCloseDrawer()
+                        }
+                    )
+                }
                 FooterNavPill(
                     icon = Icons.Default.Settings,
-                    label = "Settings",
+                    label = strings.tabSettings,
                     selected = activeTab == AppTab.SETTINGS,
                     modifier = Modifier.weight(1f),
                     onClick = {

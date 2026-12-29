@@ -14,7 +14,10 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -165,6 +168,17 @@ fun MarkdownRenderer(
     val ext = LocalAgentColors
     val blocks = remember(markdown) { parseMarkdownBlocks(markdown) }
     val segments = remember(blocks) { segmentBlocksForSelection(blocks) }
+    var expandedTable by remember { mutableStateOf<MdBlock.Table?>(null) }
+
+    expandedTable?.let { tbl ->
+        ExpandableMarkdownTableModal(
+            headers = tbl.headers,
+            rows = tbl.rows,
+            onCopyMarkdown = { md -> if (onCopyTable != null) onCopyTable(md) else onCopy(md) },
+            onCopyCsv = { csv -> onCopy(csv) },
+            onDismiss = { expandedTable = null }
+        )
+    }
 
     SelectionContainer {
         Column(
@@ -339,6 +353,15 @@ fun MarkdownRenderer(
                                             fontSize = 10.5.sp,
                                             color = cs.onSurfaceVariant,
                                             modifier = Modifier.weight(1f)
+                                        )
+                                        Text(
+                                            "Expand",
+                                            fontSize = 10.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = ext.linkAccent,
+                                            modifier = Modifier
+                                                .padding(end = 12.dp)
+                                                .clickable { expandedTable = block }
                                         )
                                         Text(
                                             "Copy",

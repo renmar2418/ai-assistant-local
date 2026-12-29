@@ -24,6 +24,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.localagent.app.core.i18n.LocalAppStrings
 import com.localagent.app.core.llm.ComposerContextPin
 import com.localagent.app.core.llm.SelectableModelTarget
 import com.localagent.app.core.model.ExecutionStyle
@@ -67,10 +68,13 @@ fun StudioComposerDock(
     modeAccent: Color,
     activeModelShort: String,
     isRunning: Boolean,
+    showPermissionsSelector: Boolean = true,
+    showVoiceButton: Boolean = true,
     onOpenPlusSheet: () -> Unit,
     onOpenModeSheet: () -> Unit,
     onOpenModelSheet: () -> Unit,
     onVoiceDictate: () -> Unit,
+    onOpenLiveVoice: () -> Unit = {},
     onStop: () -> Unit,
     onSend: () -> Unit
 ) {
@@ -189,10 +193,11 @@ fun StudioComposerDock(
                     onValueChange = onInputChange,
                     modifier = Modifier.fillMaxWidth(),
                     placeholder = {
+                        val strings = LocalAppStrings.current
                         val placeholderText = if (!activeProjectName.isNullOrBlank()) {
-                            "Ask anything in $activeProjectName..."
+                            strings.askAnythingInProject.replace("%s", activeProjectName)
                         } else {
-                            "Ask anything..."
+                            strings.askAnything
                         }
                         Text(
                             placeholderText,
@@ -281,68 +286,76 @@ fun StudioComposerDock(
                         )
                     }
 
-                    // Compact [🛡 Permission ▾] selector matching Antigravity
-                    val shortModeLabel = when (permissionMode) {
-                        PermissionMode.SANDBOXED -> "Review"
-                        PermissionMode.BALANCED -> "Auto"
-                        PermissionMode.UNRESTRICTED -> "Full"
-                    }
-                    Row(
-                        modifier = Modifier
-                            .height(adaptive.composerPillHeight)
-                            .clip(RoundedCornerShape(StudioRadii.pill))
-                            .background(modeAccent.copy(alpha = 0.10f))
-                            .border(StudioBorders.hairline, modeAccent.copy(alpha = 0.32f), RoundedCornerShape(StudioRadii.pill))
-                            .clickable {
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                onOpenModeSheet()
+                    // Compact [🛡 Permission ▾] selector matching Antigravity (toggleable in Settings)
+                    if (showPermissionsSelector) {
+                        val shortModeLabel = when (permissionMode) {
+                            PermissionMode.SANDBOXED -> "Review"
+                            PermissionMode.BALANCED -> "Auto"
+                            PermissionMode.UNRESTRICTED -> "Full"
+                        }
+                        Row(
+                            modifier = Modifier
+                                .height(adaptive.composerPillHeight)
+                                .clip(RoundedCornerShape(StudioRadii.pill))
+                                .background(modeAccent.copy(alpha = 0.10f))
+                                .border(StudioBorders.hairline, modeAccent.copy(alpha = 0.32f), RoundedCornerShape(StudioRadii.pill))
+                                .clickable {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onOpenModeSheet()
+                                }
+                                .padding(horizontal = if (adaptive.isNarrow) 6.dp else 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp)
+                        ) {
+                            Icon(
+                                when (permissionMode) {
+                                    PermissionMode.SANDBOXED -> Icons.Default.Lock
+                                    PermissionMode.BALANCED -> Icons.Default.Shield
+                                    PermissionMode.UNRESTRICTED -> Icons.Default.GppMaybe
+                                },
+                                contentDescription = permissionMode.label,
+                                tint = modeAccent,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            if (adaptive.screenWidthDp >= 328) {
+                                Text(
+                                    shortModeLabel,
+                                    fontSize = if (adaptive.isNarrow) 10.5.sp else 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = modeAccent,
+                                    maxLines = 1
+                                )
                             }
-                            .padding(horizontal = if (adaptive.isNarrow) 6.dp else 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(3.dp)
-                    ) {
-                        Icon(
-                            when (permissionMode) {
-                                PermissionMode.SANDBOXED -> Icons.Default.Lock
-                                PermissionMode.BALANCED -> Icons.Default.Shield
-                                PermissionMode.UNRESTRICTED -> Icons.Default.GppMaybe
-                            },
-                            contentDescription = permissionMode.label,
-                            tint = modeAccent,
-                            modifier = Modifier.size(13.dp)
-                        )
-                        if (adaptive.screenWidthDp >= 328) {
-                            Text(
-                                shortModeLabel,
-                                fontSize = if (adaptive.isNarrow) 10.5.sp else 11.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = modeAccent,
-                                maxLines = 1
+                            Icon(
+                                Icons.Default.KeyboardArrowDown,
+                                contentDescription = null,
+                                tint = modeAccent.copy(alpha = 0.85f),
+                                modifier = Modifier.size(13.dp)
                             )
                         }
-                        Icon(
-                            Icons.Default.KeyboardArrowDown,
-                            contentDescription = null,
-                            tint = modeAccent.copy(alpha = 0.85f),
-                            modifier = Modifier.size(13.dp)
-                        )
                     }
 
-                    // Voice dictation mic (hidden while running to keep action zone crisp)
-                    if (!isRunning) {
+                    // Voice button: tap for quick dictation, long-press for Full-Duplex Live Voice Mode (toggleable in Settings)
+                    if (!isRunning && showVoiceButton) {
                         Box(
                             modifier = Modifier
                                 .size(adaptive.composerButtonSize)
                                 .clip(CircleShape)
-                                .clickable {
-                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    onVoiceDictate()
-                                },
+                                .combinedClickable(
+                                    onClick = {
+                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        onVoiceDictate()
+                                    },
+                                    onLongClick = {
+                                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        onOpenLiveVoice()
+                                    }
+                                ),
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
                                 Icons.Default.MicNone,
-                                contentDescription = "Voice dictation",
+                                contentDescription = "Voice dictation (long-press for Live Voice Mode)",
                                 tint = cs.onSurfaceVariant,
                                 modifier = Modifier.size(if (adaptive.isNarrow) 17.dp else 19.dp)
                             )

@@ -33,9 +33,15 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.localagent.app.BuildConfig
+import com.localagent.app.core.i18n.AppLanguage
+import com.localagent.app.core.i18n.LocalAppStrings
 import com.localagent.app.core.mcp.McpClientManager
+import com.localagent.app.core.model.InterfaceLayoutMode
+import com.localagent.app.core.model.LauncherIconVariant
 import com.localagent.app.core.model.PermissionMode
+import com.localagent.app.core.model.PowerControlPrefs
 import com.localagent.app.core.model.ToolCategory
+import com.localagent.app.core.provider.WorkspaceDocumentsProvider
 import com.localagent.app.ui.MainUiState
 import com.localagent.app.ui.MainViewModel
 import com.localagent.app.ui.designsystem.StudioBadge
@@ -53,6 +59,7 @@ enum class SettingsCategory(val label: String, val icon: ImageVector) {
     ALL("All", Icons.Default.Tune),
     PERMISSIONS("Permissions", Icons.Default.Shield),
     APPEARANCE("Appearance", Icons.Default.Palette),
+    POWER_BRIDGES("Power & Bridges", Icons.Default.Memory),
     TOOLS_MCP("Connected Tools", Icons.Default.Extension),
     STORAGE("Backup & Storage", Icons.Default.Storage),
     UPDATES("Updates", Icons.Default.SystemUpdate),
@@ -374,11 +381,14 @@ fun SettingsScreen(
             }
         }
 
-        // 2. APPEARANCE
+        // 2. APPEARANCE, INTERFACE LAYOUT, 7-LANGUAGE UI, INPUT BAR & LAUNCHER ICON
         if (showSection(SettingsCategory.APPEARANCE)) {
             item {
+                val strings = LocalAppStrings.current
+                val studioPrefs = state.studioPrefs
+                val activeLanguage = AppLanguage.fromTag(studioPrefs.appLanguageTag)
                 StudioCard {
-                    StudioSectionHeader(title = "Appearance")
+                    StudioSectionHeader(title = strings.categoryAppearance)
                     Text("Choose how the app looks across light and dark themes.", fontSize = 12.sp, color = cs.onSurfaceVariant)
                     Row(
                         modifier = Modifier
@@ -395,6 +405,303 @@ fun SettingsScreen(
                                 },
                                 label = { Text(pref.label, fontSize = 12.sp) }
                             )
+                        }
+                    }
+
+                    HorizontalDivider(color = ext.hairline, thickness = StudioBorders.hairline)
+
+                    // Interface Layout Mode (Software Engineering vs Knowledge Work)
+                    Text(strings.interfaceLayout, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = cs.onSurface)
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        InterfaceLayoutMode.entries.forEach { layout ->
+                            val selected = studioPrefs.layoutMode == layout
+                            Surface(
+                                color = if (selected) cs.primary.copy(alpha = 0.11f) else cs.surfaceVariant.copy(alpha = 0.4f),
+                                shape = RoundedCornerShape(StudioRadii.md),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .border(
+                                        if (selected) StudioBorders.subtle else StudioBorders.hairline,
+                                        if (selected) cs.primary else ext.hairline,
+                                        RoundedCornerShape(StudioRadii.md)
+                                    )
+                                    .clickable {
+                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        vm.updateStudioPrefs { it.copy(layoutMode = layout) }
+                                    }
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    RadioButton(selected = selected, onClick = null)
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(layout.label, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = cs.onSurface)
+                                        Text(layout.description, fontSize = 11.sp, color = cs.onSurfaceVariant)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    HorizontalDivider(color = ext.hairline, thickness = StudioBorders.hairline)
+
+                    // 7-Language UI Picker (with automatic Arabic RTL support)
+                    Text("${strings.languageLabel} (${activeLanguage.nativeLabel})", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = cs.onSurface)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        AppLanguage.entries.forEach { lang ->
+                            FilterChip(
+                                selected = activeLanguage == lang,
+                                onClick = {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    vm.setAppLanguage(lang)
+                                },
+                                label = { Text(lang.nativeLabel, fontSize = 11.5.sp) }
+                            )
+                        }
+                    }
+
+                    HorizontalDivider(color = ext.hairline, thickness = StudioBorders.hairline)
+
+                    // Chat & Terminal Input Bar Persisted Toggles
+                    Text(strings.chatInputBar, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = cs.onSurface)
+                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Show Permissions Selector", fontSize = 12.5.sp, color = cs.onSurface)
+                            Text("Display the Review / Auto / Full pill in the chat composer", fontSize = 11.sp, color = cs.onSurfaceVariant)
+                        }
+                        Switch(
+                            checked = studioPrefs.inputBar.showPermissionsSelector,
+                            onCheckedChange = { on ->
+                                vm.updateStudioPrefs { it.copy(inputBar = it.inputBar.copy(showPermissionsSelector = on)) }
+                            }
+                        )
+                    }
+                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Show Voice Button", fontSize = 12.5.sp, color = cs.onSurface)
+                            Text("Tap for dictation, long-press for Live Voice Mode", fontSize = 11.sp, color = cs.onSurfaceVariant)
+                        }
+                        Switch(
+                            checked = studioPrefs.inputBar.showVoiceButton,
+                            onCheckedChange = { on ->
+                                vm.updateStudioPrefs { it.copy(inputBar = it.inputBar.copy(showVoiceButton = on)) }
+                            }
+                        )
+                    }
+                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Show Terminal Extra-Keys Bar", fontSize = 12.5.sp, color = cs.onSurface)
+                            Text("2-row Termux quick keys (sticky CTRL/ALT, arrows, PGUP/PGDN)", fontSize = 11.sp, color = cs.onSurfaceVariant)
+                        }
+                        Switch(
+                            checked = studioPrefs.inputBar.showTerminalExtraKeys,
+                            onCheckedChange = { on ->
+                                vm.updateStudioPrefs { it.copy(inputBar = it.inputBar.copy(showTerminalExtraKeys = on)) }
+                            }
+                        )
+                    }
+                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Hide Account & Repo Details", fontSize = 12.5.sp, color = cs.onSurface)
+                            Text("Mask account labels and repository identifiers for screenshots", fontSize = 11.sp, color = cs.onSurfaceVariant)
+                        }
+                        Switch(
+                            checked = studioPrefs.privacy.hideAccountDetails,
+                            onCheckedChange = { on ->
+                                vm.updateStudioPrefs { it.copy(privacy = it.privacy.copy(hideAccountDetails = on)) }
+                            }
+                        )
+                    }
+
+                    HorizontalDivider(color = ext.hairline, thickness = StudioBorders.hairline)
+
+                    // Dynamic Adaptive Launcher Icon Switcher
+                    Text("App Launcher Icon", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = cs.onSurface)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        LauncherIconVariant.entries.forEach { variant ->
+                            FilterChip(
+                                selected = studioPrefs.launcherIcon == variant,
+                                onClick = {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    vm.setLauncherIcon(variant)
+                                },
+                                label = { Text(variant.label, fontSize = 12.sp) }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2B. SMART POWER CONTROLS & ANDROID SYSTEM BRIDGES
+        if (showSection(SettingsCategory.POWER_BRIDGES)) {
+            item {
+                val power = state.studioPrefs.power
+                StudioCard {
+                    StudioSectionHeader(
+                        title = "Power & Background Service",
+                        trailing = {
+                            StudioBadge(
+                                label = if (power.wakeLockOnDemand) "Smart WakeLock" else "Battery Saver",
+                                color = if (power.wakeLockOnDemand) ext.success else cs.onSurfaceVariant
+                            )
+                        }
+                    )
+                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("On-Demand CPU WakeLock", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = cs.onSurface)
+                            Text("Acquire PARTIAL_WAKE_LOCK strictly during active agent turns; release immediately when idle.", fontSize = 11.sp, color = cs.onSurfaceVariant)
+                        }
+                        Switch(
+                            checked = power.wakeLockOnDemand,
+                            onCheckedChange = { on ->
+                                vm.updateStudioPrefs { it.copy(power = it.power.copy(wakeLockOnDemand = on)) }
+                            }
+                        )
+                    }
+                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Swipe-to-Stop Service", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = cs.onSurface)
+                            Text("Automatically stop active background runs when swiped away from Recents.", fontSize = 11.sp, color = cs.onSurfaceVariant)
+                        }
+                        Switch(
+                            checked = power.swipeToStopEnabled,
+                            onCheckedChange = { on ->
+                                vm.updateStudioPrefs { it.copy(power = it.power.copy(swipeToStopEnabled = on)) }
+                            }
+                        )
+                    }
+                    Text("Idle Auto-Stop Timeout", fontSize = 12.5.sp, fontWeight = FontWeight.Medium, color = cs.onSurface)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        PowerControlPrefs.ALLOWED_IDLE_MINUTES.forEach { mins ->
+                            FilterChip(
+                                selected = power.idleAutoStopMinutes == mins,
+                                onClick = {
+                                    vm.updateStudioPrefs { it.copy(power = it.power.copy(idleAutoStopMinutes = mins)) }
+                                },
+                                label = { Text(if (mins == 0) "Immediate" else "${mins}m", fontSize = 11.5.sp) }
+                            )
+                        }
+                    }
+                }
+            }
+
+            item {
+                val shizuku = state.shizukuStatus
+                val otg = state.usbOtgStatus
+                StudioCard {
+                    StudioSectionHeader(
+                        title = "Android System Bridges",
+                        trailing = {
+                            TextButton(onClick = { vm.refreshSystemBridges() }) {
+                                Text("Scan", fontSize = 12.sp)
+                            }
+                        }
+                    )
+
+                    // SAF DocumentsProvider
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(Icons.Default.FolderShared, contentDescription = null, tint = ext.success, modifier = Modifier.size(18.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Rootless SAF DocumentsProvider", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = cs.onSurface)
+                            Text("Authority: ${WorkspaceDocumentsProvider.AUTHORITY} · Secret/keystore paths excluded", fontSize = 11.sp, color = cs.onSurfaceVariant)
+                        }
+                        StudioBadge(label = "Active", color = ext.success, leadingDot = true)
+                    }
+
+                    HorizontalDivider(color = ext.hairline, thickness = StudioBorders.hairline)
+
+                    // Shizuku (Rish) Bridge
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(Icons.Default.AdminPanelSettings, contentDescription = null, tint = if (shizuku.binderAlive) ext.success else ext.warning, modifier = Modifier.size(18.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Shizuku (Rish) Shell Bridge", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = cs.onSurface)
+                            Text(shizuku.diagnostic, fontSize = 11.sp, color = cs.onSurfaceVariant)
+                        }
+                        StudioBadge(
+                            label = when {
+                                shizuku.binderAlive -> "Connected"
+                                shizuku.installed -> "Installed"
+                                else -> "Not Found"
+                            },
+                            color = when {
+                                shizuku.binderAlive -> ext.success
+                                shizuku.installed -> ext.warning
+                                else -> cs.onSurfaceVariant
+                            }
+                        )
+                    }
+
+                    HorizontalDivider(color = ext.hairline, thickness = StudioBorders.hairline)
+
+                    // Loopback USB-C OTG Bridge Server
+                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Loopback USB-C OTG Bridge", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = cs.onSurface)
+                            Text(
+                                if (otg.running) {
+                                    "Listening on http://${otg.host}:${otg.port} · Bearer ${otg.tokenPreview}"
+                                } else {
+                                    "Localhost-only 127.0.0.1:45159 bridge for ADB, Fastboot & USB-Serial UART"
+                                },
+                                fontSize = 11.sp,
+                                color = if (otg.running) ext.success else cs.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = otg.running,
+                            onCheckedChange = { enable -> vm.toggleUsbOtgBridge(enable) }
+                        )
+                    }
+                    if (otg.attachedDevices.isNotEmpty()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            otg.attachedDevices.forEach { dev ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(StudioRadii.sm))
+                                        .background(cs.surfaceVariant.copy(alpha = 0.45f))
+                                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text("${dev.protocolHint} · ${dev.productName.ifBlank { dev.deviceName }}", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = cs.onSurface)
+                                        Text("VID 0x${dev.vendorId.toString(16)} · PID 0x${dev.productId.toString(16)}", fontSize = 10.5.sp, fontFamily = FontFamily.Monospace, color = cs.onSurfaceVariant)
+                                    }
+                                    if (dev.hasPermission) {
+                                        StudioBadge(label = "Granted", color = ext.success)
+                                    } else {
+                                        TextButton(onClick = { vm.requestUsbDevicePermission(dev.deviceName) }) {
+                                            Text("Authorize", fontSize = 11.sp)
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -796,6 +1103,11 @@ fun SettingsScreen(
                         onValueChange = { ghRepo = it },
                         label = { Text("Default GitHub repository (owner/repo)") },
                         singleLine = true,
+                        visualTransformation = if (state.studioPrefs.privacy.hideAccountDetails) {
+                            PasswordVisualTransformation()
+                        } else {
+                            androidx.compose.ui.text.input.VisualTransformation.None
+                        },
                         shape = RoundedCornerShape(StudioRadii.md),
                         modifier = Modifier.fillMaxWidth()
                     )

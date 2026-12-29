@@ -1,6 +1,10 @@
 package com.localagent.app.ui
 
 import android.content.Context
+import com.localagent.app.core.bridges.ShizukuShellBridge
+import com.localagent.app.core.bridges.UsbOtgBridgeServer
+import com.localagent.app.core.bridges.createShizukuTools
+import com.localagent.app.core.bridges.createUsbOtgTools
 import com.localagent.app.core.evals.EvalSuite
 import com.localagent.app.core.evals.TracingRecorder
 import com.localagent.app.core.github.AppUpdater
@@ -11,11 +15,13 @@ import com.localagent.app.core.graph.AgentGraphEngine
 import com.localagent.app.core.graph.ControlsNode
 import com.localagent.app.core.guardrails.HookEngine
 import com.localagent.app.core.llm.*
+import com.localagent.app.core.marketplace.PluginMarketplaceRepository
 import com.localagent.app.core.mcp.LocalMcpServer
 import com.localagent.app.core.mcp.McpClientManager
 import com.localagent.app.core.model.ChatMessage
 import com.localagent.app.core.model.LocalModelInfo
 import com.localagent.app.core.model.ModelProviderType
+import com.localagent.app.core.model.StudioUxPreferences
 import com.localagent.app.core.model.ThreadMetadata
 import com.localagent.app.core.model.withoutSecrets
 import com.localagent.app.core.rag.HybridRagEngine
@@ -58,6 +64,9 @@ class AppContainer(val context: Context) {
 
     val fileAccessManager = FileAccessManager(context, workspaceDir)
     val terminalManager = TerminalSessionManager(context, workspaceDir)
+    val shizukuBridge = ShizukuShellBridge(context, workspaceDir)
+    val usbOtgBridge = UsbOtgBridgeServer(context)
+    val marketplaceRepository = PluginMarketplaceRepository(workspaceDir, mcpServerConfigStore)
     val browserController = BrowserController()
     val ragEngine = HybridRagEngine(ragStore)
     val skillEngine = SkillEngine(workspaceDir)
@@ -101,6 +110,9 @@ class AppContainer(val context: Context) {
 
     fun getThemePreference(): ThemePreference = profileSettings.getThemePreference()
     fun saveThemePreference(pref: ThemePreference) = profileSettings.saveThemePreference(pref)
+
+    fun loadStudioUxPreferences(): StudioUxPreferences = profileSettings.loadStudioUxPreferences()
+    fun saveStudioUxPreferences(prefs: StudioUxPreferences) = profileSettings.saveStudioUxPreferences(prefs)
 
     fun loadPermissionPolicy(): com.localagent.app.core.model.PermissionPolicy = profileSettings.loadPermissionPolicy()
     fun savePermissionPolicy(policy: com.localagent.app.core.model.PermissionPolicy) = profileSettings.savePermissionPolicy(policy)
@@ -211,6 +223,8 @@ class AppContainer(val context: Context) {
         registerAll(createGitHubTools(githubClient) { getGitHubDefaultRepo() })
         registerAll(createLocalGitTools(workspaceDir))
         registerAll(createAndroidOperatorTools(context, fileAccessManager))
+        registerAll(createShizukuTools(shizukuBridge))
+        registerAll(createUsbOtgTools(usbOtgBridge))
     }
 
     val contextPinResolver = ContextPinResolver(

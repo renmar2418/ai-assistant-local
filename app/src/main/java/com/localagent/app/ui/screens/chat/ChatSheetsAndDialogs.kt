@@ -108,6 +108,8 @@ fun ToolsAndContextSheet(
     onSelectFolder: () -> Unit = {},
     onOpenMentions: () -> Unit = {},
     onOpenSkills: () -> Unit = {},
+    onOpenLiveVoice: () -> Unit = {},
+    onOpenLocalhostPreview: () -> Unit = {},
     onOpenOverlay: (InChatOverlayTool) -> Unit,
     onNavigateTab: (AppTab) -> Unit,
     onOpenPermissionsSettings: () -> Unit = {},
@@ -298,6 +300,28 @@ fun ToolsAndContextSheet(
                 )
 
                 // Built-in Workspace Overlays
+                PlusMenuActionRow(
+                    icon = Icons.Default.GraphicEq,
+                    label = "Live Voice Mode",
+                    subtitle = "Full-duplex conversation with hardware echo cancellation",
+                    onClick = {
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onDismiss()
+                        onOpenLiveVoice()
+                    }
+                )
+                if (state.studioPrefs.layoutMode == com.localagent.app.core.model.InterfaceLayoutMode.SOFTWARE_ENGINEERING) {
+                    PlusMenuActionRow(
+                        icon = Icons.Default.Preview,
+                        label = "Localhost Live Preview",
+                        subtitle = "Preview local dev servers (127.0.0.1) with viewport & console",
+                        onClick = {
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onDismiss()
+                            onOpenLocalhostPreview()
+                        }
+                    )
+                }
                 PlusMenuActionRow(
                     icon = Icons.Default.Public,
                     label = "Browser",

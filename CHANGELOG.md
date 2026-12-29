@@ -4,6 +4,25 @@ All notable changes to **AI Assistant Local** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and uses [Semantic Versioning](https://semver.org/).
 
+## [1.4.11] - 2026-12-29
+
+### Added
+- **Termux-Style 2-Row Terminal Extra-Keys (`TerminalExtraKeysBar.kt`, `TerminalScreen.kt`):** Added a toggleable 2-row quick-keys bar (`ESC`, `/`, `-`, `HOME`, `↑`, `END`, `PGUP` / `TAB`, `CTRL`, `ALT`, `←`, `↓`, `→`, `PGDN`) with 3-state sticky modifiers (`OFF` / `ARMED` 1-shot / `LOCKED`), long-press alternate symbols (`\`, `|`, `~`, `$`), auto-repeat arrows & paging, tab autocompletion, command history traversal, and CTRL/ALT shortcuts (`Ctrl+C`, `Ctrl+L`, `Ctrl+A`, `Ctrl+E`, `Ctrl+U`, `Ctrl+K`, `Ctrl+W`, `Alt+B`, `Alt+F`).
+- **Interface Layout Modes, Persisted Input Bar Toggles, Privacy & Smart Power Controls (`StudioPreferences.kt`, `WakeLockHolder.kt`, `AgentRuntimeService.kt`, `SettingsScreen.kt`, `ChatComposerDock.kt`):**
+  - Added **Software Engineering** vs **Knowledge Work** layout modes, persisted visibility toggles for the chat Permissions selector, Voice button, and Terminal Extra-Keys bar, plus a **Hide Account & Repo Details** privacy toggle.
+  - Upgraded `AgentRuntimeService` with on-demand `PARTIAL_WAKE_LOCK` (`WakeLockHolder`), configurable idle auto-stop timers (`Immediate`, `5m`, `15m`, `30m`, `60m`), and swipe-to-stop (`onTaskRemoved`) power management.
+- **Android System Bridges (`WorkspaceDocumentsProvider.kt`, `ShizukuShellBridge.kt`, `UsbOtgBridgeServer.kt`, `AndroidManifest.xml`):**
+  - Registered hardened rootless SAF `WorkspaceDocumentsProvider` (`com.localagent.app.documents`) exposing workspace folders to Android's native Files app while strictly blocking `.env*`, keystores, tokens, secrets, databases, and path traversal.
+  - Added universal Shizuku / Sui detection & non-interactive `rish` shell bridge (`shizuku_status`, `shizuku_exec` high-risk gated tool, and Terminal `Rish` button).
+  - Added loopback-only (`127.0.0.1:45159`) Bearer-authenticated `UsbOtgBridgeServer` wrapping Android `UsbManager` for ADB, Fastboot, and USB-Serial UART inspection & bulk transfers (`usb_otg_list_devices`).
+- **Native Full-Duplex Live Voice & Rich Previews (`NativeVoiceAudioEngine.kt`, `LiveVoiceOverlaySheet.kt`, `RichPreviewSheets.kt`, `BrowserScreen.kt`, `FilesRagScreen.kt`, `MarkdownRenderer.kt`):**
+  - Added `NativeVoiceAudioEngine` (`MODE_IN_COMMUNICATION`, `VOICE_COMMUNICATION` `AudioRecord` + hardware `AcousticEchoCanceler` & `NoiseSuppressor` + smart headset/speaker routing) and floating `LiveVoiceOverlaySheet` (accessible via `+` menu or long-pressing the composer Mic).
+  - Added built-in **Localhost Live Preview** (`127.0.0.1` ports, Desktop/Mobile viewport switch, JS console inspector), **Enhanced File Viewer** (`.html`/`.svg` sandboxed preview, `.csv`/`.tsv` aligned table, native `PdfRenderer` PDF viewer, and **Pinch-to-Zoom** image viewer), Desktop Mode in Browser, and **Expandable Markdown Table Modal** with Copy CSV/Markdown.
+- **7-Language UI (incl. Arabic RTL), Smart Marketplace & Launcher Icon Switcher (`AppLanguageManager.kt`, `PluginMarketplaceRepository.kt`, `MarketplaceScreen.kt`, `LauncherIconSwitcher.kt`):**
+  - Added in-app 7-language UI switcher (`English`, `Español`, `Português (Brasil)`, `Русский`, `العربية` with automatic Compose `LayoutDirection.Rtl`, `简体中文`, `繁體中文`).
+  - Added shelf-based **Marketplace & Customizations** (`Built for Android`, `Developer & Web MCPs`, `Skills & Workflows`) with 1-tap MCP/Skill install & HTTPS Custom Marketplace catalog import.
+  - Added dynamic adaptive launcher icon switcher (`Studio Default`, `Obsidian Dark`, `Paper Light`) via manifest `<activity-alias>` components.
+
 ## [1.4.10] - 2026-12-28
 
 ### Added

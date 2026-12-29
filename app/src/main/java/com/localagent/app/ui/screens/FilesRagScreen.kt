@@ -27,7 +27,11 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.localagent.app.ui.MainUiState
 import com.localagent.app.ui.MainViewModel
+import androidx.compose.foundation.clickable
+import com.localagent.app.ui.components.ClipboardFormatter
+import com.localagent.app.ui.components.EnhancedFileViewerSheet
 import com.localagent.app.ui.designsystem.StudioBorders
+import java.io.File
 import com.localagent.app.ui.designsystem.StudioCard
 import com.localagent.app.ui.designsystem.StudioRadii
 import com.localagent.app.ui.designsystem.StudioSectionHeader
@@ -45,6 +49,15 @@ fun FilesRagScreen(state: MainUiState, vm: MainViewModel) {
     var showCreateFile by remember { mutableStateOf(false) }
     var newFileName by remember { mutableStateOf("notes.md") }
     var newFileBody by remember { mutableStateOf("") }
+    var previewFile by remember { mutableStateOf<File?>(null) }
+
+    previewFile?.let { f ->
+        EnhancedFileViewerSheet(
+            file = f,
+            onCopyText = { text -> ClipboardFormatter.copyRawCode(ctx, f.name, text) },
+            onDismiss = { previewFile = null }
+        )
+    }
 
     // Refresh All Files Access & SAF permissions automatically when returning from Android Settings
     DisposableEffect(lifecycleOwner) {
@@ -141,7 +154,13 @@ fun FilesRagScreen(state: MainUiState, vm: MainViewModel) {
             Surface(
                 color = cs.surface,
                 shape = RoundedCornerShape(StudioRadii.md),
-                modifier = Modifier.fillMaxWidth().border(StudioBorders.hairline, ext.hairline, RoundedCornerShape(StudioRadii.md))
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(StudioBorders.hairline, ext.hairline, RoundedCornerShape(StudioRadii.md))
+                    .clickable(enabled = !entry.isDirectory) {
+                        val f = File(entry.path)
+                        if (f.exists() && f.isFile) previewFile = f
+                    }
             ) {
                 Row(modifier = Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
                     Icon(
@@ -155,6 +174,14 @@ fun FilesRagScreen(state: MainUiState, vm: MainViewModel) {
                         Text("${entry.source} · ${if (entry.isDirectory) "dir" else "${entry.sizeBytes}B"}", fontSize = 11.sp, color = cs.onSurfaceVariant)
                     }
                     if (!entry.isDirectory) {
+                        IconButton(
+                            onClick = {
+                                val f = File(entry.path)
+                                if (f.exists() && f.isFile) previewFile = f
+                            }
+                        ) {
+                            Icon(Icons.Default.Visibility, contentDescription = "Preview", tint = cs.primary, modifier = Modifier.size(18.dp))
+                        }
                         TextButton(onClick = { vm.ingestWorkspaceFile(entry, targetCollection) }) {
                             Text("Index RAG", fontSize = 11.sp, color = ext.success)
                         }

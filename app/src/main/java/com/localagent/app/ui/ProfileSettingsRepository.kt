@@ -61,6 +61,20 @@ class ProfileSettingsRepository(
         githubPrefs.edit().putString("theme_pref", pref.name).apply()
     }
 
+    fun loadStudioUxPreferences(): StudioUxPreferences {
+        val raw = llmPrefs.getString(PREF_KEY_STUDIO_UX, null) ?: return StudioUxPreferences()
+        return runCatching { prefsJson.decodeFromString<StudioUxPreferences>(raw) }
+            .getOrDefault(StudioUxPreferences())
+    }
+
+    fun saveStudioUxPreferences(prefs: StudioUxPreferences) {
+        runCatching {
+            llmPrefs.edit()
+                .putString(PREF_KEY_STUDIO_UX, prefsJson.encodeToString(prefs))
+                .apply()
+        }
+    }
+
     fun loadPermissionPolicy(): PermissionPolicy {
         val raw = llmPrefs.getString(PREF_KEY_PERMISSION_POLICY, null) ?: return PermissionPolicy()
         return runCatching {
@@ -734,6 +748,7 @@ class ProfileSettingsRepository(
         const val SECRET_KEY_ACTIVE_LLM_API_KEY = "active_llm_api_key"
         const val PREF_KEY_PERMISSION_POLICY = "permission_policy_v1"
         const val PREF_KEY_PROJECTS = "antigravity_projects_v1"
+        const val PREF_KEY_STUDIO_UX = "studio_ux_preferences_v1"
         fun cloudProfileSecretKey(profileId: String): String = "cloud_api_key_$profileId"
     }
 }

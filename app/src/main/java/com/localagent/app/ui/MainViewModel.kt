@@ -9,13 +9,18 @@ import android.provider.Settings
 import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.localagent.app.core.bridges.ShizukuStatus
+import com.localagent.app.core.bridges.UsbOtgBridgeStatus
 import com.localagent.app.core.evals.EvalReport
 import com.localagent.app.core.guardrails.GuardrailsEngine
+import com.localagent.app.core.i18n.AppLanguage
+import com.localagent.app.core.marketplace.MarketplaceItem
 import com.localagent.app.core.mcp.McpDiscoveredResource
 import com.localagent.app.core.mcp.McpDiscoveredToolInfo
 import com.localagent.app.core.runtime.AutomationScheduler
 import com.localagent.app.core.runtime.ScheduledAutomationConfig
 import com.localagent.app.core.storage.BackupManager
+import com.localagent.app.core.theme.LauncherIconSwitcher
 import com.localagent.app.core.tools.ImageAttachmentHelper
 import com.localagent.app.core.llm.CloudProviderCatalog
 import com.localagent.app.core.llm.ComposerContextPin
@@ -173,6 +178,12 @@ data class MainUiState(
     val mcpResources: List<McpDiscoveredResource> = emptyList(),
     val mcpExplorerOutput: String? = null,
     val automations: List<ScheduledAutomationConfig> = emptyList(),
+    // v1.4.11 Antigravity Native Parity Suite: Layout, Input Bar, Power, i18n, Bridges & Marketplace
+    val studioPrefs: StudioUxPreferences = StudioUxPreferences(),
+    val shizukuStatus: ShizukuStatus = ShizukuStatus(),
+    val usbOtgStatus: UsbOtgBridgeStatus = UsbOtgBridgeStatus(),
+    val marketplaceItems: List<MarketplaceItem> = emptyList(),
+    val installedMarketplaceIds: Set<String> = emptySet(),
     val pendingUndo: UndoableDeleteBanner? = null,
     val statusBanner: String? = null
 )
@@ -220,10 +231,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     init {
         val persistedPolicy = container.loadPermissionPolicy()
+        val persistedStudioPrefs = container.loadStudioUxPreferences()
+        AgentRuntimeService.updatePowerPrefs(persistedStudioPrefs.power)
         _uiState.update {
             it.copy(
                 llmConfig = container.currentLlmConfig,
                 policy = persistedPolicy,
+                studioPrefs = persistedStudioPrefs,
                 cpuTopology = container.cpuTopology
             )
         }
@@ -232,6 +246,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update { it.copy(statusBanner = msg) }
         }
         refreshAllState()
+        refreshSystemBridges()
+        refreshMarketplaceCatalog()
         viewModelScope.launch {
             val tools = container.mcpClientManager.refreshAndRegisterAll()
             _uiState.update {
@@ -247,6 +263,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     override fun onCleared() {
         flushPendingDeleteBlocking()
+        container.usbOtgBridge.stop()
         AgentRuntimeService.onStopRequested = null
         container.onFailoverNotice = null
         super.onCleared()
@@ -2772,6 +2789,161 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 it.copy(
                     automations = updated,
                     statusBanner = if (enabled) "Scheduled automation enabled (read-only sandbox)" else "Scheduled automation paused"
+                )
+            }
+        }
+    }
+
+    // --- v1.4.11: Studio UX Prefs, 7-Language UI, Power Controls, Bridges, Marketplace & Launcher Icons ---
+
+    fun updateStudioPrefs(transform: (StudioUxPreferences) -> StudioUxPreferences) {
+        val updated = transform(_uiState.value.studioPrefs)
+        _uiState.update { it.copy(studioPrefs = updated) }
+        AgentRuntimeService.updatePowerPrefs(updated.power)
+        viewModelScope.launch(Dispatchers.IO) {
+            container.saveStudioUxPreferences(updated)
+        }
+    }
+
+    fun setAppLanguage(language: AppLanguage) {
+        updateStudioPrefs { it.copy(appLanguageTag = language.tag) }
+        _uiState.update { it.copy(statusBanner = "Language set to ${language.nativeLabel}") }
+    }
+
+    fun setLauncherIcon(variant: LauncherIconVariant) {
+        val applied = LauncherIconSwitcher.applyVariant(getApplication(), variant)
+        updateStudioPrefs { it.copy(launcherIcon = variant) }
+        _uiState.update {
+            it.copy(
+                statusBanner = if (applied) {
+                    "Launcher icon updated to ${variant.label}"
+                } else {
+                    "Saved icon preference (${variant.label})"
+                }
+            )
+        }
+    }
+
+    fun refreshSystemBridges() {
+        viewModelScope.launch {
+            val (shizuku, otg) = withContext(Dispatchers.IO) {
+                val sh = container.shizukuBridge.inspectStatus()
+                container.usbOtgBridge.listAttachedDevices()
+                sh to container.usbOtgBridge.status.value
+            }
+            _uiState.update { it.copy(shizukuStatus = shizuku, usbOtgStatus = otg) }
+        }
+    }
+
+    fun runShizukuCommand(command: String) {
+        val clean = command.trim()
+        if (clean.isEmpty()) return
+        viewModelScope.launch {
+            val res = container.shizukuBridge.runCommand(clean)
+            res.onSuccess { out ->
+                val msg = buildString {
+                    appendLine("$ [shizuku] $clean (exit=${out.exitCode})")
+                    if (out.stdout.isNotBlank()) appendLine(out.stdout.trimEnd())
+                    if (out.stderr.isNotBlank()) appendLine(out.stderr.trimEnd())
+                }.trim()
+                container.terminalManager.appendExternalOutput(msg, isError = out.exitCode != 0)
+            }.onFailure { err ->
+                container.terminalManager.appendExternalOutput(
+                    "Shizuku error: ${err.message}",
+                    isError = true
+                )
+            }
+            refreshSystemBridges()
+        }
+    }
+
+    fun toggleUsbOtgBridge(enable: Boolean) {
+        viewModelScope.launch {
+            val st = withContext(Dispatchers.IO) {
+                if (enable) {
+                    container.usbOtgBridge.start().getOrElse { container.usbOtgBridge.status.value }
+                } else {
+                    container.usbOtgBridge.stop()
+                    container.usbOtgBridge.status.value
+                }
+            }
+            _uiState.update {
+                it.copy(
+                    usbOtgStatus = st,
+                    statusBanner = if (st.running) {
+                        "USB-C OTG Bridge listening on http://${st.host}:${st.port}"
+                    } else {
+                        "USB-C OTG Bridge stopped"
+                    }
+                )
+            }
+        }
+    }
+
+    fun requestUsbDevicePermission(deviceName: String) {
+        val ok = container.usbOtgBridge.requestPermissionForDevice(deviceName)
+        _uiState.update {
+            it.copy(
+                statusBanner = if (ok) "Requested USB permission for $deviceName" else "USB device not found"
+            )
+        }
+    }
+
+    fun refreshMarketplaceCatalog() {
+        viewModelScope.launch {
+            val (items, installed) = withContext(Dispatchers.IO) {
+                val all = container.marketplaceRepository.catalogItems()
+                val inst = all.filter { container.marketplaceRepository.isInstalled(it) }.map { it.id }.toSet()
+                all to inst
+            }
+            _uiState.update {
+                it.copy(marketplaceItems = items, installedMarketplaceIds = installed)
+            }
+        }
+    }
+
+    fun installMarketplaceItem(item: MarketplaceItem) {
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                container.marketplaceRepository.installItem(item)
+            }
+            refreshMarketplaceCatalog()
+            refreshAllState()
+            if (item.kind == com.localagent.app.core.marketplace.MarketplaceItemKind.MCP_SERVER) {
+                syncMcpServers()
+            }
+            _uiState.update {
+                it.copy(statusBanner = res.getOrElse { err -> "Install failed: ${err.message}" })
+            }
+        }
+    }
+
+    fun uninstallMarketplaceItem(item: MarketplaceItem) {
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                container.marketplaceRepository.uninstallItem(item)
+            }
+            refreshMarketplaceCatalog()
+            refreshAllState()
+            if (item.kind == com.localagent.app.core.marketplace.MarketplaceItemKind.MCP_SERVER) {
+                syncMcpServers()
+            }
+            _uiState.update {
+                it.copy(statusBanner = res.getOrElse { err -> "Remove failed: ${err.message}" })
+            }
+        }
+    }
+
+    fun importCustomMarketplaceUrl(url: String) {
+        viewModelScope.launch {
+            val res = container.marketplaceRepository.importCustomMarketplaceUrl(url)
+            refreshMarketplaceCatalog()
+            _uiState.update {
+                it.copy(
+                    statusBanner = res.fold(
+                        onSuccess = { count -> "Imported $count items from custom marketplace" },
+                        onFailure = { err -> "Marketplace import failed: ${err.message}" }
+                    )
                 )
             }
         }

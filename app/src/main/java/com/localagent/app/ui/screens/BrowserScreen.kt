@@ -26,6 +26,9 @@ import androidx.compose.ui.viewinterop.AndroidView
 import com.localagent.app.core.tools.BrowserBridgeDelegate
 import com.localagent.app.core.tools.ImageAttachmentHelper
 import com.localagent.app.ui.MainViewModel
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
+import com.localagent.app.ui.components.applyWebViewDesktopMode
 import com.localagent.app.ui.designsystem.StudioRadii
 import com.localagent.app.ui.designsystem.StudioSpacing
 import com.localagent.app.ui.theme.LocalAgentColors
@@ -41,8 +44,17 @@ fun BrowserScreen(
     val cs = MaterialTheme.colorScheme
     val ext = LocalAgentColors
     val browserState by vm.browserUiState.collectAsState()
+    val appState by vm.uiState.collectAsState()
+    val desktopMode = appState.studioPrefs.browserDesktopMode
     var urlBar by remember(browserState.currentUrl) { mutableStateOf(browserState.currentUrl) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
+
+    LaunchedEffect(desktopMode) {
+        webViewRef?.let { wv ->
+            applyWebViewDesktopMode(wv, desktopMode)
+            wv.reload()
+        }
+    }
 
     DisposableEffect(Unit) {
         onDispose {
@@ -112,11 +124,12 @@ fun BrowserScreen(
             LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = cs.primary, trackColor = cs.surface)
         }
 
-        // Action bar (Wave 3: 1-Tap Clip Page to RAG + Screenshot to Vision Chat + Ask Agent)
+        // Action bar (Wave 3: Clip to RAG + Snap + Desktop Mode + Ask Agent)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(cs.surfaceVariant.copy(alpha = 0.5f))
+                .horizontalScroll(rememberScrollState())
                 .padding(horizontal = 10.dp, vertical = StudioSpacing.xs),
             horizontalArrangement = Arrangement.spacedBy(StudioSpacing.xs)
         ) {
@@ -129,6 +142,16 @@ fun BrowserScreen(
                 Icon(Icons.Default.PhotoCamera, contentDescription = null, tint = cs.tertiary, modifier = Modifier.size(15.dp))
                 Spacer(Modifier.width(StudioSpacing.xs))
                 Text("Snap", fontSize = 11.sp, color = cs.tertiary)
+            }
+            TextButton(onClick = { vm.updateStudioPrefs { it.copy(browserDesktopMode = !it.browserDesktopMode) } }) {
+                Icon(
+                    if (desktopMode) Icons.Default.DesktopWindows else Icons.Default.PhoneAndroid,
+                    contentDescription = null,
+                    tint = if (desktopMode) cs.primary else cs.onSurfaceVariant,
+                    modifier = Modifier.size(15.dp)
+                )
+                Spacer(Modifier.width(StudioSpacing.xs))
+                Text(if (desktopMode) "Desktop" else "Mobile", fontSize = 11.sp, color = if (desktopMode) cs.primary else cs.onSurfaceVariant)
             }
             TextButton(onClick = { onAskAgentAboutPage("Read the current browser page at ${browserState.currentUrl} and summarize it") }) {
                 Icon(Icons.AutoMirrored.Filled.Chat, contentDescription = null, tint = cs.primary, modifier = Modifier.size(15.dp))
@@ -146,6 +169,7 @@ fun BrowserScreen(
                     settings.domStorageEnabled = true
                     settings.builtInZoomControls = true
                     settings.displayZoomControls = false
+                    applyWebViewDesktopMode(this, desktopMode)
                     webViewClient = object : WebViewClient() {
                         override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
                             if (url != null) vm.container.browserController.onPageStarted(url)

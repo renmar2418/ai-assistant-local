@@ -78,6 +78,10 @@
 -keep class com.localagent.app.core.runtime.AutomationWorker { *; }
 -keep class com.localagent.app.core.runtime.AgentRuntimeService { *; }
 -keep class com.localagent.app.core.runtime.TermuxResultReceiver { *; }
+-keep class com.localagent.app.core.provider.WorkspaceDocumentsProvider { *; }
+-keep class com.localagent.app.core.voice.NativeVoiceAudioEngine { *; }
+-keep class com.localagent.app.core.bridges.ShizukuShellBridge { *; }
+-keep class com.localagent.app.core.bridges.UsbOtgBridgeServer { *; }
 
 # Mozilla Rhino embedded JS sandbox (uses reflection for host classes & scripts)
 -keep class org.mozilla.javascript.** { *; }
