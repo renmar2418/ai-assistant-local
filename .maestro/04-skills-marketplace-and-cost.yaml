@@ -29,6 +29,7 @@ tags:
     visible: ".*Session Token.*Cost Summary.*"
     timeout: 10000
 - assertVisible: ".*Session Token.*Cost Summary.*"
+- hideKeyboard
 
 # P2-01 / P2-02 / P2-04: Marketplace custom source dialog resets stale state on Cancel
 - tapOn: "Open sidebar"

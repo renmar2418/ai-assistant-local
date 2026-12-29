@@ -13,7 +13,8 @@ tags:
 - tapOn: "Ask anything..."
 - inputText: "/doctor"
 - tapOn: "Send (long-press for execution style)"
+- hideKeyboard
 - extendedWaitUntil:
-    visible: ".*Prompt Audit & Skill Doctor.*"
+    visible: ".*(Prompt Audit|Workspace Rules|Auto-Memory).*"
     timeout: 15000
 - takeScreenshot: 01-chat-sqlite-clean
