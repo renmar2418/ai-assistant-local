@@ -65,7 +65,7 @@ jobs:
           path: |
             ~/.android/avd/*
             ~/.android/adb*
-          key: avd-api-35-x86_64-default-v1
+          key: avd-api-35-pixel6-x86_64-default-v2
 
       - name: Prepare Maestro E2E runner script
         run: |
@@ -86,15 +86,21 @@ jobs:
           adb install -r -g app/build/outputs/apk/debug/app-debug.apk
           adb logcat -c
 
+          echo "=== Display Config (Pass 1 — Phone) ==="
+          adb shell wm size
+          adb shell wm density
+
           echo "=== Pass 1: Standard Phone Density ==="
           maestro test .maestro/ \
             --format junit \
             --output maestro-report-phone.xml \
             --debug-output maestro-artifacts/phone
 
-          echo "=== Pass 2: 600dp Portrait Stress Check (density 288) ==="
+          echo "=== Pass 2: 600dp Portrait Stress Check (1080w @ 288 dpi) ==="
           adb shell wm density 288
           sleep 2
+          adb shell wm size
+          adb shell wm density
           maestro test .maestro/ \
             --include-tags layout600dp \
             --format junit \
@@ -153,6 +159,7 @@ jobs:
           api-level: 35
           arch: x86_64
           target: default
+          profile: pixel_6
           disable-animations: true
           emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
           script: bash "$RUNNER_TEMP/run-maestro-ci.sh"
