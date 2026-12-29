@@ -85,7 +85,7 @@ fun resolveBackStackAction(
     activeTab: AppTab
 ): AppBackAction = when {
     isDrawerOpen -> AppBackAction.CLOSE_DRAWER
-    hasChatOverlay -> AppBackAction.DISMISS_CHAT_OVERLAY
+    activeTab == AppTab.CHAT && hasChatOverlay -> AppBackAction.DISMISS_CHAT_OVERLAY
     activeTab != AppTab.CHAT -> AppBackAction.NAVIGATE_TO_CHAT
     else -> AppBackAction.EXIT_APP
 }

@@ -45,6 +45,7 @@ tags:
     timeout: 5000
 - tapOn: "Catalog JSON URL (https://...)"
 - inputText: "stale.example.invalid"
+- hideKeyboard
 - tapOn: "Cancel"
 - assertNotVisible: "Add Custom Marketplace"
 - tapOn: "Source"
@@ -52,5 +53,5 @@ tags:
     visible: "Add Custom Marketplace"
     timeout: 5000
 - assertVisible: "https://"
-- assertNotVisible: "stale.example.invalid"
+- assertNotVisible: ".*stale\\.example\\.invalid.*"
 - takeScreenshot: 04-skills-marketplace-and-cost

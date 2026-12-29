@@ -60,6 +60,14 @@ class ModelHubValidationAndDeletionTest {
         assertFalse(ModelHubRepository.hasGgufExtension("21511"))
         assertFalse(ModelHubRepository.hasGgufExtension("model.gguf.bin"))
         assertFalse(ModelHubRepository.hasGgufExtension(""))
+
+        // Explicit non-GGUF extensions are rejected pre-stream; extensionless SAF IDs proceed to magic-header check.
+        assertTrue(ModelHubRepository.hasExplicitNonGgufExtension("app-debug.apk"))
+        assertTrue(ModelHubRepository.hasExplicitNonGgufExtension("notes.txt"))
+        assertTrue(ModelHubRepository.hasExplicitNonGgufExtension("model.gguf.bin"))
+        assertFalse(ModelHubRepository.hasExplicitNonGgufExtension("SmolLM2-135M-Instruct-Q4_K_M.gguf"))
+        assertFalse(ModelHubRepository.hasExplicitNonGgufExtension("21511"))
+        assertFalse(ModelHubRepository.hasExplicitNonGgufExtension("msf:1000012345"))
     }
 
     @Test

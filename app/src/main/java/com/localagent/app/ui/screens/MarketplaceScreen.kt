@@ -13,8 +13,11 @@ import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -182,8 +185,10 @@ fun MarketplaceScreen(
     }
 
     if (showAddCatalogDialog) {
+        @OptIn(ExperimentalComposeUiApi::class)
         AlertDialog(
             onDismissRequest = dismissCatalogDialog,
+            modifier = Modifier.semantics { testTagsAsResourceId = true },
             title = { Text("Add Custom Marketplace") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {

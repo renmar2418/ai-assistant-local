@@ -45,13 +45,13 @@ class SplitPaneAndBackPolicyTest {
             AppBackAction.CLOSE_DRAWER,
             resolveBackStackAction(isDrawerOpen = true, hasChatOverlay = false, activeTab = AppTab.CHAT)
         )
-        // Overlay closes before navigating tab or exiting app
+        // Overlay on Chat closes before exiting app; overlay flag on another tab returns to Chat
         assertEquals(
             AppBackAction.DISMISS_CHAT_OVERLAY,
             resolveBackStackAction(isDrawerOpen = false, hasChatOverlay = true, activeTab = AppTab.CHAT)
         )
         assertEquals(
-            AppBackAction.DISMISS_CHAT_OVERLAY,
+            AppBackAction.NAVIGATE_TO_CHAT,
             resolveBackStackAction(isDrawerOpen = false, hasChatOverlay = true, activeTab = AppTab.MODELS)
         )
         // Non-Chat tab returns to Chat

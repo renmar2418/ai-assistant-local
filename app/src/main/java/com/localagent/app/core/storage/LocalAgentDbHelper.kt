@@ -20,7 +20,7 @@ internal fun resolveFtsBackend(compileOptions: Set<String>): FtsBackend {
         .toSet()
     return when {
         "ENABLE_FTS5" in normalized -> FtsBackend.FTS5
-        "ENABLE_FTS4" in normalized || "ENABLE_FTS3" in normalized -> FtsBackend.FTS4
+        "ENABLE_FTS4" in normalized -> FtsBackend.FTS4
         else -> FtsBackend.NONE
     }
 }
@@ -31,15 +31,24 @@ internal fun ftsCreateTableSql(tableName: String, keyColumn: String, backend: Ft
     FtsBackend.NONE -> null
 }
 
+private val FTS4_UNSAFE_CHARS_REGEX = Regex("[^A-Za-z0-9_]+")
+private val FTS_OPERATOR_KEYWORDS = setOf("AND", "OR", "NOT", "NEAR")
+
 internal fun buildFtsMatchQuery(terms: List<String>, backend: FtsBackend): String? {
     if (backend == FtsBackend.NONE || terms.isEmpty()) return null
-    val cleaned = terms
-        .map { it.replace("\"", "").replace("*", "").trim() }
-        .filter { it.isNotEmpty() }
-    if (cleaned.isEmpty()) return null
     return when (backend) {
-        FtsBackend.FTS5 -> cleaned.joinToString(" OR ") { "\"$it\"*" }
-        FtsBackend.FTS4 -> cleaned.joinToString(" OR ") { "$it*" }
+        FtsBackend.FTS5 -> {
+            val cleaned = terms
+                .map { it.replace("\"", "").replace("*", "").trim() }
+                .filter { it.isNotEmpty() }
+            if (cleaned.isEmpty()) null else cleaned.joinToString(" OR ") { "\"$it\"*" }
+        }
+        FtsBackend.FTS4 -> {
+            val cleaned = terms
+                .map { it.replace(FTS4_UNSAFE_CHARS_REGEX, "").trim() }
+                .filter { it.isNotEmpty() && it.uppercase() !in FTS_OPERATOR_KEYWORDS }
+            if (cleaned.isEmpty()) null else cleaned.joinToString(" OR ") { "$it*" }
+        }
         FtsBackend.NONE -> null
     }
 }
@@ -474,7 +483,10 @@ class LocalAgentDbHelper(context: Context) : SQLiteOpenHelper(context, DB_NAME, 
 
     private fun ensureFtsSchema(db: SQLiteDatabase) {
         val backend = getFtsBackend(db)
-        if (backend == FtsBackend.NONE) return
+        if (backend == FtsBackend.NONE) {
+            runCatching { db.execSQL("DROP TRIGGER IF EXISTS trg_rag_chunks_after_delete") }
+            return
+        }
 
         val ragSql = ftsCreateTableSql(TABLE_RAG_CHUNKS_FTS, "chunk_id", backend)
         if (ragSql != null && !hasTable(db, TABLE_RAG_CHUNKS_FTS)) {
@@ -496,6 +508,8 @@ class LocalAgentDbHelper(context: Context) : SQLiteOpenHelper(context, DB_NAME, 
                     """.trimIndent()
                 )
             }
+        } else {
+            runCatching { db.execSQL("DROP TRIGGER IF EXISTS trg_rag_chunks_after_delete") }
         }
     }
 

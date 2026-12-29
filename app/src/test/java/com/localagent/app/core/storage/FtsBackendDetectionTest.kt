@@ -27,10 +27,15 @@ class FtsBackendDetectionTest {
         )
         assertEquals(
             FtsBackend.FTS4,
+            resolveFtsBackend(setOf("SQLITE_ENABLE_FTS4"))
+        )
+        // ENABLE_FTS3-only must NOT assume FTS4/notindexed support (avoids native E SQLiteLog).
+        assertEquals(
+            FtsBackend.NONE,
             resolveFtsBackend(setOf("ENABLE_FTS3", "ENABLE_FTS3_PARENTHESIS"))
         )
         assertEquals(
-            FtsBackend.FTS4,
+            FtsBackend.NONE,
             resolveFtsBackend(setOf("SQLITE_ENABLE_FTS3"))
         )
     }
@@ -63,18 +68,18 @@ class FtsBackendDetectionTest {
 
     @Test
     fun buildFtsMatchQuery_formatsPrefixQueriesPerBackend() {
-        val terms = listOf("kotlin", "sqlite*", "\"fts\"", "   ")
+        val terms = listOf("kotlin", "sqlite*", "\"fts\"", "foo-bar:1", "OR", "AND", "NOT", "NEAR", "   ")
         assertEquals(
-            "\"kotlin\"* OR \"sqlite\"* OR \"fts\"*",
+            "\"kotlin\"* OR \"sqlite\"* OR \"fts\"* OR \"foo-bar:1\"* OR \"OR\"* OR \"AND\"* OR \"NOT\"* OR \"NEAR\"*",
             buildFtsMatchQuery(terms, FtsBackend.FTS5)
         )
         assertEquals(
-            "kotlin* OR sqlite* OR fts*",
+            "kotlin* OR sqlite* OR fts* OR foobar1*",
             buildFtsMatchQuery(terms, FtsBackend.FTS4)
         )
         assertNull(buildFtsMatchQuery(terms, FtsBackend.NONE))
         assertNull(buildFtsMatchQuery(emptyList(), FtsBackend.FTS5))
-        assertNull(buildFtsMatchQuery(listOf("\"", "*"), FtsBackend.FTS4))
+        assertNull(buildFtsMatchQuery(listOf("\"", "*", "AND", "OR"), FtsBackend.FTS4))
     }
 
     @Test

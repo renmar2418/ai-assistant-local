@@ -127,11 +127,13 @@ fun ChatScreen(
     var activeCodeArtifact by remember { mutableStateOf<CodeArtifactPreview?>(null) }
 
     val isOverlayOpen = activeOverlayTool != null || activeCodeArtifact != null
+    var lastHandledDismissToken by remember { mutableIntStateOf(dismissOverlayToken) }
     LaunchedEffect(isOverlayOpen) {
         onOverlayOpenChanged(isOverlayOpen)
     }
     LaunchedEffect(dismissOverlayToken) {
-        if (dismissOverlayToken > 0) {
+        if (dismissOverlayToken > lastHandledDismissToken) {
+            lastHandledDismissToken = dismissOverlayToken
             when {
                 activeCodeArtifact != null -> activeCodeArtifact = null
                 activeOverlayTool != null -> activeOverlayTool = null

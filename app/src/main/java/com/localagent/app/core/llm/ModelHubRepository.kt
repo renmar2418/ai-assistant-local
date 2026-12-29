@@ -496,10 +496,11 @@ class ModelHubRepository(
             runCatching {
                 val ctx = context ?: error("Android Context required to import SAF URI")
                 val fileName = resolveDisplayName(ctx, uri, displayName, fallbackPrefix = "imported")
-                if (!hasGgufExtension(fileName)) {
+                if (hasExplicitNonGgufExtension(fileName)) {
                     throw IllegalArgumentException(INVALID_GGUF_MESSAGE)
                 }
-                val safeName = fileName.replace(Regex("[^A-Za-z0-9._-]"), "_")
+                val withExt = if (hasGgufExtension(fileName)) fileName else "$fileName.gguf"
+                val safeName = withExt.replace(Regex("[^A-Za-z0-9._-]"), "_")
                 val dest = File(modelsDir, safeName)
                 ctx.contentResolver.openInputStream(uri)?.use { input ->
                     val header = readAndValidateGgufHeader(input).getOrThrow()
@@ -533,11 +534,12 @@ class ModelHubRepository(
             runCatching {
                 val ctx = context ?: error("Android Context required to import LoRA adapter")
                 val rawName = resolveDisplayName(ctx, uri, displayName, fallbackPrefix = "lora")
-                if (!hasGgufExtension(rawName)) {
+                if (hasExplicitNonGgufExtension(rawName)) {
                     throw IllegalArgumentException(INVALID_GGUF_MESSAGE)
                 }
                 val lorasDir = File(modelsDir.parentFile ?: modelsDir, "loras").apply { mkdirs() }
-                val safeName = rawName.replace(Regex("[^A-Za-z0-9._-]"), "_")
+                val withExt = if (hasGgufExtension(rawName)) rawName else "$rawName.gguf"
+                val safeName = withExt.replace(Regex("[^A-Za-z0-9._-]"), "_")
                 val dest = File(lorasDir, safeName)
                 ctx.contentResolver.openInputStream(uri)?.use { input ->
                     val header = readAndValidateGgufHeader(input).getOrThrow()
@@ -588,6 +590,19 @@ class ModelHubRepository(
 
         fun hasGgufExtension(fileName: String): Boolean =
             fileName.trim().endsWith(".gguf", ignoreCase = true)
+
+        /**
+         * Returns true only when [fileName] carries an explicit non-`.gguf` file extension
+         * (e.g., `.apk`, `.txt`, `.bin`). Extensionless opaque SAF fallback IDs (e.g., `21511`)
+         * return false so valid GGUF files are still verified by their 4-byte magic header.
+         */
+        fun hasExplicitNonGgufExtension(fileName: String): Boolean {
+            val trimmed = fileName.trim().substringAfterLast('/')
+            if (trimmed.isEmpty()) return false
+            val dotIdx = trimmed.lastIndexOf('.')
+            if (dotIdx <= 0 || dotIdx == trimmed.lastIndex) return false
+            return !trimmed.endsWith(".gguf", ignoreCase = true)
+        }
 
         fun hasGgufMagicHeader(bytes: ByteArray): Boolean =
             bytes.size >= 4 &&
@@ -644,7 +659,10 @@ class ModelHubRepository(
             }
             val fallbackProfile = readyProfiles.firstOrNull { it.presetId != "custom" }
                 ?: readyProfiles.firstOrNull {
-                    it.presetId == "custom" && !it.baseUrl.contains("127.0.0.1")
+                    it.presetId == "custom" &&
+                        !it.baseUrl.contains("127.0.0.1") &&
+                        !it.baseUrl.contains("localhost", ignoreCase = true) &&
+                        !it.baseUrl.contains("10.0.2.2")
                 }
 
             return if (fallbackProfile != null) {
