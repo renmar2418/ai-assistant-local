@@ -53,18 +53,20 @@ class SqliteCheckpointStore(
         try {
             db.insertWithOnConflict("checkpoints", null, cpCv, SQLiteDatabase.CONFLICT_REPLACE)
             db.insertWithOnConflict("thread_summaries", null, summaryCv, SQLiteDatabase.CONFLICT_REPLACE)
-            runCatching {
-                val indexedText = record.state.messages
-                    .filter { it.role != ChatRole.SYSTEM && it.content.isNotBlank() }
-                    .joinToString("\n") { it.content.take(2000) }
-                    .take(40_000)
-                db.execSQL("DELETE FROM chat_messages_fts WHERE thread_id = ?", arrayOf(record.threadId))
-                if (indexedText.isNotBlank()) {
-                    val ftsCv = ContentValues().apply {
-                        put("thread_id", record.threadId)
-                        put("content", indexedText)
+            if (dbHelper.getTableFtsBackend(db, LocalAgentDbHelper.TABLE_CHAT_MESSAGES_FTS) != FtsBackend.NONE) {
+                runCatching {
+                    val indexedText = record.state.messages
+                        .filter { it.role != ChatRole.SYSTEM && it.content.isNotBlank() }
+                        .joinToString("\n") { it.content.take(2000) }
+                        .take(40_000)
+                    db.execSQL("DELETE FROM chat_messages_fts WHERE thread_id = ?", arrayOf(record.threadId))
+                    if (indexedText.isNotBlank()) {
+                        val ftsCv = ContentValues().apply {
+                            put("thread_id", record.threadId)
+                            put("content", indexedText)
+                        }
+                        db.insert(LocalAgentDbHelper.TABLE_CHAT_MESSAGES_FTS, null, ftsCv)
                     }
-                    db.insert("chat_messages_fts", null, ftsCv)
                 }
             }
             if (maxCheckpointsPerThread > 0) {
@@ -234,7 +236,9 @@ class SqliteCheckpointStore(
             db.delete("checkpoints", "thread_id = ?", arrayOf(threadId))
             db.delete("thread_summaries", "thread_id = ?", arrayOf(threadId))
             db.delete("traces", "thread_id = ?", arrayOf(threadId))
-            runCatching { db.execSQL("DELETE FROM chat_messages_fts WHERE thread_id = ?", arrayOf(threadId)) }
+            if (dbHelper.getTableFtsBackend(db, LocalAgentDbHelper.TABLE_CHAT_MESSAGES_FTS) != FtsBackend.NONE) {
+                runCatching { db.execSQL("DELETE FROM chat_messages_fts WHERE thread_id = ?", arrayOf(threadId)) }
+            }
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
@@ -244,20 +248,24 @@ class SqliteCheckpointStore(
     override fun searchThreadIdsByContent(query: String, limit: Int): Set<String> {
         val terms = LocalEmbedder.tokenizeUnicode(query).distinct().take(8)
         if (terms.isEmpty()) return emptySet()
-        val matchQuery = terms.joinToString(" OR ") { "\"${it.replace("\"", "")}\"*" }
         val hits = LinkedHashSet<String>()
-        runCatching {
-            dbHelper.readableDatabase.rawQuery(
-                "SELECT DISTINCT thread_id FROM chat_messages_fts WHERE chat_messages_fts MATCH ? LIMIT ?",
-                arrayOf(matchQuery, limit.toString())
-            ).use { c ->
-                while (c.moveToNext()) hits.add(c.getString(0))
+        val db = dbHelper.readableDatabase
+        val ftsBackend = dbHelper.getTableFtsBackend(db, LocalAgentDbHelper.TABLE_CHAT_MESSAGES_FTS)
+        val matchQuery = buildFtsMatchQuery(terms, ftsBackend)
+        if (matchQuery != null) {
+            runCatching {
+                db.rawQuery(
+                    "SELECT DISTINCT thread_id FROM chat_messages_fts WHERE chat_messages_fts MATCH ? LIMIT ?",
+                    arrayOf(matchQuery, limit.toString())
+                ).use { c ->
+                    while (c.moveToNext()) hits.add(c.getString(0))
+                }
             }
         }
         if (hits.isNotEmpty()) return hits
         val like = "%${query.trim().lowercase()}%"
         runCatching {
-            dbHelper.readableDatabase.rawQuery(
+            db.rawQuery(
                 "SELECT thread_id FROM thread_summaries WHERE LOWER(user_prompt) LIKE ? OR LOWER(last_preview) LIKE ? LIMIT ?",
                 arrayOf(like, like, limit.toString())
             ).use { c ->
@@ -294,6 +302,7 @@ class SqliteRagStore(private val dbHelper: LocalAgentDbHelper) : RagStore {
             }
             db.insertWithOnConflict("rag_documents", null, docCv, SQLiteDatabase.CONFLICT_REPLACE)
 
+            val hasRagFts = dbHelper.getTableFtsBackend(db, LocalAgentDbHelper.TABLE_RAG_CHUNKS_FTS) != FtsBackend.NONE
             for (ch in chunks) {
                 val cv = ContentValues().apply {
                     put("chunk_id", ch.chunkId)
@@ -305,14 +314,14 @@ class SqliteRagStore(private val dbHelper: LocalAgentDbHelper) : RagStore {
                     put("token_count", ch.tokenCount)
                 }
                 db.insertWithOnConflict("rag_chunks", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
-                try {
-                    val ftsCv = ContentValues().apply {
-                        put("chunk_id", ch.chunkId)
-                        put("content", ch.content)
+                if (hasRagFts) {
+                    runCatching {
+                        val ftsCv = ContentValues().apply {
+                            put("chunk_id", ch.chunkId)
+                            put("content", ch.content)
+                        }
+                        db.insert(LocalAgentDbHelper.TABLE_RAG_CHUNKS_FTS, null, ftsCv)
                     }
-                    db.insert("rag_chunks_fts", null, ftsCv)
-                } catch (_: Throwable) {
-                    // FTS5 optional fallback
                 }
             }
             db.setTransactionSuccessful()
@@ -356,12 +365,13 @@ class SqliteRagStore(private val dbHelper: LocalAgentDbHelper) : RagStore {
     }
 
     private fun deleteDocumentInternal(db: SQLiteDatabase, docId: String) {
-        try {
-            db.execSQL(
-                "DELETE FROM rag_chunks_fts WHERE chunk_id IN (SELECT chunk_id FROM rag_chunks WHERE doc_id = ?)",
-                arrayOf(docId)
-            )
-        } catch (_: Throwable) {
+        if (dbHelper.getTableFtsBackend(db, LocalAgentDbHelper.TABLE_RAG_CHUNKS_FTS) != FtsBackend.NONE) {
+            runCatching {
+                db.execSQL(
+                    "DELETE FROM rag_chunks_fts WHERE chunk_id IN (SELECT chunk_id FROM rag_chunks WHERE doc_id = ?)",
+                    arrayOf(docId)
+                )
+            }
         }
         db.delete("rag_chunks", "doc_id = ?", arrayOf(docId))
         db.delete("rag_documents", "doc_id = ?", arrayOf(docId))
@@ -403,37 +413,50 @@ class SqliteRagStore(private val dbHelper: LocalAgentDbHelper) : RagStore {
     override fun searchKeyword(query: String, limit: Int): List<Pair<RagChunkRecord, Double>> {
         val safeTerms = LocalEmbedder.tokenizeUnicode(query).distinct().take(12)
         if (safeTerms.isEmpty()) return emptyList()
-        val matchQuery = safeTerms.joinToString(" OR ") { "\"${it.replace("\"", "")}\"*" }
 
-        try {
-            val ftsResults = mutableListOf<Pair<RagChunkRecord, Double>>()
-            dbHelper.readableDatabase.rawQuery(
-                """
-                SELECT rc.chunk_id, rc.doc_id, rc.chunk_index, rc.content, rc.embedding_json, rc.embedding_blob, rc.token_count,
-                       bm25(rag_chunks_fts) AS rank
-                FROM rag_chunks_fts
-                JOIN rag_chunks rc ON rc.chunk_id = rag_chunks_fts.chunk_id
-                WHERE rag_chunks_fts MATCH ?
-                ORDER BY rank ASC
-                LIMIT ?
-                """.trimIndent(),
-                arrayOf(matchQuery, limit.toString())
-            ).use { c ->
-                while (c.moveToNext()) {
-                    val chunk = RagChunkRecord(
-                        chunkId = c.getString(0),
-                        docId = c.getString(1),
-                        chunkIndex = c.getInt(2),
-                        content = c.getString(3),
-                        embedding = decodeChunkEmbedding(c.getBlob(5), c.getString(4)),
-                        tokenCount = c.getInt(6)
-                    )
-                    ftsResults.add(chunk to (-c.getDouble(7) + 1.0))
+        val db = dbHelper.readableDatabase
+        val ftsBackend = dbHelper.getTableFtsBackend(db, LocalAgentDbHelper.TABLE_RAG_CHUNKS_FTS)
+        val matchQuery = buildFtsMatchQuery(safeTerms, ftsBackend)
+        if (matchQuery != null) {
+            try {
+                val ftsSql = if (ftsBackend == FtsBackend.FTS5) {
+                    """
+                    SELECT rc.chunk_id, rc.doc_id, rc.chunk_index, rc.content, rc.embedding_json, rc.embedding_blob, rc.token_count,
+                           bm25(rag_chunks_fts) AS rank
+                    FROM rag_chunks_fts
+                    JOIN rag_chunks rc ON rc.chunk_id = rag_chunks_fts.chunk_id
+                    WHERE rag_chunks_fts MATCH ?
+                    ORDER BY rank ASC
+                    LIMIT ?
+                    """.trimIndent()
+                } else {
+                    """
+                    SELECT rc.chunk_id, rc.doc_id, rc.chunk_index, rc.content, rc.embedding_json, rc.embedding_blob, rc.token_count,
+                           0.0 AS rank
+                    FROM rag_chunks_fts
+                    JOIN rag_chunks rc ON rc.chunk_id = rag_chunks_fts.chunk_id
+                    WHERE rag_chunks_fts MATCH ?
+                    LIMIT ?
+                    """.trimIndent()
                 }
+                val ftsResults = mutableListOf<Pair<RagChunkRecord, Double>>()
+                db.rawQuery(ftsSql, arrayOf(matchQuery, limit.toString())).use { c ->
+                    while (c.moveToNext()) {
+                        val chunk = RagChunkRecord(
+                            chunkId = c.getString(0),
+                            docId = c.getString(1),
+                            chunkIndex = c.getInt(2),
+                            content = c.getString(3),
+                            embedding = decodeChunkEmbedding(c.getBlob(5), c.getString(4)),
+                            tokenCount = c.getInt(6)
+                        )
+                        ftsResults.add(chunk to (-c.getDouble(7) + 1.0))
+                    }
+                }
+                if (ftsResults.isNotEmpty()) return ftsResults
+            } catch (_: Throwable) {
+                // Fall through to Kotlin scan if FTS query fails unexpectedly
             }
-            if (ftsResults.isNotEmpty()) return ftsResults
-        } catch (_: Throwable) {
-            // Fall through to Kotlin scan if FTS5 unsupported
         }
 
         val termSet = safeTerms.toSet()

@@ -10,8 +10,8 @@ env:
   MAESTRO_CLI_NO_ANALYTICS: "true"
   MAESTRO_DISABLE_UPDATE_CHECK: "true"
   MAESTRO_CLI_ANALYSIS_NOTIFICATION_DISABLED: "true"
-  # Phase 1 baseline allows known P1-01 E SQLiteLog warnings; flipped to "true" in Phase 2 (wt-sqlite-fts).
-  STRICT_SQLITE_LOG: "false"
+  # Strict zero-tolerance SQLiteLog gate enabled (P1-01 fixed via FTS backend detection & table guards).
+  STRICT_SQLITE_LOG: "true"
 
 jobs:
   maestro-e2e:
