@@ -103,6 +103,18 @@ class EvalSuite(private val tempRootDir: File? = null) {
         )
     )
 
+    suspend fun runHarnessBenchmark(
+        llmClient: LlmClient = MockLlmClient(),
+        config: LlmConfig = LlmConfig(ModelProviderType.MOCK),
+        policy: PermissionPolicy = PermissionPolicy(mode = PermissionMode.UNRESTRICTED),
+        profileLabel: String? = null
+    ): HarnessBenchmarkReport = HarnessBenchmarkRunner(tempRootDir).run(
+        llmClient = llmClient,
+        config = config,
+        basePolicy = policy,
+        profileLabel = profileLabel
+    )
+
     suspend fun runFullSuite(judgeClient: LlmClient = MockLlmClient()): EvalReport {
         val golden = runGoldenDataset(judgeClient)
         val calibration = verifyJudgeCalibration(judgeClient)

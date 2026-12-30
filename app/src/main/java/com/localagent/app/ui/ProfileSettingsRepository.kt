@@ -491,7 +491,8 @@ class ProfileSettingsRepository(
         isPlanningTurn: Boolean = false,
         isSubagent: Boolean = false,
         modelHint: String? = null,
-        baseConfig: LlmConfig
+        baseConfig: LlmConfig,
+        isCritic: Boolean = false
     ): LlmConfig? {
         val targets = listSelectableModelTargets(activeConfig = baseConfig)
         if (targets.isEmpty()) return null
@@ -504,6 +505,11 @@ class ProfileSettingsRepository(
                     targets.firstOrNull { it.targetId == routing.planningTargetId }?.let {
                         return resolveConfigForTarget(it, baseConfig)
                     }
+                }
+                "critic", "checker", "review" -> {
+                    val chosen = targets.firstOrNull { it.targetId == routing.criticTargetId }
+                        ?: targets.firstOrNull { it.targetId == routing.planningTargetId }
+                    if (chosen != null) return resolveConfigForTarget(chosen, baseConfig)
                 }
                 "fast", "act" -> {
                     val chosen = targets.firstOrNull { it.targetId == routing.subagentTargetId }
@@ -522,6 +528,7 @@ class ProfileSettingsRepository(
         }
 
         val desiredTargetId = when {
+            isCritic -> routing.criticTargetId.ifBlank { routing.planningTargetId }
             isSubagent -> routing.subagentTargetId.ifBlank { routing.executionTargetId }
             isPlanningTurn -> routing.planningTargetId
             else -> routing.executionTargetId

@@ -4,6 +4,7 @@ import com.localagent.app.core.guardrails.GuardrailsEngine
 import com.localagent.app.core.guardrails.HookEngine
 import com.localagent.app.core.guardrails.HookValidationIssue
 import com.localagent.app.core.llm.TokenBudgetManager
+import com.localagent.app.core.llm.ToolOutputDistiller
 import com.localagent.app.core.llm.ToolSchemaParser
 import com.localagent.app.core.model.*
 import com.localagent.app.core.tools.LoadedSkillScope
@@ -25,6 +26,7 @@ data class ExecutedToolOutcome(
     val askedQuestion: PendingUserQuestion?,
     val loadedSkill: LoadedSkillScope? = null,
     val updatedFocus: String? = null,
+    val unlockedTools: Set<String> = emptySet(),
     val result: ToolCallResult,
     val injectionWarning: String?,
     val postValidationIssues: List<HookValidationIssue>,
@@ -57,6 +59,7 @@ class ToolExecutionBatcher(
         var askedQuestion: PendingUserQuestion? = null
         var loadedSkill: LoadedSkillScope? = null
         var updatedFocus: String? = null
+        var unlockedTools: Set<String> = emptySet()
         var diagnosticHint: String? = null
 
         val result = if (tool == null) {
@@ -72,12 +75,14 @@ class ToolExecutionBatcher(
             askedQuestion = res.askedQuestion
             loadedSkill = res.loadedSkill
             updatedFocus = res.updatedFocus
+            unlockedTools = res.unlockedTools
             diagnosticHint = res.diagnosticHint
             val redactedOut = hookEngine?.redactToolOutput(call.name, res.output) ?: res.output
             rawUnframed = redactedOut
 
             val truncatedOut = if (res.success) {
-                TokenBudgetManager.truncateToolOutputWithSpill(
+                ToolOutputDistiller.distillWithSpill(
+                    toolName = call.name,
                     output = redactedOut,
                     toolCallId = call.id,
                     maxChars = maxToolChars,
@@ -157,6 +162,7 @@ class ToolExecutionBatcher(
             askedQuestion = askedQuestion,
             loadedSkill = loadedSkill,
             updatedFocus = updatedFocus,
+            unlockedTools = unlockedTools,
             result = result,
             injectionWarning = injectionWarning,
             postValidationIssues = postValidationIssues,

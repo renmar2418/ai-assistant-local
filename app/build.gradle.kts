@@ -9,8 +9,8 @@ android {
     compileSdk = 36
     ndkVersion = "28.2.13676358"
 
-    val propVersionName = (project.findProperty("versionName") as String?)?.takeIf { it.isNotBlank() } ?: "1.4.15"
-    val propVersionCode = (project.findProperty("versionCode") as String?)?.toIntOrNull() ?: 10415
+    val propVersionName = (project.findProperty("versionName") as String?)?.takeIf { it.isNotBlank() } ?: "1.4.16"
+    val propVersionCode = (project.findProperty("versionCode") as String?)?.toIntOrNull() ?: 10416
     val propAbiFilters = (project.findProperty("abiFilters") as String?)
         ?.split(",")
         ?.map { it.trim() }

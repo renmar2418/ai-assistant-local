@@ -298,16 +298,14 @@ object HarnessDoctor {
         val totalPromptPool = (inTokens + cachedRead).coerceAtLeast(1)
         val hitPct = if (cachedRead > 0) (cachedRead.toDouble() * 100.0 / totalPromptPool.toDouble()).coerceIn(0.0, 100.0) else 0.0
 
-        val (inPerMillion, outPerMillion) = estimateRatesPerMillionUsd(config.modelName)
-        val uncachedInput = (inTokens - cachedRead - cacheWrite).coerceAtLeast(0)
-        val costUsd = if (isFree) {
-            0.0
-        } else {
-            (uncachedInput / 1_000_000.0) * inPerMillion +
-                (cacheWrite / 1_000_000.0) * (inPerMillion * 1.25) +
-                (cachedRead / 1_000_000.0) * (inPerMillion * 0.10) +
-                (outTokens / 1_000_000.0) * outPerMillion
-        }
+        val (inPerMillion, _) = estimateRatesPerMillionUsd(config.modelName)
+        val costUsd = estimateTurnCostUsd(
+            config = config,
+            promptTokens = inTokens,
+            completionTokens = outTokens,
+            cachedReadTokens = cachedRead,
+            cacheWriteTokens = cacheWrite
+        )
         val savingsUsd = if (isFree || cachedRead <= 0) {
             0.0
         } else {
@@ -329,7 +327,33 @@ object HarnessDoctor {
         )
     }
 
-    private fun estimateRatesPerMillionUsd(modelName: String): Pair<Double, Double> {
+    /**
+     * Shared live per-turn USD cost estimator used by both `/cost` and the `maxRunCostUsd`
+     * budget guardrail inside `AgentGraphEngine`. Returns `0.0` for local GGUF, Mock, and
+     * free-tier cloud models (`:free` / `openrouter/free`).
+     */
+    fun estimateTurnCostUsd(
+        config: LlmConfig,
+        promptTokens: Int,
+        completionTokens: Int,
+        cachedReadTokens: Int = 0,
+        cacheWriteTokens: Int = 0
+    ): Double {
+        if (config.providerType != ModelProviderType.OPENAI_COMPATIBLE) return 0.0
+        if (config.modelName.contains(":free", ignoreCase = true) ||
+            config.modelName.equals("openrouter/free", ignoreCase = true)
+        ) {
+            return 0.0
+        }
+        val (inPerMillion, outPerMillion) = estimateRatesPerMillionUsd(config.modelName)
+        val uncachedInput = (promptTokens - cachedReadTokens - cacheWriteTokens).coerceAtLeast(0)
+        return (uncachedInput / 1_000_000.0) * inPerMillion +
+            (cacheWriteTokens.coerceAtLeast(0) / 1_000_000.0) * (inPerMillion * 1.25) +
+            (cachedReadTokens.coerceAtLeast(0) / 1_000_000.0) * (inPerMillion * 0.10) +
+            (completionTokens.coerceAtLeast(0) / 1_000_000.0) * outPerMillion
+    }
+
+    fun estimateRatesPerMillionUsd(modelName: String): Pair<Double, Double> {
         val m = modelName.lowercase()
         return when {
             m.contains("opus") -> 15.0 to 75.0

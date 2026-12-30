@@ -35,6 +35,7 @@ fun createHarnessMetaTools(
     worktreeEngineBuilder: ((File) -> AgentGraphEngine)? = null,
     onWorktreeRecorded: (String, SubagentWorktreeRecord) -> Unit = { _, _ -> },
     onScheduleCreated: () -> Unit = {},
+    toolRegistryProvider: (() -> ToolRegistry)? = null,
     graphEngineProvider: () -> AgentGraphEngine
 ): List<AgentTool> {
     val json = Json { ignoreUnknownKeys = true }
@@ -739,6 +740,68 @@ fun createHarnessMetaTools(
                 return ToolResult(
                     success = true,
                     output = "Removed ${removed.size} memory entry(ies):\n" + removed.joinToString("\n")
+                )
+            }
+        },
+
+        object : AgentTool {
+            override val definition = ToolDefinition(
+                name = "tool_search",
+                description = "Search deferred tools (GitHub, Browser, MCP, Android, RAG, Shizuku, etc.) by keyword or capability and unlock their full schemas for the next step.",
+                category = ToolCategory.HARNESS,
+                riskLevel = ToolRiskLevel.READ_ONLY,
+                parametersSchemaJson = """{"type":"object","properties":{"query":{"type":"string","description":"Capability or tool name keywords, e.g. 'github pull request' or 'mcp note'"},"limit":{"type":"integer","description":"Max tools to unlock (1-10, default 6)"}},"required":["query"]}"""
+            )
+
+            override suspend fun execute(argumentsJson: String, context: ToolExecutionContext): ToolResult {
+                val obj = runCatching { json.parseToJsonElement(argumentsJson).jsonObject }.getOrNull()
+                    ?: return ToolResult(false, "", "Invalid JSON arguments for tool_search")
+                val query = obj["query"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                if (query.isBlank()) return ToolResult(false, "", "Missing required 'query'")
+                val limit = obj["limit"]?.jsonPrimitive?.intOrNull?.coerceIn(1, 10) ?: 6
+
+                val registry = toolRegistryProvider?.invoke()
+                    ?: return ToolResult(true, "Tool registry lookup is unavailable in this sandbox; use currently attached tools.")
+
+                val enabled = registry.listDefinitions(context.policy)
+                    .filterNot { it.name == "tool_search" }
+                    .filter { def ->
+                        !context.policy.toolAllowlistEnforced || def.name in context.policy.allowedToolNames
+                    }
+
+                val qLower = query.lowercase()
+                val qTokens = qLower.split(Regex("[^a-z0-9_]+")).filter { it.length >= 2 }
+                val qVec = LocalEmbedder.embed(query)
+
+                val scored = enabled.map { def ->
+                    val haystack = "${def.name} ${def.name.replace('_', ' ')} ${def.category.label} ${def.description}".lowercase()
+                    var score = 0.0
+                    if (haystack.contains(qLower)) score += 1.0
+                    qTokens.forEach { tok -> if (haystack.contains(tok)) score += 0.35 }
+                    score += LocalEmbedder.cosineSimilarity(qVec, LocalEmbedder.embed(haystack))
+                    def to score
+                }
+                    .filter { it.second >= 0.20 }
+                    .sortedByDescending { it.second }
+                    .take(limit)
+
+                if (scored.isEmpty()) {
+                    return ToolResult(true, "No enabled tools matched '$query'.")
+                }
+
+                val unlocked = scored.map { it.first.name }.toSet()
+                val out = buildString {
+                    appendLine("Unlocked ${scored.size} tool(s) for immediate use in subsequent turns:")
+                    scored.forEach { (def, _) ->
+                        appendLine("- `${def.name}` [${def.category.label} / ${def.riskLevel.name}]: ${def.description}")
+                        appendLine("  Schema: ${def.parametersSchemaJson}")
+                    }
+                }.trimEnd()
+
+                return ToolResult(
+                    success = true,
+                    output = out,
+                    unlockedTools = unlocked
                 )
             }
         }

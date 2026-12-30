@@ -317,6 +317,41 @@ fun AntigravityModelRosterSheet(
                                         targets = state.selectableModels,
                                         onSelect = { tid -> vm.updateRoleRouting { it.copy(subagentTargetId = tid) } }
                                     )
+                                    RoleBindingRow(
+                                        roleLabel = "Critic / Checker",
+                                        selectedTargetId = state.roleRouting.criticTargetId,
+                                        targets = state.selectableModels,
+                                        onSelect = { tid -> vm.updateRoleRouting { it.copy(criticTargetId = tid) } }
+                                    )
+                                    HorizontalDivider(color = ext.hairline, thickness = StudioBorders.hairline)
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                "Read-Only Diff Critic",
+                                                fontSize = 11.5.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = cs.onSurface
+                                            )
+                                            Text(
+                                                if (state.policy.criticGateEnabled) {
+                                                    "Reviews edited diffs in an isolated pass before finalizing"
+                                                } else if (state.roleRouting.orchestratorEnabled) {
+                                                    "Recommended with Orchestrator — reviews edited diffs without breaking Actor cache"
+                                                } else {
+                                                    "Opt-in checker for modified workspace files (cloud-first)"
+                                                },
+                                                fontSize = 10.sp,
+                                                color = if (state.roleRouting.orchestratorEnabled && !state.policy.criticGateEnabled) cs.primary else cs.onSurfaceVariant
+                                            )
+                                        }
+                                        Switch(
+                                            checked = state.policy.criticGateEnabled,
+                                            onCheckedChange = { on -> vm.updatePolicy { it.copy(criticGateEnabled = on) } }
+                                        )
+                                    }
                                 }
                             }
                         }

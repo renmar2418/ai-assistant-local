@@ -236,8 +236,9 @@ class AppContainer(val context: Context) {
         isPlanningTurn: Boolean = false,
         isSubagent: Boolean = false,
         modelHint: String? = null,
-        baseConfig: LlmConfig = currentLlmConfig
-    ): LlmConfig? = profileSettings.resolveRoleConfig(isPlanningTurn, isSubagent, modelHint, baseConfig)
+        baseConfig: LlmConfig = currentLlmConfig,
+        isCritic: Boolean = false
+    ): LlmConfig? = profileSettings.resolveRoleConfig(isPlanningTurn, isSubagent, modelHint, baseConfig, isCritic)
 
     fun buildFailoverCandidates(activeConfig: LlmConfig): List<FailoverCandidate> =
         profileSettings.buildFailoverCandidates(activeConfig)
@@ -368,7 +369,14 @@ class AppContainer(val context: Context) {
         secretHydrator = ::hydrateLlmConfigSecrets,
         activePersonaPromptProvider = { personaEngine.findById(getActivePersonaId()).instructions },
         activeOutputStylePromptProvider = { outputStyleEngine.findById(loadStudioUxPreferences().activeOutputStyleId).systemDirective },
-        workspaceTrustedProvider = { activeProjectTrustProvider() }
+        workspaceTrustedProvider = { activeProjectTrustProvider() },
+        roleConfigResolver = { isPlan, isSub, hint, base ->
+            resolveRoleConfig(isPlanningTurn = isPlan, isSubagent = isSub, modelHint = hint, baseConfig = base)
+        },
+        orchestratorEnabledProvider = { loadRoleRoutingConfig().orchestratorEnabled },
+        criticConfigProvider = { base ->
+            resolveRoleConfig(isCritic = true, baseConfig = base) ?: base
+        }
     )
 
     fun buildIsolatedWorktreeEngine(isolatedDir: File): AgentGraphEngine {
@@ -474,7 +482,8 @@ class AppContainer(val context: Context) {
                     graphEngine.recordThreadWorktree(tid, wt)
                     onWorktreeChanged?.invoke(tid, wt)
                 },
-                onScheduleCreated = { onScheduleChanged?.invoke() }
+                onScheduleCreated = { onScheduleChanged?.invoke() },
+                toolRegistryProvider = { toolRegistry }
             )
         )
         toolRegistry.register(createDynamicWorkflowTool(dynamicWorkflowEngine))

@@ -377,6 +377,127 @@ fun SettingsScreen(
                             onCheckedChange = { on -> vm.updatePolicy { it.copy(dualLlmGuardEnabled = on) } }
                         )
                     }
+
+                    HorizontalDivider(color = ext.hairline, thickness = StudioBorders.hairline)
+
+                    Text("Harness Intelligence & Efficiency", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = cs.onSurface)
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Read-Only Diff Critic Gate", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = cs.onSurface)
+                            Text(
+                                "Reviews modified workspace diffs in an isolated pass before finalizing (preserves Actor prompt cache).",
+                                fontSize = 11.sp,
+                                color = cs.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = state.policy.criticGateEnabled,
+                            onCheckedChange = { on -> vm.updatePolicy { it.copy(criticGateEnabled = on) } }
+                        )
+                    }
+
+                    if (state.policy.criticGateEnabled) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(start = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Allow Critic on Local GGUF", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = cs.onSurface)
+                                Text(
+                                    "Runs a second read-only pass on the loaded local model (slower on mobile CPUs).",
+                                    fontSize = 10.5.sp,
+                                    color = cs.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = state.policy.criticAllowLocalGguf,
+                                onCheckedChange = { on -> vm.updatePolicy { it.copy(criticAllowLocalGguf = on) } }
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Adaptive Per-Turn Effort & Cascade", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = cs.onSurface)
+                            Text(
+                                "Uses Low effort on routine reads and escalates effort (or Planner model) on recovery and edits.",
+                                fontSize = 11.sp,
+                                color = cs.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = state.policy.adaptiveEffortRoutingEnabled,
+                            onCheckedChange = { on -> vm.updatePolicy { it.copy(adaptiveEffortRoutingEnabled = on) } }
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Sticky Auto-Compaction (75%)", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = cs.onSurface)
+                            Text(
+                                "Persists a compacted checkpoint once when context fills up, keeping prompt caches warm.",
+                                fontSize = 11.sp,
+                                color = cs.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = state.policy.autoCompactEnabled,
+                            onCheckedChange = { on -> vm.updatePolicy { it.copy(autoCompactEnabled = on) } }
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Progressive Tool Search (Save Tokens)", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = cs.onSurface)
+                            Text(
+                                "Pins core tools statically and unlocks niche MCP, GitHub, and Browser schemas on demand.",
+                                fontSize = 11.sp,
+                                color = cs.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = state.policy.progressiveCloudTools,
+                            onCheckedChange = { on -> vm.updatePolicy { it.copy(progressiveCloudTools = on) } }
+                        )
+                    }
+
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("Per-Run Cloud USD Budget Cap", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = cs.onSurface)
+                        Text(
+                            "Gracefully winds down a cloud run before exceeding this estimated USD ceiling (free & local models unaffected).",
+                            fontSize = 11.sp,
+                            color = cs.onSurfaceVariant
+                        )
+                        val capPresets = listOf(0.0 to "Off", 0.25 to "\$0.25", 0.50 to "\$0.50", 1.00 to "\$1.00", 2.50 to "\$2.50")
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            capPresets.forEach { (capUsd, label) ->
+                                val selected = kotlin.math.abs(state.policy.maxRunCostUsd - capUsd) < 0.001
+                                FilterChip(
+                                    selected = selected,
+                                    onClick = { vm.updatePolicy { it.copy(maxRunCostUsd = capUsd) } },
+                                    label = { Text(label, fontSize = 11.5.sp) }
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1431,6 +1552,55 @@ fun SettingsScreen(
                                         fontSize = 10.5.sp,
                                         fontFamily = FontFamily.Monospace,
                                         color = if (c.passed) ext.success else ext.danger
+                                    )
+                                }
+                            }
+
+                            HorizontalDivider(color = ext.hairline, thickness = StudioBorders.hairline)
+
+                            // Fixed-Model Harness Isolation Benchmark (harness-hub methodology)
+                            StudioSectionHeader(title = "Fixed-Model Harness Benchmark")
+                            Text(
+                                "Measures Pass Rate, Total Tokens, Prompt-Cache Hit %, and USD / Solved Task across 8 isolated workspace tasks.",
+                                fontSize = 11.5.sp,
+                                color = cs.onSurfaceVariant
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                OutlinedButton(
+                                    onClick = { vm.runHarnessBenchmark(useActiveModel = false) },
+                                    enabled = !state.benchmarkRunning,
+                                    shape = RoundedCornerShape(StudioRadii.md),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text(if (state.benchmarkRunning) "Running..." else "Run Offline", fontSize = 12.sp)
+                                }
+                                Button(
+                                    onClick = { vm.runHarnessBenchmark(useActiveModel = true) },
+                                    enabled = !state.benchmarkRunning,
+                                    shape = RoundedCornerShape(StudioRadii.md),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text(if (state.benchmarkRunning) "Running..." else "Run Active Model", fontSize = 12.sp)
+                                }
+                            }
+                            state.benchmarkReport?.let { bench ->
+                                Text(
+                                    "Profile: ${bench.harnessProfileLabel} · Pass: ${(bench.passRate * 100).toInt()}% (${bench.passedCount}/${bench.totalCount}) · " +
+                                        "${bench.totalTokens} tok (Cache ${String.format(java.util.Locale.US, "%.1f", bench.cacheHitPercent)}%) · " +
+                                        "\$${String.format(java.util.Locale.US, "%.4f", bench.costPerSolvedTaskUsd)}/solved",
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = cs.onSurface
+                                )
+                                bench.results.forEach { r ->
+                                    Text(
+                                        "${if (r.passed) "✓" else "✗"} ${r.taskId}: ${r.steps} step · ${r.totalTokens} tok · ${r.detail}",
+                                        fontSize = 10.5.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = if (r.passed) ext.success else ext.danger
                                     )
                                 }
                             }

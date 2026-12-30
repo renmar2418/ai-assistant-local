@@ -4,6 +4,27 @@ All notable changes to **AI Assistant Local** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and uses [Semantic Versioning](https://semver.org/).
 
+## [1.4.16] - 2026-12-30
+
+**Full Benchmark Parity Harness Pack** — adopts the core architectural innovations from late-2026 top coding harnesses (CodeAF, GitHub Copilot Fusion, Perplexity CLI Actor-Critic, Claude Code dynamic tool search & sticky compaction, and Codex log distillation):
+
+### Added
+- **Prefix-Preserving Read-Only Critic / Checker Gate (`CriticReviewGate.kt`, `AgentGraphEngine.kt`, `CloudProviderCatalog.kt`, `ProfileSettingsRepository.kt`, `ModelRosterSheet.kt`, `SettingsScreen.kt`):**
+  - Opt-in (`criticGateEnabled`, cloud-first with optional `criticAllowLocalGguf`), diff-triggered review before `COMPLETED` whenever workspace files are modified in the current turn.
+  - Runs an isolated read-only JSON review over user goal, unified diffs, and latest execution output so the Actor's KV/prompt cache prefix remains warm; adds `Critic / Checker` (`criticTargetId`) to Orchestrator & Role Routing, accumulates Critic tokens/USD, and fails open on transport/parse errors.
+- **Per-Turn Effort & Cascade Router (`TurnComplexityRouter.kt`, `AgentGraphEngine.kt`):**
+  - Dynamically dials `ThinkingEffort` down (`LOW`) on mechanical read-only discovery steps and escalates effort (`HIGH`/`EXTRA`) — plus cascades to the configured Planner model when Orchestrator is enabled — on `REFLECT` failure recovery, pre-completion verification bounces, Critic bounces, and high-stakes refactors while never swapping `LOCAL_GGUF` weights mid-turn.
+- **Sticky Mid-Run Auto-Compaction (`/autocompact`, `AgentGraphEngine.kt`):**
+  - Automatically compacts and persists checkpoints once when conversation history crosses 75% of `contextLength` (`autoCompactEnabled`), firing `PreCompact` hooks and keeping subsequent prompt caches warm.
+- **Deferred `tool_search` & Progressive Cloud Tool Loading (`HarnessMetaTools.kt`, `ContextEngineer.kt`, `HarnessPromptBuilder.kt`, `ToolSystem.kt`, `ToolExecutionBatcher.kt`):**
+  - Added read-only `tool_search(query, limit)` meta-tool unlocking deferred MCP/GitHub/Browser/Android schemas into `AgentGraphState.unlockedDeferredTools`, while `progressiveCloudTools` pins a sorted static core toolset + compact 1-line deferred catalog summary.
+- **Codex-Style Log-Aware Tool Output Distillation (`ToolOutputDistiller.kt`, `ToolExecutionBatcher.kt`):**
+  - Prioritizes error/failure diagnostic hunks (±2 lines), stack traces, and test/build summary lines for long `terminal_exec`/`code_exec`/`shizuku_exec` outputs while spilling full raw logs to `.harness/scratch/`.
+- **Live Per-Run USD Budget Cap (`HarnessDoctor.kt`, `PermissionModels.kt`, `AgentGraphEngine.kt`, `SettingsScreen.kt`):**
+  - Shared `HarnessDoctor.estimateTurnCostUsd(...)` tracks live `runCostUsd` across Actor and Critic turns (zero-cost for local GGUF, Mock, and `:free` cloud tiers) and triggers `gracefulBudgetWindDown` before exceeding `maxRunCostUsd` (`Off`, `\$0.25`, `\$0.50`, `\$1.00`, `\$2.50` presets).
+- **Fixed-Model Harness Isolation Benchmark Runner (`HarnessBenchmarkRunner.kt`, `EvalSuite.kt`, `MainViewModel.kt`, `SettingsScreen.kt`):**
+  - Runs 8 isolated workspace tasks on a fixed model (Offline Mock or Active Model) reporting Pass Rate, Total Tokens, Prompt-Cache Hit %, and USD per Solved Task.
+
 ## [1.4.15] - 2026-12-30
 
 Production stabilization release (**Hard Feature Freeze**): resolves **all 6 P1 and 9 P2 bugs** from the `v1.4.14` Android 15 QA audit and adds a permanent automated Android Emulator + Maestro UI E2E harness. (Rolls up unpublished `v1.4.12`–`v1.4.14` since public release `v1.4.11`.)

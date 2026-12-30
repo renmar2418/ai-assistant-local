@@ -64,7 +64,10 @@ class AgentGraphEngine(
     private val secretHydrator: (LlmConfig) -> LlmConfig = { it },
     private val activePersonaPromptProvider: () -> String = { "" },
     private val activeOutputStylePromptProvider: () -> String = { "" },
-    private val workspaceTrustedProvider: () -> Boolean = { true }
+    private val workspaceTrustedProvider: () -> Boolean = { true },
+    private val roleConfigResolver: ((isPlanningTurn: Boolean, isSubagent: Boolean, modelHint: String?, baseConfig: LlmConfig) -> LlmConfig?)? = null,
+    private val orchestratorEnabledProvider: () -> Boolean = { false },
+    private val criticConfigProvider: ((baseConfig: LlmConfig) -> LlmConfig?)? = null
 ) {
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private val snapshotManager = SnapshotRewindManager(workspaceDir, fileAccessManager, json)
@@ -596,6 +599,7 @@ class AgentGraphEngine(
         val isCompactTier = HarnessPromptBuilder.isCompactLocalTier(llmConfig)
         var lastCheckpointId: String? = checkpointStore.getLatestCheckpoint(state.threadId)?.checkpointId
         var pendingReflectionHint: String? = null
+        var lastTurnWasReflectionOrBounce = false
 
         while (state.status == GraphRunStatus.RUNNING) {
             val effectiveMaxRunTokens = when {
@@ -604,19 +608,23 @@ class AgentGraphEngine(
                 else -> 0
             }
             val tokenLimitHit = effectiveMaxRunTokens > 0 && state.runTokensUsed >= effectiveMaxRunTokens
+            val costLimitHit = state.policy.maxRunCostUsd > 0.0 && state.runCostUsd >= state.policy.maxRunCostUsd
 
-            // Hard recursion & step limit protection (with optional graceful wind-down synthesis for productive runs)
-            val hardLimitHit = state.recursionCount >= state.policy.recursionLimit || state.stepCount >= state.policy.maxSteps || tokenLimitHit
+            // Hard recursion, step, token & live USD cost limit protection (with optional graceful wind-down synthesis)
+            val hardLimitHit = state.recursionCount >= state.policy.recursionLimit ||
+                state.stepCount >= state.policy.maxSteps ||
+                tokenLimitHit ||
+                costLimitHit
             if (hardLimitHit) {
                 val canGracefulWindDown = state.policy.gracefulBudgetWindDown &&
                     !state.budgetWindDownTriggered &&
                     state.stepCount >= 1 &&
                     state.consecutiveFailures == 0
                 if (!canGracefulWindDown) {
-                    val reason = if (tokenLimitHit) {
-                        "Stopped: per-run token budget ceiling reached (${state.runTokensUsed}/$effectiveMaxRunTokens tokens)."
-                    } else {
-                        "Stopped: recursion/step limit reached (${state.recursionCount}/${state.policy.recursionLimit})."
+                    val reason = when {
+                        costLimitHit -> "Stopped: per-run USD cost cap reached (\$${String.format(java.util.Locale.US, "%.4f", state.runCostUsd)} / \$${String.format(java.util.Locale.US, "%.2f", state.policy.maxRunCostUsd)})."
+                        tokenLimitHit -> "Stopped: per-run token budget ceiling reached (${state.runTokensUsed}/$effectiveMaxRunTokens tokens)."
+                        else -> "Stopped: recursion/step limit reached (${state.recursionCount}/${state.policy.recursionLimit})."
                     }
                     state = state.copy(
                         status = GraphRunStatus.RECURSION_LIMIT_REACHED,
@@ -629,10 +637,21 @@ class AgentGraphEngine(
                     return@flow
                 }
                 // Trigger 1 final tool-free synthesis turn so accumulated progress isn't lost!
+                val costNote = if (costLimitHit) {
+                    ", \$${String.format(java.util.Locale.US, "%.4f", state.runCostUsd)}/\$${String.format(java.util.Locale.US, "%.2f", state.policy.maxRunCostUsd)}"
+                } else ""
+                if (costLimitHit) {
+                    emit(
+                        GraphStreamEvent.HarnessTelemetryNotice(
+                            "COST_CAP",
+                            "Run USD budget cap reached (\$${String.format(java.util.Locale.US, "%.4f", state.runCostUsd)} / \$${String.format(java.util.Locale.US, "%.2f", state.policy.maxRunCostUsd)}) — winding down cleanly."
+                        )
+                    )
+                }
                 val windDownMsg = ChatMessage(
                     id = "winddown-${UUID.randomUUID().toString().take(8)}",
                     role = ChatRole.SYSTEM,
-                    content = "[Harness Budget Wind-Down] Step or token budget reached (${state.stepCount}/${state.policy.maxSteps} steps, ${state.runTokensUsed} tokens). Do NOT call any more tools. Provide a concise final summary of everything completed, verified findings, and any remaining TODOs."
+                    content = "[Harness Budget Wind-Down] Step, token, or USD budget reached (${state.stepCount}/${state.policy.maxSteps} steps, ${state.runTokensUsed} tokens$costNote). Do NOT call any more tools. Provide a concise final summary of everything completed, verified findings, and any remaining TODOs."
                 )
                 state = state.copy(
                     messages = state.messages + windDownMsg,
@@ -663,6 +682,42 @@ class AgentGraphEngine(
                 }
 
                 GraphNodeName.AGENT -> {
+                    // Sticky Mid-Run Auto-Compaction (Claude Code /autocompact):
+                    // Compact and persist checkpoint once when history approaches context ceiling so
+                    // subsequent turns enjoy a stable cached prefix instead of re-compacting ephemerally every request.
+                    if (state.policy.autoCompactEnabled && !state.budgetWindDownTriggered && state.messages.size >= 8) {
+                        val effectiveCtx = llmConfig.contextLength.coerceAtLeast(1024)
+                        val thresholdTokens = (effectiveCtx * state.policy.autoCompactThresholdRatio.coerceIn(0.50f, 0.95f)).toInt()
+                        val estHistoryTokens = TokenBudgetManager.estimateTokens(state.messages)
+                        if (estHistoryTokens >= thresholdTokens) {
+                            val targetTokens = (effectiveCtx * 0.50).toInt().coerceAtLeast(400)
+                            val preCompactNote = hookEngine?.evaluatePreCompact(workspaceTrustedProvider()).orEmpty()
+                            val compacted = TokenBudgetManager.compactMessages(state.messages, targetTokens)
+                            if (compacted.size < state.messages.size) {
+                                val withHookNote = if (preCompactNote.isNotBlank()) {
+                                    compacted + ChatMessage(
+                                        id = "hook-precompact-${UUID.randomUUID().toString().take(8)}",
+                                        role = ChatRole.SYSTEM,
+                                        content = "[PreCompact Hook Context]: $preCompactNote"
+                                    )
+                                } else compacted
+                                val prevCount = state.messages.size
+                                state = state.copy(
+                                    messages = withHookNote,
+                                    autoCompactionsCount = state.autoCompactionsCount + 1,
+                                    updatedAtMs = System.currentTimeMillis()
+                                )
+                                lastCheckpointId = saveCheckpoint(state, lastCheckpointId)
+                                val notice = "Auto-compacted $prevCount → ${withHookNote.size} messages (~$estHistoryTokens tok) to keep prompt cache warm."
+                                emit(GraphStreamEvent.HarnessTelemetryNotice("AUTO_COMPACT", notice))
+                                recordAndEmitSpan(
+                                    state, "auto_compact", GraphNodeName.AGENT, spanStart, "OK",
+                                    mapOf("before_msgs" to prevCount.toString(), "after_msgs" to withHookNote.size.toString(), "est_tokens" to estHistoryTokens.toString())
+                                )?.let { emit(GraphStreamEvent.SpanRecorded(it)) }
+                            }
+                        }
+                    }
+
                     val allEnabledTools = allowedToolsFor(state.policy, specialistRole, state.subagentDepth)
                     val selectedTools = if (state.budgetWindDownTriggered) {
                         emptyList()
@@ -673,34 +728,64 @@ class AgentGraphEngine(
                             enabledTools = allEnabledTools,
                             policy = state.policy,
                             specialistRole = specialistRole,
-                            isCompactTier = isCompactTier
+                            isCompactTier = isCompactTier,
+                            unlockedDeferredTools = state.unlockedDeferredTools
                         )
                     }
+                    val deferredToolSummary = if (!isCompactTier && state.policy.progressiveCloudTools && !state.budgetWindDownTriggered) {
+                        ContextEngineer.buildDeferredToolSummary(allEnabledTools, selectedTools)
+                    } else ""
                     val ragPack = ContextEngineer.buildRagContextBlock(state.userPrompt, ragEngine, state.policy)
                     val dedupHistory = sanitizeToolMessageHistory(
                         ContextEngineer.maskStaleToolObservations(
                             ContextEngineer.deduplicateHistory(state.messages)
                         )
                     )
+                    val routedTurn = TurnComplexityRouter.route(
+                        state = state,
+                        baseConfig = llmConfig,
+                        wasReflectionOrBounce = lastTurnWasReflectionOrBounce,
+                        orchestratorEnabled = orchestratorEnabledProvider(),
+                        plannerConfigProvider = {
+                            roleConfigResolver?.invoke(true, false, "plan", llmConfig)?.let { cfg ->
+                                if (cfg.apiKey.isBlank()) secretHydrator(cfg) else cfg
+                            }
+                        }
+                    )
+                    lastTurnWasReflectionOrBounce = false
+                    val turnConfig = routedTurn.config
+                    val turnClient = if (routedTurn.cascadedToPlanner) {
+                        emit(
+                            GraphStreamEvent.HarnessTelemetryNotice(
+                                "CASCADE",
+                                "Cascaded high-stakes turn to ${CloudProviderCatalog.formatFriendlyModelName(turnConfig.modelName)} (${routedTurn.reason})."
+                            )
+                        )
+                        llmClientForConfigProvider?.invoke(turnConfig) ?: llmClient
+                    } else {
+                        llmClient
+                    }
+
                     val systemPrompt = HarnessPromptBuilder.buildSystemPrompt(
                         state = state,
-                        config = llmConfig,
+                        config = turnConfig,
                         specialistRole = specialistRole,
                         workspaceDir = workspaceDir,
                         ragBlock = ragPack.block,
                         personaPrompt = if (specialistRole == null) activePersonaPromptProvider() else "",
-                        outputStylePrompt = if (specialistRole == null) activeOutputStylePromptProvider() else ""
+                        outputStylePrompt = if (specialistRole == null) activeOutputStylePromptProvider() else "",
+                        deferredToolSummary = deferredToolSummary
                     )
                     val reqMessages = listOf(ChatMessage("sys-agent", ChatRole.SYSTEM, systemPrompt)) + dedupHistory
-                    val effectiveMaxTokens = if (llmConfig.providerType == ModelProviderType.OPENAI_COMPATIBLE) {
-                        llmConfig.maxTokens.coerceAtLeast(512)
+                    val effectiveMaxTokens = if (turnConfig.providerType == ModelProviderType.OPENAI_COMPATIBLE) {
+                        turnConfig.maxTokens.coerceAtLeast(512)
                     } else {
-                        minOf(llmConfig.maxTokens, state.policy.tokenBudget / 2)
+                        minOf(turnConfig.maxTokens, state.policy.tokenBudget / 2)
                     }
                     val req = LlmRequest(
                         messages = reqMessages,
                         tools = selectedTools,
-                        config = llmConfig.copy(
+                        config = turnConfig.copy(
                             maxTokens = effectiveMaxTokens,
                             promptCacheEnabled = state.policy.promptCacheEnabled
                         )
@@ -709,7 +794,7 @@ class AgentGraphEngine(
                         var finalResp: com.localagent.app.core.llm.LlmResponse? = null
                         val streamedBuffer = StringBuilder()
                         val thinkingBuffer = StringBuilder()
-                        llmClient.streamGenerate(req).collect { chunk ->
+                        turnClient.streamGenerate(req).collect { chunk ->
                             if (chunk.thinkingDelta.isNotEmpty()) {
                                 thinkingBuffer.append(chunk.thinkingDelta)
                                 emit(GraphStreamEvent.ThinkingDelta(chunk.thinkingDelta))
@@ -752,12 +837,21 @@ class AgentGraphEngine(
                         if (resp.cachedTokens > 0) add("cache ${resp.cachedTokens}t")
                     }.joinToString(" · ")
 
-                    val resolvedRuntime = resp.runtimeInfo ?: ModelRuntimeInfo.fromConfig(llmConfig)
+                    val resolvedRuntime = resp.runtimeInfo ?: ModelRuntimeInfo.fromConfig(turnConfig)
                     val resolvedModelLabel = if (resolvedRuntime.failoverActive || resolvedRuntime.hasReportedMismatch()) {
                         resolvedRuntime.displayLabel()
                     } else {
                         resolvedRuntime.displayLabel().ifBlank { activeModelDisplay }
                     }
+
+                    val turnCostUsd = com.localagent.app.core.evals.HarnessDoctor.estimateTurnCostUsd(
+                        config = turnConfig,
+                        promptTokens = resp.promptTokens,
+                        completionTokens = resp.completionTokens,
+                        cachedReadTokens = resp.cachedTokens,
+                        cacheWriteTokens = resp.cacheWriteTokens
+                    )
+                    val nextRunCostUsd = state.runCostUsd + turnCostUsd
 
                     val assistantMsg = ChatMessage(
                         id = "msg-${UUID.randomUUID().toString().take(8)}",
@@ -798,7 +892,12 @@ class AgentGraphEngine(
                             "kv_mode" to resp.kvMode,
                             "tools_attached" to selectedTools.size.toString(),
                             "rag_docs" to ragPack.docCount.toString(),
-                            "tool_calls" to resp.toolCalls.size.toString()
+                            "tool_calls" to resp.toolCalls.size.toString(),
+                            "turn_tier" to routedTurn.tier.name,
+                            "routed_effort" to turnConfig.thinkingEffort.name,
+                            "cascaded_to_planner" to routedTurn.cascadedToPlanner.toString(),
+                            "turn_cost_usd" to String.format(java.util.Locale.US, "%.5f", turnCostUsd),
+                            "run_cost_usd" to String.format(java.util.Locale.US, "%.5f", nextRunCostUsd)
                         )
                     )?.let { emit(GraphStreamEvent.SpanRecorded(it)) }
 
@@ -812,14 +911,15 @@ class AgentGraphEngine(
                             pendingToolCalls = resp.toolCalls,
                             stepCount = state.stepCount + 1,
                             runTokensUsed = nextRunTokens,
+                            runCostUsd = nextRunCostUsd,
                             lastRuntimeInfo = resolvedRuntime,
                             currentNode = GraphNodeName.CONTROLS,
                             updatedAtMs = System.currentTimeMillis()
                         )
                     } else {
-                        // Component 11: Pre-Completion Verification Gate before accepting COMPLETED
+                        // Component 11: Deterministic Pre-Completion Verification Gate before accepting COMPLETED
                         val preVerify = VerifyNode.verifyBeforeCompletion(
-                            state = state.copy(runTokensUsed = nextRunTokens),
+                            state = state.copy(runTokensUsed = nextRunTokens, runCostUsd = nextRunCostUsd),
                             workspaceDir = workspaceDir,
                             hookEngine = hookEngine,
                             draftResponse = resp.content
@@ -834,9 +934,11 @@ class AgentGraphEngine(
                                 state, "verify_pre_completion", GraphNodeName.VERIFY, spanStart, "BOUNCE",
                                 mapOf("issues" to preVerify.issues.joinToString(" | ").take(200))
                             )?.let { emit(GraphStreamEvent.SpanRecorded(it)) }
+                            lastTurnWasReflectionOrBounce = true
                             state = state.copy(
                                 messages = state.messages + assistantMsg + gateMsg,
                                 runTokensUsed = nextRunTokens,
+                                runCostUsd = nextRunCostUsd,
                                 lastRuntimeInfo = resolvedRuntime,
                                 completionVerifyRetries = state.completionVerifyRetries + 1,
                                 currentNode = GraphNodeName.AGENT,
@@ -844,6 +946,75 @@ class AgentGraphEngine(
                             )
                             lastCheckpointId = saveCheckpoint(state, lastCheckpointId)
                             continue
+                        }
+
+                        // Prefix-Preserving Read-Only Critic / Checker Gate (opt-in, diff-triggered, cloud-first)
+                        var finalRunTokens = nextRunTokens
+                        var finalRunCostUsd = nextRunCostUsd
+                        val rawCriticCfg = criticConfigProvider?.invoke(llmConfig) ?: llmConfig
+                        val hydratedCriticCfg = if (rawCriticCfg.apiKey.isBlank()) secretHydrator(rawCriticCfg) else rawCriticCfg
+                        val candidateCriticState = state.copy(runTokensUsed = nextRunTokens, runCostUsd = nextRunCostUsd)
+                        if (CriticReviewGate.shouldRun(candidateCriticState, llmConfig, hydratedCriticCfg)) {
+                            val criticStart = System.currentTimeMillis()
+                            val criticClient = llmClientForConfigProvider?.invoke(hydratedCriticCfg) ?: llmClient
+                            val verdict = CriticReviewGate.review(
+                                state = candidateCriticState,
+                                draftResponse = resp.content,
+                                snapshotManager = snapshotManager,
+                                criticClient = criticClient,
+                                criticConfig = hydratedCriticCfg
+                            )
+                            finalRunTokens += verdict.tokensUsed
+                            finalRunCostUsd += verdict.costUsd
+                            val criticStatus = when {
+                                verdict.skippedReason != null -> "SKIPPED"
+                                verdict.approved -> "APPROVED"
+                                else -> "BOUNCE"
+                            }
+                            recordAndEmitSpan(
+                                state, "verify_critic", GraphNodeName.VERIFY, criticStart, criticStatus,
+                                mapOf(
+                                    "critic_model" to verdict.criticModelLabel,
+                                    "severity" to verdict.severity,
+                                    "issues" to verdict.issues.joinToString(" | ").take(200),
+                                    "critic_tokens" to verdict.tokensUsed.toString(),
+                                    "critic_cost_usd" to String.format(java.util.Locale.US, "%.5f", verdict.costUsd),
+                                    "skipped" to (verdict.skippedReason ?: "")
+                                )
+                            )?.let { emit(GraphStreamEvent.SpanRecorded(it)) }
+
+                            if (!verdict.approved) {
+                                val criticMsg = ChatMessage(
+                                    id = "critic-gate-${UUID.randomUUID().toString().take(8)}",
+                                    role = ChatRole.SYSTEM,
+                                    content = verdict.toFeedbackPrompt()
+                                )
+                                emit(
+                                    GraphStreamEvent.HarnessTelemetryNotice(
+                                        "CRITIC_BOUNCE",
+                                        "Critic (${verdict.criticModelLabel}) flagged ${verdict.issues.size} ${verdict.severity} issue(s) — refining edits."
+                                    )
+                                )
+                                lastTurnWasReflectionOrBounce = true
+                                state = state.copy(
+                                    messages = state.messages + assistantMsg + criticMsg,
+                                    runTokensUsed = finalRunTokens,
+                                    runCostUsd = finalRunCostUsd,
+                                    lastRuntimeInfo = resolvedRuntime,
+                                    criticReviewRounds = state.criticReviewRounds + 1,
+                                    currentNode = GraphNodeName.AGENT,
+                                    updatedAtMs = System.currentTimeMillis()
+                                )
+                                lastCheckpointId = saveCheckpoint(state, lastCheckpointId)
+                                continue
+                            } else if (verdict.skippedReason == null) {
+                                emit(
+                                    GraphStreamEvent.HarnessTelemetryNotice(
+                                        "CRITIC_APPROVED",
+                                        "Critic (${verdict.criticModelLabel}) verified workspace diffs cleanly."
+                                    )
+                                )
+                            }
                         }
 
                         val completedPlan = state.plan?.let { p ->
@@ -862,7 +1033,8 @@ class AgentGraphEngine(
                             messages = state.messages + assistantMsg,
                             plan = completedPlan,
                             finalAnswer = resp.content,
-                            runTokensUsed = nextRunTokens,
+                            runTokensUsed = finalRunTokens,
+                            runCostUsd = finalRunCostUsd,
                             lastRuntimeInfo = resolvedRuntime,
                             status = GraphRunStatus.COMPLETED,
                             currentNode = GraphNodeName.END,
@@ -1055,10 +1227,12 @@ class AgentGraphEngine(
                                 )
                             }
                         }
+                        val batchUnlocked = batchOutcomes.flatMap { it.unlockedTools }.toSet()
                         state = state.copy(
                             policy = updatedBatchPolicy,
                             activeLoadedSkills = nextBatchSkillNames,
                             activeFocus = latestFocus,
+                            unlockedDeferredTools = state.unlockedDeferredTools + batchUnlocked,
                             pendingToolCalls = remaining,
                             messages = newMessages,
                             lastToolResults = batchOutcomes.map { it.result },
@@ -1159,6 +1333,7 @@ class AgentGraphEngine(
                         policy = nextSinglePolicy,
                         activeLoadedSkills = nextSingleSkills,
                         activeFocus = nextFocus,
+                        unlockedDeferredTools = state.unlockedDeferredTools + outcome.unlockedTools,
                         plan = inlinePlanUpdate ?: state.plan,
                         pendingQuestion = askedQuestion,
                         pendingToolCalls = if (askedQuestion != null) emptyList() else remaining,
@@ -1235,6 +1410,7 @@ class AgentGraphEngine(
                 }
 
                 GraphNodeName.REFLECT -> {
+                    lastTurnWasReflectionOrBounce = true
                     val lastErr = state.lastToolResults.lastOrNull()
                     val note = pendingReflectionHint
                         ?: VerifyNode.buildDiagnosticHint(lastErr?.toolName.orEmpty(), lastErr?.errorMessage ?: "loop detected")

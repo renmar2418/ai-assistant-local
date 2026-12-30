@@ -37,7 +37,8 @@ data class ToolResult(
     val updatedPlan: com.localagent.app.core.model.ExecutionPlan? = null,
     val askedQuestion: com.localagent.app.core.model.PendingUserQuestion? = null,
     val loadedSkill: LoadedSkillScope? = null,
-    val updatedFocus: String? = null
+    val updatedFocus: String? = null,
+    val unlockedTools: Set<String> = emptySet()
 )
 
 interface AgentTool {

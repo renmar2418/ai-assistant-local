@@ -390,8 +390,12 @@ data class AgentGraphState(
     val policy: PermissionPolicy = PermissionPolicy(),
     val agentMode: AgentMode = AgentMode.SINGLE,
     val runTokensUsed: Int = 0,
+    val runCostUsd: Double = 0.0,
     val budgetWindDownTriggered: Boolean = false,
     val completionVerifyRetries: Int = 0,
+    val criticReviewRounds: Int = 0,
+    val unlockedDeferredTools: Set<String> = emptySet(),
+    val autoCompactionsCount: Int = 0,
     val subagentDepth: Int = 0,
     val activeLlmConfigOverride: LlmConfig? = null,
     val activeSpecialistRole: String? = null,
@@ -453,6 +457,9 @@ sealed class GraphStreamEvent {
 
     @Serializable
     data class GuardrailWarning(val message: String) : GraphStreamEvent()
+
+    @Serializable
+    data class HarnessTelemetryNotice(val category: String, val message: String) : GraphStreamEvent()
 
     @Serializable
     data class SpanRecorded(val span: TraceSpan) : GraphStreamEvent()

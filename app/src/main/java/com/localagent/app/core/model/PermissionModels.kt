@@ -93,5 +93,12 @@ data class PermissionPolicy(
     val toolAllowlistEnforced: Boolean = false,
     val ownerActorId: String = "local-owner",
     val planGateActive: Boolean = false,
-    val readOnlySkillActive: Boolean = false
+    val readOnlySkillActive: Boolean = false,
+    val criticGateEnabled: Boolean = false,
+    val criticAllowLocalGguf: Boolean = false,
+    val maxCriticRounds: Int = 1,
+    val adaptiveEffortRoutingEnabled: Boolean = true,
+    val autoCompactEnabled: Boolean = true,
+    val autoCompactThresholdRatio: Float = 0.75f,
+    val maxRunCostUsd: Double = 0.0
 )

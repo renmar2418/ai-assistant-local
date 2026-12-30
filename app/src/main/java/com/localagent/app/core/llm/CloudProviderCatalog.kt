@@ -80,10 +80,14 @@ data class ModelRoleRoutingConfig(
     val planningTargetId: String = "",
     val executionTargetId: String = "",
     val subagentTargetId: String = "",
+    val criticTargetId: String = "",
     val orchestratorEnabled: Boolean = false
 ) {
     fun hasAnyCustomBinding(): Boolean =
-        planningTargetId.isNotBlank() || executionTargetId.isNotBlank() || subagentTargetId.isNotBlank()
+        planningTargetId.isNotBlank() ||
+            executionTargetId.isNotBlank() ||
+            subagentTargetId.isNotBlank() ||
+            criticTargetId.isNotBlank()
 }
 
 data class ConnectedProviderCounts(

@@ -12,6 +12,7 @@ import androidx.lifecycle.viewModelScope
 import com.localagent.app.core.bridges.ShizukuStatus
 import com.localagent.app.core.bridges.UsbOtgBridgeStatus
 import com.localagent.app.core.evals.EvalReport
+import com.localagent.app.core.evals.HarnessBenchmarkReport
 import com.localagent.app.core.guardrails.GuardrailsEngine
 import com.localagent.app.core.i18n.AppLanguage
 import com.localagent.app.core.marketplace.MarketplaceItem
@@ -149,6 +150,8 @@ data class MainUiState(
     val traces: List<TraceSpan> = emptyList(),
     val evalReport: EvalReport? = null,
     val evalRunning: Boolean = false,
+    val benchmarkReport: HarnessBenchmarkReport? = null,
+    val benchmarkRunning: Boolean = false,
     val githubDefaultRepo: String = com.localagent.app.core.github.AppUpdater.DEFAULT_REPO,
     val githubPatSet: Boolean = false,
     val latestRelease: GitHubReleaseInfo? = null,
@@ -1834,7 +1837,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 orchestratorEnabled = true,
                 planningTargetId = planner,
                 executionTargetId = executor,
-                subagentTargetId = cur.subagentTargetId.ifBlank { executor }
+                subagentTargetId = cur.subagentTargetId.ifBlank { executor },
+                criticTargetId = cur.criticTargetId.ifBlank { planner }
             )
         } else {
             cur.copy(orchestratorEnabled = false)
@@ -2062,6 +2066,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     is GraphStreamEvent.GuardrailWarning -> _uiState.update {
                         it.copy(guardrailWarnings = it.guardrailWarnings + ev.message)
+                    }
+                    is GraphStreamEvent.HarnessTelemetryNotice -> _uiState.update {
+                        it.copy(statusBanner = ev.message)
                     }
                     is GraphStreamEvent.SpanRecorded -> {
                         val perfText = if (ev.span.name == "agent_llm") {
@@ -2765,6 +2772,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     evalRunning = false,
                     evalReport = report,
                     statusBanner = "Evals complete: ${(report.goldenPassRate * 100).toInt()}% golden, ${report.reliabilityPassedRuns}/${report.reliabilityTotalRuns} reliability"
+                )
+            }
+        }
+    }
+
+    fun runHarnessBenchmark(useActiveModel: Boolean = false) {
+        if (_uiState.value.benchmarkRunning) return
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    benchmarkRunning = true,
+                    statusBanner = if (useActiveModel) "Running fixed-model Harness Benchmark on active model..." else "Running fixed-model Harness Benchmark (offline Mock)..."
+                )
+            }
+            val cfg = if (useActiveModel) container.currentLlmConfig else LlmConfig(ModelProviderType.MOCK)
+            val client = if (useActiveModel) container.clientForConfig(cfg, allowFailover = false) else container.mockLlmClient
+            val policy = _uiState.value.policy.copy(mode = PermissionMode.UNRESTRICTED)
+            val report = withContext(Dispatchers.IO) {
+                container.evalSuite.runHarnessBenchmark(
+                    llmClient = client,
+                    config = cfg,
+                    policy = policy
+                )
+            }
+            _uiState.update {
+                it.copy(
+                    benchmarkRunning = false,
+                    benchmarkReport = report,
+                    statusBanner = "Benchmark (${report.harnessProfileLabel}): ${(report.passRate * 100).toInt()}% (${report.passedCount}/${report.totalCount}) · ${report.totalTokens} tok"
                 )
             }
         }

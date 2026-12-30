@@ -59,7 +59,8 @@ object HarnessPromptBuilder {
         workspaceDir: File? = null,
         ragBlock: String = "",
         personaPrompt: String = "",
-        outputStylePrompt: String = ""
+        outputStylePrompt: String = "",
+        deferredToolSummary: String = ""
     ): String {
         val compact = isCompactLocalTier(config)
         val staticCore = buildStaticBehavioralCore(specialistRole, compact)
@@ -108,7 +109,7 @@ object HarnessPromptBuilder {
             "Active Plan (rev ${p.revision} — ${p.goal}):\n$steps"
         }.orEmpty()
 
-        return listOf(staticCore, personaBlock, styleBlock, agentsInstructions, envBlock, progressiveIndex, memoryBlock, planBlock, ragBlock)
+        return listOf(staticCore, personaBlock, styleBlock, agentsInstructions, envBlock, progressiveIndex, deferredToolSummary, memoryBlock, planBlock, ragBlock)
             .filter { it.isNotBlank() }
             .joinToString("\n\n")
     }

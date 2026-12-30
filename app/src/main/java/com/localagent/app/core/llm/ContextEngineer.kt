@@ -26,9 +26,10 @@ object ContextEngineer {
     )
 
     private val coreToolNames = setOf(
-        "web_search", "web_fetch", "deep_research", "ask_user",
-        "file_list", "file_read", "file_edit", "file_search", "file_glob",
-        "terminal_exec", "code_exec", "update_plan", "use_skill", "memory_search"
+        "web_search", "web_fetch", "deep_research", "ask_user", "ask_question",
+        "file_list", "file_read", "file_write", "file_edit", "file_search", "file_glob",
+        "terminal_exec", "code_exec", "update_plan", "update_focus", "use_skill",
+        "memory_search", "tool_search"
     )
 
     private val categoryKeywords: Map<ToolCategory, List<String>> = mapOf(
@@ -53,7 +54,8 @@ object ContextEngineer {
         enabledTools: List<ToolDefinition>,
         policy: PermissionPolicy,
         specialistRole: SpecialistRole? = null,
-        isCompactTier: Boolean = true
+        isCompactTier: Boolean = true,
+        unlockedDeferredTools: Set<String> = emptySet()
     ): List<ToolDefinition> {
         val scoped = enabledTools.filter { def -> specialistRole == null || def.category in specialistRole.categories }
         if (scoped.isEmpty()) return emptyList()
@@ -71,6 +73,17 @@ object ContextEngineer {
             return scoped
         }
 
+        // Progressive Cloud Tool Search mode (Claude Code deferred tool loading):
+        // Pin deterministic sorted Core Tier first (preserves prompt-cache prefix) + explicitly unlocked/recent tools!
+        if (!isCompactTier && policy.progressiveCloudTools) {
+            val recentToolNames = history.takeLast(8).mapNotNull { it.toolName }.toSet()
+            val core = scoped.filter { it.name in coreToolNames }.sortedBy { it.name }
+            val unlocked = scoped
+                .filter { (it.name in unlockedDeferredTools || it.name in recentToolNames) && it.name !in coreToolNames }
+                .sortedBy { it.name }
+            return (core + unlocked).distinctBy { it.name }
+        }
+
         val lower = prompt.lowercase()
         val matchedCategories = mutableSetOf<ToolCategory>()
         for ((cat, kws) in categoryKeywords) {
@@ -85,8 +98,12 @@ object ContextEngineer {
         matchedCategories.addAll(recentToolCats)
 
         if (matchedCategories.isNotEmpty()) {
-            // Always allow HARNESS meta-tools alongside matched categories if registered
-            val categoryTools = scoped.filter { it.category in matchedCategories || it.category == ToolCategory.HARNESS }
+            // Always allow HARNESS meta-tools and any explicitly unlocked tools alongside matched categories
+            val categoryTools = scoped.filter {
+                it.category in matchedCategories ||
+                    it.category == ToolCategory.HARNESS ||
+                    it.name in unlockedDeferredTools
+            }
             return categoryTools.distinctBy { it.name }
         }
 
@@ -104,12 +121,31 @@ object ContextEngineer {
             .map { it.first }
 
         val coreMatches = if (prompt.trim().length >= 16) {
-            scoped.filter { it.name in coreToolNames }
+            scoped.filter { it.name in coreToolNames || it.name in unlockedDeferredTools }
         } else {
-            emptyList()
+            scoped.filter { it.name in unlockedDeferredTools }
         }
 
         return (coreMatches + semanticMatches).distinctBy { it.name }
+    }
+
+    /**
+     * Compact 1-line summary of deferred tool categories available via `tool_search`,
+     * placed in the prompt when `progressiveCloudTools` is active so the model knows what
+     * niche tools exist without paying thousands of static schema tokens.
+     */
+    fun buildDeferredToolSummary(
+        allEnabledTools: List<ToolDefinition>,
+        attachedTools: List<ToolDefinition>
+    ): String {
+        val attachedNames = attachedTools.map { it.name }.toSet()
+        val deferred = allEnabledTools.filter { it.name !in attachedNames }
+        if (deferred.isEmpty()) return ""
+        val byCat = deferred.groupBy { it.category }
+            .entries
+            .sortedBy { it.key.ordinal }
+            .joinToString(", ") { (cat, list) -> "${cat.label} (${list.size})" }
+        return "Deferred tools available on demand via `tool_search(query)`: $byCat."
     }
 
     fun buildRagContextBlock(
