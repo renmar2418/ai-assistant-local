@@ -34,11 +34,30 @@ import com.localagent.app.core.model.PermissionMode
 import com.localagent.app.core.skills.HarnessSkill
 import com.localagent.app.ui.QuotedMessageRef
 import com.localagent.app.ui.components.ComposerChipsBar
+import com.localagent.app.ui.designsystem.StudioAdaptiveLayout
 import com.localagent.app.ui.designsystem.StudioBorders
 import com.localagent.app.ui.designsystem.StudioRadii
 import com.localagent.app.ui.designsystem.StudioSpacing
 import com.localagent.app.ui.theme.LocalAdaptiveLayout
 import com.localagent.app.ui.theme.LocalAgentColors
+
+data class ComposerToolbarLayout(
+    val adaptive: StudioAdaptiveLayout,
+    val showPermissionLabel: Boolean
+)
+
+/**
+ * Pure pane-width-aware layout helper for [StudioComposerDock].
+ * Ensures narrow split panes (e.g. 280dp) adopt compact margins, button sizes, and icon-only
+ * permission chip so the Send (→) button never clips horizontally.
+ */
+fun computeComposerToolbarLayout(paneWidthDp: Int): ComposerToolbarLayout {
+    val adaptive = StudioAdaptiveLayout.fromScreenWidthDp(paneWidthDp)
+    return ComposerToolbarLayout(
+        adaptive = adaptive,
+        showPermissionLabel = adaptive.screenWidthDp >= 328
+    )
+}
 
 /**
  * Antigravity-Inspired Studio Composer Dock (v1.4.10):
@@ -81,22 +100,30 @@ fun StudioComposerDock(
 ) {
     val cs = MaterialTheme.colorScheme
     val ext = LocalAgentColors
-    val adaptive = LocalAdaptiveLayout
+    val inheritedAdaptive = LocalAdaptiveLayout
     val haptics = LocalHapticFeedback.current
     val canSend = inputText.isNotBlank() || composerSkills.isNotEmpty() || composerAttachments.isNotEmpty()
     var showStylePicker by remember { mutableStateOf(false) }
 
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(
-                start = adaptive.composerOuterHorizontal,
-                end = adaptive.composerOuterHorizontal,
-                top = StudioSpacing.xs,
-                bottom = StudioSpacing.md
-            ),
-        contentAlignment = Alignment.Center
-    ) {
+    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+        val measuredWidthDp = maxWidth.value.toInt().coerceAtLeast(1)
+        val effectiveWidthDp = minOf(inheritedAdaptive.screenWidthDp, measuredWidthDp)
+        val toolbarLayout = remember(effectiveWidthDp) {
+            computeComposerToolbarLayout(effectiveWidthDp)
+        }
+        val adaptive = toolbarLayout.adaptive
+
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(
+                    start = adaptive.composerOuterHorizontal,
+                    end = adaptive.composerOuterHorizontal,
+                    top = StudioSpacing.xs,
+                    bottom = StudioSpacing.md
+                ),
+            contentAlignment = Alignment.Center
+        ) {
         Surface(
             color = ext.composerBg,
             shape = RoundedCornerShape(StudioRadii.composer),
@@ -320,13 +347,14 @@ fun StudioComposerDock(
                                 tint = modeAccent,
                                 modifier = Modifier.size(13.dp)
                             )
-                            if (adaptive.screenWidthDp >= 328) {
+                            if (toolbarLayout.showPermissionLabel) {
                                 Text(
                                     shortModeLabel,
                                     fontSize = if (adaptive.isNarrow) 10.5.sp else 11.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     color = modeAccent,
-                                    maxLines = 1
+                                    maxLines = 1,
+                                    softWrap = false
                                 )
                             }
                             Icon(
@@ -373,7 +401,9 @@ fun StudioComposerDock(
                                     haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                                     onStop()
                                 },
-                                modifier = Modifier.size(adaptive.composerSendSize),
+                                modifier = Modifier
+                                    .size(adaptive.composerSendSize)
+                                    .testTag("chat_stop_button"),
                                 colors = IconButtonDefaults.filledIconButtonColors(containerColor = ext.danger)
                             ) {
                                 Icon(
@@ -389,6 +419,7 @@ fun StudioComposerDock(
                             Box(
                                 modifier = Modifier
                                     .size(adaptive.composerSendSize)
+                                    .testTag("chat_send_button")
                                     .clip(CircleShape)
                                     .background(sendContainer)
                                     .combinedClickable(
@@ -437,6 +468,7 @@ fun StudioComposerDock(
                     }
                 }
             }
+        }
         }
     }
 }

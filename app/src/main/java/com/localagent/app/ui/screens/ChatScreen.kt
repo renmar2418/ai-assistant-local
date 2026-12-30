@@ -40,11 +40,13 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import android.content.res.Configuration
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.localagent.app.core.i18n.LocalAppLanguage
@@ -56,11 +58,13 @@ import com.localagent.app.ui.AppTab
 import com.localagent.app.ui.MainUiState
 import com.localagent.app.ui.MainViewModel
 import com.localagent.app.ui.components.*
+import com.localagent.app.ui.designsystem.StudioAdaptiveLayout
 import com.localagent.app.ui.designsystem.StudioBorders
 import com.localagent.app.ui.designsystem.StudioPulsingDot
 import com.localagent.app.ui.designsystem.StudioRadii
 import com.localagent.app.ui.screens.chat.*
 import com.localagent.app.ui.theme.LocalAgentColors
+import com.localagent.app.ui.theme.LocalStudioAdaptiveLayout
 import kotlinx.coroutines.launch
 import java.util.Locale
 
@@ -69,16 +73,38 @@ import java.util.Locale
  * Refactored from a 2,053-line monolith into modular Studio components with
  * Voice Dictation, Read-Aloud TTS, Floating Scroll-to-Bottom Pill, and Full-Screen Code/Diff Reader.
  */
+const val SPLIT_DIVIDER_WIDTH_DP = 8
+const val MIN_CHAT_PANE_WIDTH_DP = 280
+const val MIN_INSPECTOR_PANE_WIDTH_DP = 260
+
 /**
- * Pure layout policy for side-by-side two-pane inspector view (P1-05).
- * Only enabled when an overlay tool is active AND either the device is in landscape
- * or has at least 840dp width (tablets/desktop). Portrait 600dp falls back to modal sheet.
+ * Pure layout policy for side-by-side two-pane inspector view (P1-05 + v1.4.16 min-width floor).
+ * Only enabled when an overlay tool is active AND either the device is in landscape with at least
+ * 560dp width or has at least 840dp width (tablets/desktop). Portrait 600dp and compact landscape
+ * multi-window (<560dp) fall back to the modal overlay sheet so neither pane crushes.
  */
 fun shouldShowTwoPaneInspector(
     widthDp: Int,
     isLandscape: Boolean,
     hasActiveOverlay: Boolean
-): Boolean = hasActiveOverlay && (isLandscape || widthDp >= 840)
+): Boolean = hasActiveOverlay && ((isLandscape && widthDp >= 560) || widthDp >= 840)
+
+/**
+ * Clamps the Chat/Inspector split weight so the Chat pane stays >= [MIN_CHAT_PANE_WIDTH_DP]
+ * and the Inspector pane stays >= [MIN_INSPECTOR_PANE_WIDTH_DP] while honoring 0.35..0.72 bounds.
+ */
+fun clampSplitWeight(
+    requestedWeight: Float,
+    totalWidthDp: Int
+): Float {
+    val availableDp = (totalWidthDp - SPLIT_DIVIDER_WIDTH_DP).coerceAtLeast(1).toFloat()
+    val minWeight = maxOf(0.35f, MIN_CHAT_PANE_WIDTH_DP / availableDp)
+    val maxWeight = minOf(0.72f, (availableDp - MIN_INSPECTOR_PANE_WIDTH_DP) / availableDp)
+    if (minWeight >= maxWeight) {
+        return MIN_CHAT_PANE_WIDTH_DP.toFloat() / (MIN_CHAT_PANE_WIDTH_DP + MIN_INSPECTOR_PANE_WIDTH_DP)
+    }
+    return requestedWeight.coerceIn(minWeight, maxWeight)
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -124,6 +150,7 @@ fun ChatScreen(
     var showSlashPaletteManual by remember { mutableStateOf(false) }
     var showMentionPaletteManual by remember { mutableStateOf(false) }
     var activeOverlayTool by remember { mutableStateOf<InChatOverlayTool?>(null) }
+    var isInspectorExpanded by remember { mutableStateOf(false) }
     var activeCodeArtifact by remember { mutableStateOf<CodeArtifactPreview?>(null) }
 
     val isOverlayOpen = activeOverlayTool != null || activeCodeArtifact != null
@@ -136,7 +163,10 @@ fun ChatScreen(
             lastHandledDismissToken = dismissOverlayToken
             when {
                 activeCodeArtifact != null -> activeCodeArtifact = null
-                activeOverlayTool != null -> activeOverlayTool = null
+                activeOverlayTool != null -> {
+                    isInspectorExpanded = false
+                    activeOverlayTool = null
+                }
             }
         }
     }
@@ -396,32 +426,53 @@ fun ChatScreen(
         PermissionMode.UNRESTRICTED -> ext.danger
     }
 
-    val adaptive = com.localagent.app.ui.theme.LocalAdaptiveLayout
     val configuration = LocalConfiguration.current
+    val density = LocalDensity.current
     val isLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
     var splitWeight by remember { mutableFloatStateOf(0.54f) }
-    val showTwoPaneInspector = shouldShowTwoPaneInspector(
-        widthDp = adaptive.screenWidthDp,
-        isLandscape = isLandscape,
-        hasActiveOverlay = activeOverlayTool != null
-    )
     val bgModifier = if (ext.wallpaperStart != null && ext.wallpaperEnd != null) {
         Modifier.background(androidx.compose.ui.graphics.Brush.verticalGradient(listOf(ext.wallpaperStart, ext.wallpaperEnd)))
     } else {
         Modifier.background(cs.background)
     }
 
-    Row(
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
             .then(bgModifier)
             .imePadding()
     ) {
-    Column(
-        modifier = Modifier
-            .weight(if (showTwoPaneInspector) splitWeight else 1f)
-            .fillMaxHeight()
-    ) {
+        val containerWidthDp = maxWidth.value.toInt().coerceAtLeast(1)
+        val showTwoPaneInspector = shouldShowTwoPaneInspector(
+            widthDp = containerWidthDp,
+            isLandscape = isLandscape,
+            hasActiveOverlay = activeOverlayTool != null
+        )
+        LaunchedEffect(activeOverlayTool, showTwoPaneInspector) {
+            if (activeOverlayTool == null || !showTwoPaneInspector) {
+                isInspectorExpanded = false
+            }
+        }
+        val effectiveSplitWeight = remember(splitWeight, containerWidthDp) {
+            clampSplitWeight(splitWeight, containerWidthDp)
+        }
+        val availableWidthPx = with(density) {
+            (maxWidth - SPLIT_DIVIDER_WIDTH_DP.dp).toPx().coerceAtLeast(1f)
+        }
+
+        Row(modifier = Modifier.fillMaxSize()) {
+            if (!showTwoPaneInspector || !isInspectorExpanded) {
+                BoxWithConstraints(
+                    modifier = Modifier
+                        .weight(if (showTwoPaneInspector) effectiveSplitWeight else 1f)
+                        .fillMaxHeight()
+                ) {
+                    val paneWidthDp = maxWidth.value.toInt().coerceAtLeast(1)
+                    val paneAdaptive = remember(paneWidthDp) {
+                        StudioAdaptiveLayout.fromScreenWidthDp(paneWidthDp)
+                    }
+                    CompositionLocalProvider(LocalStudioAdaptiveLayout provides paneAdaptive) {
+                        Column(modifier = Modifier.fillMaxSize()) {
         // Resumable checkpoint banner
         val waitingCp = state.resumableThreads.firstOrNull { it.threadId != state.threadId }
         if (waitingCp != null) {
@@ -451,7 +502,7 @@ fun ChatScreen(
             LazyColumn(
                 state = listState,
                 modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
+                contentPadding = PaddingValues(horizontal = paneAdaptive.horizontalPadding, vertical = 14.dp),
                 verticalArrangement = Arrangement.spacedBy(18.dp)
             ) {
                 if (timeline.isEmpty() && !streaming.isRunning) {
@@ -999,85 +1050,117 @@ fun ChatScreen(
                 vm.clearDraft()
             }
         )
-    }
-
-        // Antigravity Mobile Android 600dp+ Draggable Two-Pane Split Inspector (Tablets / Foldables)
-        if (showTwoPaneInspector) {
-            val tool = activeOverlayTool!!
-            Box(
-                modifier = Modifier
-                    .fillMaxHeight()
-                    .width(8.dp)
-                    .background(ext.hairline.copy(alpha = 0.6f))
-                    .pointerInput(Unit) {
-                        detectHorizontalDragGestures { _, dragAmount ->
-                            splitWeight = (splitWeight + dragAmount / 1200f).coerceIn(0.38f, 0.72f)
                         }
-                    },
-                contentAlignment = Alignment.Center
-            ) {
-                Box(
-                    modifier = Modifier
-                        .width(3.dp)
-                        .height(36.dp)
-                        .clip(RoundedCornerShape(2.dp))
-                        .background(cs.onSurfaceVariant.copy(alpha = 0.5f))
-                )
-            }
-            Column(
-                modifier = Modifier
-                    .weight(1f - splitWeight)
-                    .fillMaxHeight()
-                    .background(cs.surface)
-                    .testTag("split_inspector_container")
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(cs.surfaceVariant.copy(alpha = 0.5f))
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        tool.label,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = cs.onSurface,
-                        modifier = Modifier.weight(1f)
-                    )
-                    IconButton(
-                        onClick = { activeOverlayTool = null },
-                        modifier = Modifier
-                            .size(28.dp)
-                            .then(
-                                if (tool == InChatOverlayTool.BROWSER) Modifier.testTag("browser_close_button")
-                                else Modifier
-                            )
-                    ) {
-                        Icon(Icons.Default.Close, contentDescription = "Close inspector", modifier = Modifier.size(16.dp))
                     }
                 }
-                Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                    when (tool) {
-                        InChatOverlayTool.AUXILIARY -> AuxiliaryReviewPane(state = state, vm = vm, onSendToChat = { p -> vm.sendMessage(p) })
-                        InChatOverlayTool.TERMINAL -> TerminalScreen(vm)
-                        InChatOverlayTool.BROWSER -> BrowserScreen(vm = vm, onAskAgentAboutPage = { p -> vm.sendMessage(p) })
-                        InChatOverlayTool.FILES -> FilesRagScreen(state = state, vm = vm)
+            }
+
+            if (showTwoPaneInspector && !isInspectorExpanded) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxHeight()
+                        .width(SPLIT_DIVIDER_WIDTH_DP.dp)
+                        .background(ext.hairline.copy(alpha = 0.6f))
+                        .pointerInput(containerWidthDp, availableWidthPx) {
+                            detectHorizontalDragGestures { _, dragAmount ->
+                                splitWeight = clampSplitWeight(
+                                    requestedWeight = splitWeight + (dragAmount / availableWidthPx),
+                                    totalWidthDp = containerWidthDp
+                                )
+                            }
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .width(3.dp)
+                            .height(36.dp)
+                            .clip(RoundedCornerShape(2.dp))
+                            .background(cs.onSurfaceVariant.copy(alpha = 0.5f))
+                    )
+                }
+            }
+
+            // Stable positional Inspector slot so Expand/Collapse preserves live WebView state without detach/reattach
+            if (showTwoPaneInspector) {
+                val tool = activeOverlayTool!!
+                Column(
+                    modifier = Modifier
+                        .weight(if (isInspectorExpanded) 1f else 1f - effectiveSplitWeight)
+                        .fillMaxHeight()
+                        .background(cs.surface)
+                        .testTag("split_inspector_container")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(cs.surfaceVariant.copy(alpha = 0.5f))
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            tool.label,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = cs.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        IconButton(
+                            onClick = { isInspectorExpanded = !isInspectorExpanded },
+                            modifier = Modifier
+                                .size(36.dp)
+                                .testTag("split_inspector_expand_button")
+                        ) {
+                            Icon(
+                                imageVector = if (isInspectorExpanded) Icons.Default.CloseFullscreen else Icons.Default.OpenInFull,
+                                contentDescription = if (isInspectorExpanded) "Collapse to split view" else "Expand to full screen",
+                                tint = cs.onSurfaceVariant,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                        IconButton(
+                            onClick = {
+                                isInspectorExpanded = false
+                                activeOverlayTool = null
+                            },
+                            modifier = Modifier
+                                .size(36.dp)
+                                .then(
+                                    if (tool == InChatOverlayTool.BROWSER) Modifier.testTag("browser_close_button")
+                                    else Modifier
+                                )
+                        ) {
+                            Icon(Icons.Default.Close, contentDescription = "Close inspector", modifier = Modifier.size(18.dp))
+                        }
+                    }
+                    Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                        when (tool) {
+                            InChatOverlayTool.AUXILIARY -> AuxiliaryReviewPane(state = state, vm = vm, onSendToChat = { p -> vm.sendMessage(p) })
+                            InChatOverlayTool.TERMINAL -> TerminalScreen(vm)
+                            InChatOverlayTool.BROWSER -> BrowserScreen(vm = vm, onAskAgentAboutPage = { p -> vm.sendMessage(p) })
+                            InChatOverlayTool.FILES -> FilesRagScreen(state = state, vm = vm)
+                        }
                     }
                 }
             }
         }
-    }
 
-    if (!showTwoPaneInspector) {
-        activeOverlayTool?.let { tool ->
-            InChatToolOverlaySheet(
-                tool = tool,
-                state = state,
-                vm = vm,
-                onDismiss = { activeOverlayTool = null },
-                onSendToChat = { prompt -> vm.sendMessage(prompt) }
-            )
+        if (!showTwoPaneInspector) {
+            activeOverlayTool?.let { tool ->
+                InChatToolOverlaySheet(
+                    tool = tool,
+                    state = state,
+                    vm = vm,
+                    onDismiss = {
+                        isInspectorExpanded = false
+                        activeOverlayTool = null
+                    },
+                    onSendToChat = { prompt -> vm.sendMessage(prompt) }
+                )
+            }
         }
     }
 
@@ -1139,7 +1222,7 @@ fun ChatScreen(
             onInsertModelChip = { target ->
                 vm.setDraftModels((draft.models + target).distinctBy { it.targetId })
             },
-            onOpenKeyUrlInBrowser = { url -> openOverlay(InChatOverlayTool.BROWSER, url) },
+            onOpenKeyUrlInBrowser = { url -> vm.openExternalUrl(url) },
             onNavigateTab = onNavigateTab
         )
     }

@@ -37,6 +37,22 @@ data class PickedBrowserElement(
     val pageUrl: String = ""
 )
 
+enum class BrowserInterventionKind {
+    CAPTCHA,
+    AUTH_WALL,
+    SIGNUP_BLOCK
+}
+
+enum class BrowserNavigationSource {
+    MANUAL,
+    AGENT
+}
+
+data class BrowserInterventionDetail(
+    val kind: BrowserInterventionKind,
+    val toolReason: String
+)
+
 data class BrowserUiState(
     val currentUrl: String = "https://example.com",
     val title: String = "Built-in Browser",
@@ -45,6 +61,8 @@ data class BrowserUiState(
     val lastExtractedText: String = "",
     val needsHumanIntervention: Boolean = false,
     val humanInterventionReason: String? = null,
+    val humanInterventionKind: BrowserInterventionKind? = null,
+    val isAgentInitiatedHandoff: Boolean = false,
     val lastBlockedNavigation: String? = null,
     val pickerActive: Boolean = false,
     val pickedElement: PickedBrowserElement? = null
@@ -80,6 +98,12 @@ class BrowserController {
 
     @Volatile
     private var pendingPageLoad: CompletableDeferred<Unit>? = null
+
+    @Volatile
+    private var activeAgentNavigation: Boolean = false
+
+    @Volatile
+    private var dismissedInterventionUrl: String? = null
 
     fun hasLiveDelegate(): Boolean = delegate != null
 
@@ -182,6 +206,9 @@ class BrowserController {
     }
 
     fun onPageStarted(url: String) {
+        if (url.isNotBlank() && url != dismissedInterventionUrl) {
+            dismissedInterventionUrl = null
+        }
         _uiState.update { it.copy(currentUrl = url, isLoading = true, lastBlockedNavigation = null) }
     }
 
@@ -192,16 +219,56 @@ class BrowserController {
     }
 
     fun onPageFinished(url: String, title: String) {
-        val detectedWall = detectHumanIntervention(url = url, title = title, bodyText = "", hasPasswordInput = false)
+        val effectiveUrl = url.ifBlank { _uiState.value.currentUrl }
+        val detected = detectHumanInterventionDetail(
+            url = effectiveUrl,
+            title = title,
+            bodyText = "",
+            hasPasswordInput = false
+        )
+        val suppressed = detected != null && effectiveUrl.isNotBlank() && effectiveUrl == dismissedInterventionUrl
+        if (detected == null) {
+            dismissedInterventionUrl = null
+        }
         _uiState.update { cur ->
-            cur.copy(
-                currentUrl = url.ifBlank { cur.currentUrl },
-                title = title.ifBlank { cur.title },
-                isLoading = false,
-                needsHumanIntervention = detectedWall != null,
-                humanInterventionReason = detectedWall,
-                agentStatusBanner = detectedWall ?: cur.agentStatusBanner?.takeUnless { it == cur.humanInterventionReason }
-            )
+            when {
+                detected != null && !suppressed -> {
+                    val agentHandoff = activeAgentNavigation || cur.isAgentInitiatedHandoff
+                    cur.copy(
+                        currentUrl = effectiveUrl,
+                        title = title.ifBlank { cur.title },
+                        isLoading = false,
+                        needsHumanIntervention = true,
+                        humanInterventionReason = detected.toolReason,
+                        humanInterventionKind = detected.kind,
+                        isAgentInitiatedHandoff = agentHandoff,
+                        agentStatusBanner = if (agentHandoff) {
+                            detected.toolReason
+                        } else {
+                            cur.agentStatusBanner?.takeUnless { it == cur.humanInterventionReason }
+                        }
+                    )
+                }
+                detected == null -> {
+                    cur.copy(
+                        currentUrl = effectiveUrl,
+                        title = title.ifBlank { cur.title },
+                        isLoading = false,
+                        needsHumanIntervention = false,
+                        humanInterventionReason = null,
+                        humanInterventionKind = null,
+                        isAgentInitiatedHandoff = false,
+                        agentStatusBanner = cur.agentStatusBanner?.takeUnless { it == cur.humanInterventionReason }
+                    )
+                }
+                else -> {
+                    cur.copy(
+                        currentUrl = effectiveUrl,
+                        title = title.ifBlank { cur.title },
+                        isLoading = false
+                    )
+                }
+            }
         }
         pendingPageLoad?.complete(Unit)
     }
@@ -284,9 +351,12 @@ class BrowserController {
 
     fun clearHumanInterventionNotice() {
         _uiState.update { cur ->
+            dismissedInterventionUrl = cur.currentUrl.takeIf { it.isNotBlank() }
             cur.copy(
                 needsHumanIntervention = false,
                 humanInterventionReason = null,
+                humanInterventionKind = null,
+                isAgentInitiatedHandoff = false,
                 agentStatusBanner = if (cur.agentStatusBanner == cur.humanInterventionReason) null else cur.agentStatusBanner
             )
         }
@@ -319,60 +389,83 @@ class BrowserController {
     suspend fun navigate(
         url: String,
         policy: PermissionPolicy,
-        waitForLoadMs: Long = 12_000L
+        waitForLoadMs: Long = 12_000L,
+        source: BrowserNavigationSource = BrowserNavigationSource.AGENT
     ): Result<String> = webViewMutex.withLock {
-        navigateUnlocked(url, policy, waitForLoadMs)
+        navigateUnlocked(url, policy, waitForLoadMs, source)
     }
 
     private suspend fun navigateUnlocked(
         url: String,
         policy: PermissionPolicy,
-        waitForLoadMs: Long = 12_000L
+        waitForLoadMs: Long = 12_000L,
+        source: BrowserNavigationSource = BrowserNavigationSource.AGENT
     ): Result<String> = runCatching {
         val safeUrl = checkEgressAllowed(url, policy).getOrThrow()
-        setAgentBanner("Agent navigating to $safeUrl")
+        val isAgentSource = source == BrowserNavigationSource.AGENT
+        if (safeUrl != dismissedInterventionUrl) {
+            dismissedInterventionUrl = null
+        }
+        activeAgentNavigation = isAgentSource
+        if (isAgentSource) {
+            setAgentBanner("Agent navigating to $safeUrl")
+        }
         val d = delegate
         val deferred = if (d != null) CompletableDeferred<Unit>().also { pendingPageLoad = it } else null
-        runOnMainOrDirect {
-            d?.loadUrl(safeUrl)
-        }
-        _uiState.update { it.copy(currentUrl = safeUrl, lastBlockedNavigation = null) }
-        if (deferred != null) {
-            try {
-                val loaded = withTimeoutOrNull(waitForLoadMs.coerceIn(500L, 25_000L)) { deferred.await() } != null
-                if (!_uiState.value.needsHumanIntervention) {
-                    setAgentBanner(null)
-                }
-                val handoffSuffix = _uiState.value.humanInterventionReason?.let {
-                    " [HUMAN HANDOFF REQUIRED: $it]"
-                }.orEmpty()
-                if (loaded) "Navigated built-in browser to $safeUrl (page loaded)$handoffSuffix"
-                else "Navigated built-in browser to $safeUrl (still loading; you can call browser_read_page shortly)$handoffSuffix"
-            } finally {
-                if (pendingPageLoad === deferred) pendingPageLoad = null
+        try {
+            _uiState.update {
+                it.copy(
+                    currentUrl = safeUrl,
+                    lastBlockedNavigation = null,
+                    isAgentInitiatedHandoff = if (isAgentSource) it.isAgentInitiatedHandoff else false
+                )
             }
-        } else {
-            "Navigated built-in browser to $safeUrl"
+            runOnMainOrDirect {
+                d?.loadUrl(safeUrl)
+            }
+            if (deferred != null) {
+                try {
+                    val loaded = withTimeoutOrNull(waitForLoadMs.coerceIn(500L, 25_000L)) { deferred.await() } != null
+                    if (isAgentSource && !_uiState.value.needsHumanIntervention) {
+                        setAgentBanner(null)
+                    }
+                    val handoffSuffix = _uiState.value.humanInterventionReason?.let {
+                        " [HUMAN HANDOFF REQUIRED: $it]"
+                    }.orEmpty()
+                    if (loaded) "Navigated built-in browser to $safeUrl (page loaded)$handoffSuffix"
+                    else "Navigated built-in browser to $safeUrl (still loading; you can call browser_read_page shortly)$handoffSuffix"
+                } finally {
+                    if (pendingPageLoad === deferred) pendingPageLoad = null
+                }
+            } else {
+                "Navigated built-in browser to $safeUrl"
+            }
+        } finally {
+            activeAgentNavigation = false
         }
     }
 
     suspend fun readPageText(
         maxChars: Int = 6_000,
         focusQuery: String = "",
-        includeInteractiveElements: Boolean = true
+        includeInteractiveElements: Boolean = true,
+        fromAgent: Boolean = true
     ): Result<String> = webViewMutex.withLock {
-        readPageTextUnlocked(maxChars, focusQuery, includeInteractiveElements)
+        readPageTextUnlocked(maxChars, focusQuery, includeInteractiveElements, fromAgent)
     }
 
     private suspend fun readPageTextUnlocked(
         maxChars: Int = 6_000,
         focusQuery: String = "",
-        includeInteractiveElements: Boolean = true
+        includeInteractiveElements: Boolean = true,
+        fromAgent: Boolean = true
     ): Result<String> = runCatching {
         val d = delegate ?: return@runCatching _uiState.value.lastExtractedText.ifBlank {
             "Built-in browser WebView is unavailable in this environment (last URL: ${_uiState.value.currentUrl})."
         }
-        setAgentBanner("Agent reading current page...")
+        if (fromAgent) {
+            setAgentBanner("Agent reading current page...")
+        }
         val js = buildReadPageJs(includeInteractiveElements)
         val raw = withTimeoutOrNull(10_000L) {
             runOnMainOrDirect { d.evaluateJs(js) }
@@ -385,15 +478,51 @@ class BrowserController {
             focusQuery = focusQuery,
             includeInteractiveElements = includeInteractiveElements
         )
+        val detail = formatted.humanInterventionDetail
+        val effectiveUrl = formatted.url.ifBlank { _uiState.value.currentUrl }
+        val suppressed = detail != null && effectiveUrl.isNotBlank() && effectiveUrl == dismissedInterventionUrl
+        if (detail == null) {
+            dismissedInterventionUrl = null
+        }
         _uiState.update { cur ->
-            cur.copy(
-                currentUrl = formatted.url.ifBlank { cur.currentUrl },
-                title = formatted.title.ifBlank { cur.title },
-                lastExtractedText = formatted.renderedText,
-                needsHumanIntervention = formatted.humanInterventionReason != null,
-                humanInterventionReason = formatted.humanInterventionReason,
-                agentStatusBanner = formatted.humanInterventionReason
-            )
+            when {
+                detail != null && !suppressed -> {
+                    val agentHandoff = fromAgent || cur.isAgentInitiatedHandoff
+                    cur.copy(
+                        currentUrl = effectiveUrl,
+                        title = formatted.title.ifBlank { cur.title },
+                        lastExtractedText = formatted.renderedText,
+                        needsHumanIntervention = true,
+                        humanInterventionReason = detail.toolReason,
+                        humanInterventionKind = detail.kind,
+                        isAgentInitiatedHandoff = agentHandoff,
+                        agentStatusBanner = if (agentHandoff) {
+                            detail.toolReason
+                        } else {
+                            cur.agentStatusBanner?.takeUnless { it == cur.humanInterventionReason }
+                        }
+                    )
+                }
+                detail == null -> {
+                    cur.copy(
+                        currentUrl = effectiveUrl,
+                        title = formatted.title.ifBlank { cur.title },
+                        lastExtractedText = formatted.renderedText,
+                        needsHumanIntervention = false,
+                        humanInterventionReason = null,
+                        humanInterventionKind = null,
+                        isAgentInitiatedHandoff = false,
+                        agentStatusBanner = if (fromAgent) null else cur.agentStatusBanner?.takeUnless { it == cur.humanInterventionReason }
+                    )
+                }
+                else -> {
+                    cur.copy(
+                        currentUrl = effectiveUrl,
+                        title = formatted.title.ifBlank { cur.title },
+                        lastExtractedText = formatted.renderedText
+                    )
+                }
+            }
         }
         formatted.renderedText
     }
@@ -652,7 +781,7 @@ class BrowserController {
         val title: String,
         val url: String,
         val renderedText: String,
-        val humanInterventionReason: String?
+        val humanInterventionDetail: BrowserInterventionDetail?
     )
 
     private fun formatExtractedPage(
@@ -668,20 +797,20 @@ class BrowserController {
         } else null
 
         if (parsedObj == null) {
-            val wall = detectHumanIntervention(fallbackUrl, _uiState.value.title, trimmed, hasPasswordInput = false)
+            val detail = detectHumanInterventionDetail(fallbackUrl, _uiState.value.title, trimmed, hasPasswordInput = false)
             val textOut = buildString {
                 append(trimmed)
-                if (wall != null) {
+                if (detail != null) {
                     appendLine()
                     appendLine()
-                    append("[HUMAN HANDOFF REQUIRED] $wall")
+                    append("[HUMAN HANDOFF REQUIRED] ${detail.toolReason}")
                 }
             }
             return FormattedPageResult(
                 title = _uiState.value.title,
                 url = fallbackUrl,
                 renderedText = textOut,
-                humanInterventionReason = wall
+                humanInterventionDetail = detail
             )
         }
 
@@ -708,7 +837,7 @@ class BrowserController {
 
         val bodyText = WebResearchParser.selectRelevantPassages(rawText, focusQuery, maxChars)
         val elements = (parsedObj["elements"] as? JsonArray).orEmpty()
-        val wall = detectHumanIntervention(url, title, rawText, hasPassword)
+        val detail = detectHumanInterventionDetail(url, title, rawText, hasPassword)
 
         val rendered = buildString {
             if (title.isNotBlank()) appendLine("TITLE: $title")
@@ -742,9 +871,9 @@ class BrowserController {
                     appendLine()
                 }
             }
-            if (wall != null) {
+            if (detail != null) {
                 appendLine()
-                appendLine("[HUMAN HANDOFF REQUIRED] $wall (Persistent WebView cookies are preserved once you complete verification in the Live Browser overlay.)")
+                appendLine("[HUMAN HANDOFF REQUIRED] ${detail.toolReason} (Persistent WebView cookies are preserved once you complete verification in the Live Browser overlay.)")
             }
         }.trimEnd()
 
@@ -752,7 +881,7 @@ class BrowserController {
             title = title,
             url = url,
             renderedText = rendered,
-            humanInterventionReason = wall
+            humanInterventionDetail = detail
         )
     }
 
@@ -801,23 +930,52 @@ class BrowserController {
             "enter verification code"
         )
 
+        private val SIGNUP_BLOCK_URL_HINTS = listOf(
+            "signup_blocked",
+            "signup-blocked",
+            "registration_blocked"
+        )
+
+        private val SIGNUP_BLOCK_TEXT_HINTS = listOf(
+            "signup_blocked",
+            "code signup_blocked",
+            "sign up is blocked",
+            "signup is blocked",
+            "unable to sign up",
+            "account creation blocked",
+            "disallowed_useragent"
+        )
+
         /**
-         * Detects common anti-bot/CAPTCHA interstitials or login walls without bypassing them,
-         * returning a clear user-facing handoff message when manual intervention is needed.
+         * Detects common anti-bot/CAPTCHA interstitials, provider sign-up blocks, or login walls
+         * without bypassing them, returning structured detail for tool output and UI banners.
          */
-        fun detectHumanIntervention(
+        fun detectHumanInterventionDetail(
             url: String,
             title: String,
             bodyText: String,
             hasPasswordInput: Boolean = false
-        ): String? {
+        ): BrowserInterventionDetail? {
             val urlLower = url.lowercase()
             val titleLower = title.lowercase()
             val bodySample = bodyText.take(2_500).lowercase()
             val combined = "$titleLower\n$bodySample"
 
             if (CAPTCHA_SIGNALS.any { combined.contains(it) }) {
-                return "Anti-bot / CAPTCHA verification detected — open the Live Browser overlay to verify manually, then tap Resume Agent."
+                return BrowserInterventionDetail(
+                    kind = BrowserInterventionKind.CAPTCHA,
+                    toolReason = "Anti-bot / CAPTCHA verification detected — open the Live Browser overlay to verify manually, then tap Resume Agent."
+                )
+            }
+
+            val signupBlockInUrl = SIGNUP_BLOCK_URL_HINTS.any { urlLower.contains(it) }
+            val signupBlockInShortPage = bodyText.length < 1_800 &&
+                SIGNUP_BLOCK_TEXT_HINTS.any { combined.contains(it) }
+            if (signupBlockInUrl || signupBlockInShortPage) {
+                return BrowserInterventionDetail(
+                    kind = BrowserInterventionKind.SIGNUP_BLOCK,
+                    toolReason = "Provider blocked sign-up or embedded browser access — open the page in your system browser (and check if a VPN is active)."
+                )
             }
 
             val looksLikeLoginUrl = LOGIN_URL_HINTS.any { urlLower.contains(it) }
@@ -829,10 +987,24 @@ class BrowserController {
             val looksLikeLoginPrompt = LOGIN_TEXT_HINTS.any { combined.contains(it) }
 
             if (looksLikeLoginUrl || (hasPasswordInput && (looksLikeLoginTitle || looksLikeLoginPrompt || bodyText.length < 1_400))) {
-                return "Sign-in / authentication wall detected — open the Live Browser overlay to sign in manually, then tap Resume Agent."
+                return BrowserInterventionDetail(
+                    kind = BrowserInterventionKind.AUTH_WALL,
+                    toolReason = "Sign-in / authentication wall detected — open the Live Browser overlay to sign in manually, then tap Resume Agent."
+                )
             }
             return null
         }
+
+        /**
+         * Detects common anti-bot/CAPTCHA interstitials or login walls without bypassing them,
+         * returning a clear user-facing handoff message when manual intervention is needed.
+         */
+        fun detectHumanIntervention(
+            url: String,
+            title: String,
+            bodyText: String,
+            hasPasswordInput: Boolean = false
+        ): String? = detectHumanInterventionDetail(url, title, bodyText, hasPasswordInput)?.toolReason
 
         internal fun buildReadPageJs(includeInteractiveElements: Boolean): String {
             val extractElementsFlag = if (includeInteractiveElements) "true" else "false"

@@ -34,6 +34,7 @@ import com.localagent.app.ui.components.InChatOverlayTool
 import com.localagent.app.ui.designsystem.StudioBorders
 import com.localagent.app.ui.designsystem.StudioRadii
 import com.localagent.app.ui.designsystem.StudioSectionHeader
+import com.localagent.app.ui.theme.LocalAdaptiveLayout
 import com.localagent.app.ui.theme.LocalAgentColors
 
 private data class StarterIntent(
@@ -47,6 +48,7 @@ private data class StarterIntent(
  * Editorial Minimalist Studio Empty Start Screen (v1.4.5):
  * Centered calm hero, live workspace tool dock, 2x2 starter intent cards, and quick /skill / @model strip.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ChatEmptyState(
     activeModelLabel: String,
@@ -64,6 +66,7 @@ fun ChatEmptyState(
 ) {
     val cs = MaterialTheme.colorScheme
     val ext = LocalAgentColors
+    val adaptive = LocalAdaptiveLayout
 
     val starters = remember {
         listOf(
@@ -109,8 +112,12 @@ fun ChatEmptyState(
             )
         }
 
-        // Clean 3-pill live Studio Tool Strip
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        // Clean wrap-safe 3-pill live Studio Tool Strip
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
             StudioQuickToolPill(
                 icon = Icons.Default.Public,
                 label = "Browser",
@@ -159,11 +166,11 @@ fun ChatEmptyState(
                                 .clickable { onPromptPick(item.prompt) }
                         ) {
                             Column(
-                                modifier = Modifier.padding(12.dp),
+                                modifier = Modifier.padding(if (adaptive.isNarrow) 10.dp else 12.dp),
                                 verticalArrangement = Arrangement.spacedBy(5.dp)
                             ) {
                                 Icon(item.icon, contentDescription = null, tint = cs.primary, modifier = Modifier.size(18.dp))
-                                Text(item.title, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = cs.onSurface, maxLines = 1)
+                                Text(item.title, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = cs.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 Text(item.subtitle, fontSize = 11.sp, color = cs.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                         }
@@ -281,6 +288,7 @@ private fun StudioQuickToolPill(
         color = cs.surface,
         shape = RoundedCornerShape(StudioRadii.pill),
         modifier = modifier
+            .heightIn(min = 34.dp)
             .border(StudioBorders.hairline, ext.hairline, RoundedCornerShape(StudioRadii.pill))
             .clickable { onClick() }
     ) {
@@ -290,7 +298,15 @@ private fun StudioQuickToolPill(
             horizontalArrangement = Arrangement.spacedBy(5.dp)
         ) {
             Icon(icon, contentDescription = null, tint = cs.primary, modifier = Modifier.size(14.dp))
-            Text(label, fontSize = 12.sp, fontWeight = FontWeight.Medium, color = cs.onSurface)
+            Text(
+                text = label,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                color = cs.onSurface,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis
+            )
         }
     }
 }

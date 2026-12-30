@@ -21,6 +21,7 @@ import com.localagent.app.core.runtime.AutomationScheduler
 import com.localagent.app.core.runtime.ScheduledAutomationConfig
 import com.localagent.app.core.storage.BackupManager
 import com.localagent.app.core.theme.LauncherIconSwitcher
+import com.localagent.app.core.tools.BrowserNavigationSource
 import com.localagent.app.core.tools.ImageAttachmentHelper
 import com.localagent.app.core.llm.CloudProviderCatalog
 import com.localagent.app.core.llm.ComposerContextPin
@@ -2167,7 +2168,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         else if (trimmed.contains(".") && !trimmed.contains(" ")) "https://$trimmed"
         else "https://duckduckgo.com/?q=${java.net.URLEncoder.encode(trimmed, "UTF-8")}"
         viewModelScope.launch {
-            container.browserController.navigate(url, _uiState.value.policy).onFailure { err ->
+            container.browserController.navigate(
+                url = url,
+                policy = _uiState.value.policy,
+                source = BrowserNavigationSource.MANUAL
+            ).onFailure { err ->
                 _uiState.update { it.copy(statusBanner = "Navigation blocked: ${err.message}") }
             }
         }
@@ -2180,7 +2185,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun ingestCurrentBrowserPageToRag(collection: String = "default") {
         viewModelScope.launch {
-            val res = container.browserController.readPageText()
+            val res = container.browserController.readPageText(fromAgent = false)
             res.onSuccess { content ->
                 val state = container.browserController.uiState.value
                 val doc = withContext(Dispatchers.IO) {
@@ -2403,12 +2408,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun openExternalUrl(url: String) {
-        if (url.isBlank()) return
+        val safeUrl = sanitizeExternalHttpUrl(url)
+        if (safeUrl == null) {
+            _uiState.update { it.copy(statusBanner = "Cannot open invalid or non-HTTP(S) URL externally.") }
+            return
+        }
         runCatching {
-            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(safeUrl)).apply {
+                addCategory(Intent.CATEGORY_BROWSABLE)
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             getApplication<Application>().startActivity(intent)
+        }.onFailure { err ->
+            val msg = if (err is android.content.ActivityNotFoundException) {
+                "No external browser app found on this device."
+            } else {
+                "Unable to open external browser: ${err.message ?: "unknown error"}"
+            }
+            _uiState.update { it.copy(statusBanner = msg) }
         }
     }
 
@@ -4063,4 +4080,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         const val SHORTCUT_VOICE_ASK = "com.localagent.app.SHORTCUT_VOICE_ASK"
         const val SHORTCUT_QUICK_TERMINAL = "com.localagent.app.SHORTCUT_QUICK_TERMINAL"
     }
+}
+
+/**
+ * Validates and normalizes a URL before handing it off to Android's external browser (`ACTION_VIEW`).
+ * Strictly permits only `http://` and `https://` URLs with a non-blank host and no control/whitespace
+ * characters; rejects `javascript:`, `file:`, `content:`, `intent:`, `data:`, `about:blank`, etc.
+ */
+fun sanitizeExternalHttpUrl(rawUrl: String): String? {
+    val trimmed = rawUrl.trim()
+    if (trimmed.isEmpty()) return null
+    if (trimmed.any { it.isISOControl() || it.isWhitespace() }) return null
+    val uri = runCatching { java.net.URI(trimmed) }.getOrNull() ?: return null
+    val scheme = uri.scheme?.lowercase() ?: return null
+    if (scheme != "http" && scheme != "https") return null
+    val host = uri.host?.trim().orEmpty()
+    if (host.isBlank()) return null
+    return trimmed
 }

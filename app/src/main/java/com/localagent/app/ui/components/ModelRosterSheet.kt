@@ -43,7 +43,7 @@ import com.localagent.app.ui.theme.LocalAgentColors
 /**
  * Antigravity-style Multi-API & Multi-Model Roster Bottom Sheet (`[✦ Model ▾]`):
  * - Clipboard API-key auto-detect banner (1-tap Connect!)
- * - 1-Tap "Get Free Key" strip opening signup pages directly inside the in-chat Live Browser overlay
+ * - 1-Tap "Get Free Key" strip opening signup pages in the user's system browser (for full OAuth & passkey support)
  * - Paste-Key-Only Quick Connect supporting multiple keys per provider without overwriting
  * - Collapsible Plan / Act / Subagent Role Routing card
  * - Searchable grouped models per connected API with 1-tap Activate, `+ @Chat`, live `/models` star-pinning, and health/cooldown badges.
@@ -197,8 +197,8 @@ fun AntigravityModelRosterSheet(
                             )
                         }
 
-                        // 1-Tap "Get Free Key" in-chat Live Browser pills
-                        Text("Get Free API Key (opens in-chat browser — copy key & return):", fontSize = 10.5.sp, color = cs.onSurfaceVariant)
+                        // 1-Tap "Get Free Key" system-browser pills (aligned with ProvidersHubTab for OAuth/passkey support)
+                        Text("Get Free API Key (opens in your browser — copy key & paste above):", fontSize = 10.5.sp, color = cs.onSurfaceVariant)
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -208,11 +208,11 @@ fun AntigravityModelRosterSheet(
                             CloudProviderCatalog.freeKeyGrabberPresets.forEach { preset ->
                                 AssistChip(
                                     onClick = {
-                                        onDismiss()
                                         onOpenKeyUrlInBrowser(preset.keySignupUrl)
                                     },
                                     label = { Text(preset.shortName, fontSize = 11.sp) },
-                                    leadingIcon = { Icon(Icons.Default.Key, contentDescription = null, modifier = Modifier.size(13.dp)) }
+                                    leadingIcon = { Icon(Icons.Default.Key, contentDescription = null, modifier = Modifier.size(13.dp)) },
+                                    trailingIcon = { Icon(Icons.Default.ArrowOutward, contentDescription = null, modifier = Modifier.size(12.dp)) }
                                 )
                             }
                         }
