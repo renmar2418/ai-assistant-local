@@ -8,8 +8,8 @@ android {
     namespace = "com.pocket.app"
     compileSdk = 36
 
-    val propVersionName = (project.findProperty("versionName") as String?)?.takeIf { it.isNotBlank() } ?: "1.4.17"
-    val propVersionCode = (project.findProperty("versionCode") as String?)?.toIntOrNull() ?: 10417
+    val propVersionName = (project.findProperty("versionName") as String?)?.takeIf { it.isNotBlank() } ?: "1.4.18"
+    val propVersionCode = (project.findProperty("versionCode") as String?)?.toIntOrNull() ?: 10418
 
     val keystorePath = System.getenv("KEYSTORE_PATH")
     val keystorePassword = System.getenv("KEYSTORE_PASSWORD")

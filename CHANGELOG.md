@@ -4,6 +4,27 @@ All notable changes to **Pocket** (formerly *AI Assistant Local*) are documented
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and uses [Semantic Versioning](https://semver.org/).
 
+## [1.4.18] - 2026-12-31
+
+**Antigravity-Style `.pocket/{config, pocket, sandbox}` Architecture, Auto-Lazy MCP Schemas & Unified Plugin Bundles**
+
+### Added
+- **Dedicated `.pocket/{config, pocket, sandbox}` Architecture (`PocketPaths.kt`, `PocketMigrationManager.kt`, `PocketRuntimeStores.kt`):**
+  - Cleanly separates Pocket's portable user configuration (`.pocket/config/`), runtime app data (`.pocket/pocket/`), and isolated execution sandboxes (`.pocket/sandbox/`) from user coding/project files in `workspace/`.
+  - Added idempotent one-time startup migration with `.pocket/config/.migrated` receipt that safely copies legacy `workspace/.harness/` data and `traces/` without overwriting newer `.pocket/` files.
+  - Added per-conversation `.pocket/pocket/brain/<threadId>/` folders containing artifacts, `scratch/`, `.user_uploaded/`, `browser_sandbox/{uploads,references}/`, and `.system_generated/{logs/transcript.jsonl, logs/transcript_full.jsonl, steps/<step>/, messages/, tasks/}`.
+  - Added SHA-256 deduplicated `MediaCasStore` (`.pocket/pocket/media_cas/cas/`), uncaught-exception `CrashLogStore` (`.pocket/pocket/crashes/`), per-thread `AnnotationStore` (`.pocket/pocket/annotations/`), `BuiltinManifestManager` (`.pocket/pocket/builtin/{.manifest,.checksum}`), and `PersistentTerminalStore` (`.pocket/pocket/persistent_terminals/`).
+- **Smart Auto-Lazy MCP Disk Schemas & `call_mcp_tool` (`McpClientManager.kt`, `HarnessPromptBuilder.kt`):**
+  - Caches every connected MCP server's `<toolName>.json`, `instructions.md`, and `_index.json` under `.pocket/pocket/mcp/<server>/` and syncs non-secret server definitions to `.pocket/config/mcp_config.json` (keeping auth headers strictly in Android Keystore).
+  - Keeps small MCP servers (≤ 6 tools) eager in the prompt and automatically switches larger remote servers to lazy loading behind `call_mcp_tool` + on-demand schema reading to save prompt tokens.
+- **3-Tier Config Precedence & Unified Plugin Bundles (`SkillEngine.kt`, `PluginMarketplaceRepository.kt`, `CustomAgentRegistry.kt`, `PersonaEngine.kt`, `OutputStyleEngine.kt`, `CustomThemeManager.kt`, `HookEngine.kt`, `UnifiedRulesAndMemoryEngine.kt`):**
+  - Enforces 3-tier Antigravity precedence (`pocket/builtin/` < global `.pocket/config/` < workspace `.agents/`, `.claude/`, `.harness/`).
+  - Installs Marketplace skills and MCP presets as structured plugin bundles under `.pocket/config/plugins/<id>/` (`plugin.json`, `README.md`, `skills/<slug>/SKILL.md`, `mcp_config.json`) with isolated `.pocket/pocket/plugin_data/<id>/` state and disk-cached custom catalogs in `.pocket/pocket/cache/marketplaces/`.
+- **Guarded `.pocket/` Access, Second SAF Root & In-App Files Browser (`FileAccessManager.kt`, `ControlsNode.kt`, `WorkspaceDocumentsProvider.kt`, `FilesRagScreen.kt`, `BackupManager.kt`, `file_paths.xml`):**
+  - Allows guarded agent reads/writes on `.pocket/` virtual paths while enforcing read-only protection on `.system_generated/`, `mcp/`, `builtin/`, `media_cas/`, `crashes/`, and `.migrated`, approval gates on sensitive `.pocket/config/` files, and hard blocking of secrets/DBs.
+  - Exposes a second hardened Android SAF root (`Pocket Harness (.pocket)`) plus an in-app **Workspace / Pocket (.pocket)** toggle in the Files tab, and updates `BackupManager` to round-trip both `.pocket/config/` and legacy `.harness/` archives.
+  - Updated `.github/workflows/release.yml` so stable `v*.*.*` tag pushes publish directly as Official **Latest** releases (non-draft) while `-beta`/`-rc` tags remain Pre-releases.
+
 ## [1.4.17] - 2026-12-31
 
 **Pocket Rebrand, Cloud/LAN-Only Slim Engine & Plain-Language Mobile AI Harness UX**

@@ -172,7 +172,7 @@ class V1414ClaudeAntigravityParityTest {
         UnifiedRulesAndMemoryEngine.saveAutoMemoryNote(wtDir, "Keep R8 Room constructors pinned", topic = "r8")
         val parentBullets = UnifiedRulesAndMemoryEngine.loadAllMemoryBullets(ws)
         assertTrue(parentBullets.any { it.first == "memory/r8.md" && it.second.contains("R8 Room constructors") })
-        assertTrue(File(ws, ".harness/memory/MEMORY.md").exists())
+        assertTrue(File(com.pocket.app.core.storage.PocketPaths.forWorkspace(ws).memoryTopicsDir, "MEMORY.md").exists())
 
         // Diff-gated /init blueprint
         File(ws, "AGENTS.md").writeText("# Custom Lock\n- Keep micro versioning.\n")

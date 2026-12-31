@@ -281,7 +281,7 @@ class HarnessUpgradeTest {
             val events = engine.startRun("t-meta", "plan and remember", PermissionPolicy(mode = PermissionMode.UNRESTRICTED)).toList()
             assertTrue(events.any { it is GraphStreamEvent.PlanUpdated })
             assertTrue(events.any { it is GraphStreamEvent.RunCompleted })
-            assertTrue(File(ws, ".harness/memory.md").exists())
+            assertTrue(com.pocket.app.core.storage.PocketPaths.forWorkspace(ws).memoryFile.exists())
 
             val sysPrompt = HarnessPromptBuilder.buildSystemPrompt(
                 state = engine.getLatestState("t-meta")!!,

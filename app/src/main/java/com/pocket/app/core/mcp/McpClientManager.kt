@@ -5,6 +5,7 @@ import com.pocket.app.core.model.McpServerHealth
 import com.pocket.app.core.model.ToolCategory
 import com.pocket.app.core.model.ToolRiskLevel
 import com.pocket.app.core.storage.McpServerConfigStore
+import com.pocket.app.core.storage.PocketPaths
 import com.pocket.app.core.tools.AgentTool
 import com.pocket.app.core.tools.FileAccessManager
 import com.pocket.app.core.tools.ToolDefinition
@@ -16,12 +17,14 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.*
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.File
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
@@ -61,7 +64,27 @@ data class McpDiscoveredToolInfo(
     val remoteName: String,
     val description: String,
     val riskLevel: ToolRiskLevel,
-    val inputSchemaJson: String
+    val inputSchemaJson: String,
+    val isLazy: Boolean = false,
+    val schemaVirtualPath: String = ""
+)
+
+@Serializable
+data class PortableMcpServerEntry(
+    val id: String,
+    val name: String,
+    val endpointUrl: String,
+    val enabled: Boolean = true,
+    val hasAuthHeader: Boolean = false
+)
+
+@Serializable
+data class CachedMcpServerIndex(
+    val serverId: String,
+    val serverName: String,
+    val eagerTools: List<String> = emptyList(),
+    val lazyTools: List<String> = emptyList(),
+    val updatedAtMs: Long = System.currentTimeMillis()
 )
 
 class HttpMcpClient(
@@ -180,9 +203,12 @@ class McpClientManager(
     val localServer: LocalMcpServer,
     private val serverConfigStore: McpServerConfigStore,
     private val toolRegistry: ToolRegistry,
-    private val httpClient: OkHttpClient = HttpMcpClient.sharedHttpClient
+    private val httpClient: OkHttpClient = HttpMcpClient.sharedHttpClient,
+    private val pocketPaths: PocketPaths? = null,
+    private val lazyToolThreshold: Int = DEFAULT_LAZY_TOOL_THRESHOLD
 ) {
     private val json = Json { ignoreUnknownKeys = true }
+    private val prettyJson = Json { ignoreUnknownKeys = true; prettyPrint = true; encodeDefaults = true }
     private val refreshMutex = Mutex()
     private val _discoveredTools = CopyOnWriteArrayList<String>()
     private val _discoveredToolInfos = CopyOnWriteArrayList<McpDiscoveredToolInfo>()
@@ -190,12 +216,59 @@ class McpClientManager(
     private val _discoveredPrompts = CopyOnWriteArrayList<McpDiscoveredPrompt>()
     private val _serverHealth = ConcurrentHashMap<String, McpServerHealth>()
     private val _activeTransports = ConcurrentHashMap<String, McpTransport>()
+    private val _lazyToolExecutors = ConcurrentHashMap<String, AgentTool>()
 
     fun discoveredToolNames(): List<String> = _discoveredTools.toList()
     fun discoveredToolInfos(): List<McpDiscoveredToolInfo> = _discoveredToolInfos.toList()
     fun discoveredResources(): List<McpDiscoveredResource> = _discoveredResources.toList()
     fun discoveredPrompts(): List<McpDiscoveredPrompt> = _discoveredPrompts.toList()
     fun serverHealth(): Map<String, McpServerHealth> = _serverHealth.toMap()
+
+    /**
+     * Syncs non-secret MCP server definitions into `.pocket/config/mcp_config.json`
+     * (secrets remain strictly in Android Keystore / encrypted SQLite).
+     */
+    fun syncPortableMcpConfigJson() {
+        val paths = pocketPaths ?: return
+        runCatching {
+            val entries = serverConfigStore.listServers().map { srv ->
+                PortableMcpServerEntry(
+                    id = srv.id,
+                    name = srv.name,
+                    endpointUrl = srv.endpointUrl,
+                    enabled = srv.enabled,
+                    hasAuthHeader = srv.authHeader.isNotBlank()
+                )
+            }
+            paths.mcpConfigJsonFile.parentFile?.mkdirs()
+            paths.mcpConfigJsonFile.writeText(prettyJson.encodeToString(entries) + "\n", Charsets.UTF_8)
+        }
+    }
+
+    /**
+     * Builds the compact Antigravity-style MCP catalog (`Eager:` vs `Lazy:`) referencing
+     * `.pocket/pocket/mcp/<server>/<tool>.json` schema files so large MCP servers do not bloat prompts.
+     */
+    fun buildLazyMcpCatalogPrompt(): String {
+        val infos = _discoveredToolInfos.toList()
+        if (infos.none { it.isLazy }) return ""
+        val byServer = infos.groupBy { it.serverId }
+        return buildString {
+            appendLine("MCP Servers (lazy schemas cached in `.pocket/pocket/mcp/<server>/<tool>.json` — read schema with `file_read`, invoke via `call_mcp_tool`):")
+            byServer.forEach { (sid, tools) ->
+                val eager = tools.filterNot { it.isLazy }
+                val lazy = tools.filter { it.isLazy }
+                if (lazy.isEmpty()) return@forEach
+                appendLine("# $sid")
+                if (eager.isNotEmpty()) {
+                    appendLine("Eager:")
+                    eager.forEach { appendLine(it.remoteName) }
+                }
+                appendLine("Lazy:")
+                lazy.forEach { appendLine(it.remoteName) }
+            }
+        }.trimEnd()
+    }
 
     suspend fun resolvePrompt(serverId: String, promptName: String, focusArg: String = ""): Result<String> = runCatching {
         val transport = _activeTransports[serverId]
@@ -231,6 +304,7 @@ class McpClientManager(
 
     suspend fun testInvokeTool(registeredToolName: String, argumentsJson: String): Result<String> = runCatching {
         val tool = toolRegistry.get(registeredToolName)
+            ?: _lazyToolExecutors[registeredToolName]
             ?: throw IllegalArgumentException("MCP tool '$registeredToolName' not registered.")
         val res = tool.execute(argumentsJson.ifBlank { "{}" }, ToolExecutionContext("mcp-explorer", com.pocket.app.core.model.PermissionPolicy()))
         if (res.success) res.output else throw IllegalStateException(res.errorMessage ?: "Tool returned error")
@@ -252,12 +326,15 @@ class McpClientManager(
 
     suspend fun refreshAndRegisterAll(): List<String> = refreshMutex.withLock {
         toolRegistry.unregisterByPrefix("mcp_")
+        toolRegistry.unregisterByPrefix("call_mcp_tool")
+        syncPortableMcpConfigJson()
         val newlyDiscovered = mutableListOf<String>()
         val newInfos = mutableListOf<McpDiscoveredToolInfo>()
         val newResources = mutableListOf<McpDiscoveredResource>()
         val newPrompts = mutableListOf<McpDiscoveredPrompt>()
         val newHealth = LinkedHashMap<String, McpServerHealth>()
         val nextTransports = LinkedHashMap<String, McpTransport>()
+        val nextLazyExecutors = LinkedHashMap<String, AgentTool>()
 
         val transports = mutableListOf<McpTransport>(localServer)
         serverConfigStore.listServers().filter { it.enabled }.forEach { cfg ->
@@ -288,6 +365,8 @@ class McpClientManager(
                     error("tools/list failed: ${listResp.error.message}")
                 }
                 val toolsArr = listResp.result?.jsonObject?.get("tools")?.jsonArray ?: JsonArray(emptyList())
+                val isServerLazy = transport.serverId != "local" && toolsArr.size > lazyToolThreshold
+                val serverInfos = mutableListOf<McpDiscoveredToolInfo>()
                 var count = 0
                 for (elem in toolsArr) {
                     val desc = json.decodeFromJsonElement<McpToolDescriptor>(elem)
@@ -302,58 +381,75 @@ class McpClientManager(
                         destructiveHint = destructiveHint
                     )
                     val isVerifiedReadOnly = (readOnlyHint == true && destructiveHint != true)
-                    toolRegistry.register(
-                        object : AgentTool {
-                            override val definition = ToolDefinition(
-                                name = regName,
-                                description = "[MCP:${transport.serverName}] ${desc.description}",
-                                category = ToolCategory.MCP,
-                                riskLevel = risk,
-                                parametersSchemaJson = desc.inputSchema.toString(),
-                                readOnlyVerified = isVerifiedReadOnly
+                    val agentTool = object : AgentTool {
+                        override val definition = ToolDefinition(
+                            name = regName,
+                            description = "[MCP:${transport.serverName}] ${desc.description}",
+                            category = ToolCategory.MCP,
+                            riskLevel = risk,
+                            parametersSchemaJson = desc.inputSchema.toString(),
+                            readOnlyVerified = isVerifiedReadOnly
+                        )
+                        override suspend fun execute(argumentsJson: String, context: ToolExecutionContext): ToolResult {
+                            val argsObj = runCatching { json.parseToJsonElement(argumentsJson).jsonObject }.getOrDefault(buildJsonObject {})
+                            val callResp = transport.send(
+                                JsonRpcRequest(
+                                    id = UUID.randomUUID().toString(),
+                                    method = "tools/call",
+                                    params = buildJsonObject {
+                                        put("name", desc.name)
+                                        put("arguments", argsObj)
+                                    }
+                                )
                             )
-                            override suspend fun execute(argumentsJson: String, context: ToolExecutionContext): ToolResult {
-                                val argsObj = runCatching { json.parseToJsonElement(argumentsJson).jsonObject }.getOrDefault(buildJsonObject {})
-                                val callResp = transport.send(
-                                    JsonRpcRequest(
-                                        id = UUID.randomUUID().toString(),
-                                        method = "tools/call",
-                                        params = buildJsonObject {
-                                            put("name", desc.name)
-                                            put("arguments", argsObj)
-                                        }
-                                    )
-                                )
-                                if (callResp.error != null) {
-                                    return ToolResult(false, "", callResp.error.message)
-                                }
-                                val resObj = callResp.result?.jsonObject
-                                val isError = resObj?.get("isError")?.jsonPrimitive?.booleanOrNull == true
-                                val formatted = formatToolCallContent(resObj?.get("content")?.jsonArray)
-                                return ToolResult(
-                                    success = !isError,
-                                    output = formatted,
-                                    errorMessage = if (isError) formatted else null,
-                                    untrustedContent = transport.serverId != "local",
-                                    containsPrivateData = transport.serverId == "local"
-                                )
+                            if (callResp.error != null) {
+                                return ToolResult(false, "", callResp.error.message)
                             }
+                            val resObj = callResp.result?.jsonObject
+                            val isError = resObj?.get("isError")?.jsonPrimitive?.booleanOrNull == true
+                            val formatted = formatToolCallContent(resObj?.get("content")?.jsonArray)
+                            return ToolResult(
+                                success = !isError,
+                                output = formatted,
+                                errorMessage = if (isError) formatted else null,
+                                untrustedContent = transport.serverId != "local",
+                                containsPrivateData = transport.serverId == "local"
+                            )
                         }
+                    }
+
+                    val schemaPath = writeToolSchemaToDisk(
+                        serverId = transport.serverId,
+                        serverName = transport.serverName,
+                        desc = desc,
+                        riskLevel = risk,
+                        readOnlyVerified = isVerifiedReadOnly,
+                        isLazy = isServerLazy
+                    )
+
+                    if (isServerLazy) {
+                        nextLazyExecutors[regName] = agentTool
+                    } else {
+                        toolRegistry.register(agentTool)
+                    }
+
+                    val info = McpDiscoveredToolInfo(
+                        registeredName = regName,
+                        serverId = transport.serverId,
+                        serverName = transport.serverName,
+                        remoteName = desc.name,
+                        description = desc.description,
+                        riskLevel = risk,
+                        inputSchemaJson = desc.inputSchema.toString(),
+                        isLazy = isServerLazy,
+                        schemaVirtualPath = schemaPath
                     )
                     newlyDiscovered.add(regName)
-                    newInfos.add(
-                        McpDiscoveredToolInfo(
-                            registeredName = regName,
-                            serverId = transport.serverId,
-                            serverName = transport.serverName,
-                            remoteName = desc.name,
-                            description = desc.description,
-                            riskLevel = risk,
-                            inputSchemaJson = desc.inputSchema.toString()
-                        )
-                    )
+                    newInfos.add(info)
+                    serverInfos.add(info)
                     count++
                 }
+                writeServerInstructionsAndIndex(transport.serverId, transport.serverName, serverInfos)
 
                 // MCP spec-compliant resources/list discovery (only when server advertises resources capability or is local)
                 val advertisesResources = transport is LocalMcpServer ||
@@ -440,13 +536,18 @@ class McpClientManager(
             )
         }
 
-        // Register built-in MCP resource navigation tools when any MCP server is connected
+        // Register built-in MCP resource navigation tools and `call_mcp_tool` when MCP servers are connected
         if (nextTransports.isNotEmpty()) {
             registerResourceTools()
+        }
+        if (nextLazyExecutors.isNotEmpty()) {
+            registerLazyInvokerTool()
         }
 
         _activeTransports.clear()
         _activeTransports.putAll(nextTransports)
+        _lazyToolExecutors.clear()
+        _lazyToolExecutors.putAll(nextLazyExecutors)
         _discoveredTools.clear()
         _discoveredTools.addAll(newlyDiscovered)
         _discoveredToolInfos.clear()
@@ -458,6 +559,114 @@ class McpClientManager(
         _serverHealth.clear()
         _serverHealth.putAll(newHealth)
         newlyDiscovered.toList()
+    }
+
+    private fun writeToolSchemaToDisk(
+        serverId: String,
+        serverName: String,
+        desc: McpToolDescriptor,
+        riskLevel: ToolRiskLevel,
+        readOnlyVerified: Boolean,
+        isLazy: Boolean
+    ): String {
+        val paths = pocketPaths ?: return ""
+        return runCatching {
+            val dir = paths.mcpServerSchemaDir(serverId)
+            val fileName = "${PocketPaths.safeSlug(desc.name, fallback = "tool")}.json"
+            val target = File(dir, fileName)
+            val schemaObj = buildJsonObject {
+                put("serverId", serverId)
+                put("serverName", serverName)
+                put("name", desc.name)
+                put("description", desc.description)
+                put("riskLevel", riskLevel.name)
+                put("readOnlyVerified", readOnlyVerified)
+                put("mode", if (isLazy) "lazy" else "eager")
+                put("inputSchema", desc.inputSchema)
+            }
+            target.writeText(prettyJson.encodeToString(schemaObj) + "\n", Charsets.UTF_8)
+            paths.toVirtualPath(target) ?: target.absolutePath
+        }.getOrDefault("")
+    }
+
+    private fun writeServerInstructionsAndIndex(
+        serverId: String,
+        serverName: String,
+        infos: List<McpDiscoveredToolInfo>
+    ) {
+        val paths = pocketPaths ?: return
+        runCatching {
+            val dir = paths.mcpServerSchemaDir(serverId)
+            val eager = infos.filterNot { it.isLazy }
+            val lazy = infos.filter { it.isLazy }
+            val md = buildString {
+                appendLine("# MCP Server: $serverName (`$serverId`)")
+                appendLine()
+                appendLine("- Total tools: ${infos.size} (${eager.size} eager, ${lazy.size} lazy)")
+                appendLine("- Schema directory: `.pocket/pocket/mcp/${dir.name}/`")
+                if (lazy.isNotEmpty()) {
+                    appendLine("- Read `<toolName>.json` with `file_read` before invoking lazy tools via `call_mcp_tool`.")
+                }
+                appendLine()
+                infos.forEach { info ->
+                    val tag = if (info.isLazy) "lazy" else "eager"
+                    appendLine("- `${info.remoteName}` [$tag, ${info.riskLevel.name}]: ${info.description}")
+                }
+            }
+            File(dir, "instructions.md").writeText(md, Charsets.UTF_8)
+            File(dir, "_index.json").writeText(
+                prettyJson.encodeToString(
+                    CachedMcpServerIndex(
+                        serverId = serverId,
+                        serverName = serverName,
+                        eagerTools = eager.map { it.remoteName },
+                        lazyTools = lazy.map { it.remoteName }
+                    )
+                ) + "\n",
+                Charsets.UTF_8
+            )
+        }
+    }
+
+    private fun registerLazyInvokerTool() {
+        toolRegistry.register(
+            object : AgentTool {
+                override val definition = ToolDefinition(
+                    name = "call_mcp_tool",
+                    description = "Call a lazy-loaded MCP tool by serverName and toolName. Read `.pocket/pocket/mcp/<server>/<tool>.json` first to verify required arguments.",
+                    category = ToolCategory.MCP,
+                    riskLevel = ToolRiskLevel.NETWORK_WRITE,
+                    parametersSchemaJson = """{"type":"object","properties":{"serverName":{"type":"string","description":"MCP server ID or name"},"toolName":{"type":"string","description":"Remote MCP tool name"},"arguments":{"type":"object","description":"JSON arguments matching the tool's schema file"}},"required":["serverName","toolName"]}"""
+                )
+                override suspend fun execute(argumentsJson: String, context: ToolExecutionContext): ToolResult {
+                    val root = runCatching { json.parseToJsonElement(argumentsJson).jsonObject }.getOrNull()
+                        ?: return ToolResult(false, "", "Invalid JSON arguments for call_mcp_tool")
+                    val srvQuery = (root["serverName"] ?: root["ServerName"] ?: root["serverId"])
+                        ?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                    val toolQuery = (root["toolName"] ?: root["ToolName"])
+                        ?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                    if (srvQuery.isBlank() || toolQuery.isBlank()) {
+                        return ToolResult(false, "", "Both 'serverName' and 'toolName' are required.")
+                    }
+                    val matchedInfo = _discoveredToolInfos.firstOrNull { info ->
+                        (info.serverId.equals(srvQuery, ignoreCase = true) ||
+                            info.serverName.equals(srvQuery, ignoreCase = true) ||
+                            PocketPaths.safeSlug(info.serverId).equals(PocketPaths.safeSlug(srvQuery), ignoreCase = true)) &&
+                            (info.remoteName.equals(toolQuery, ignoreCase = true) ||
+                                info.registeredName.equals(toolQuery, ignoreCase = true))
+                    } ?: return ToolResult(
+                        false,
+                        "",
+                        "MCP tool '$srvQuery/$toolQuery' not found. Inspect `.pocket/pocket/mcp/` or run MCP refresh."
+                    )
+                    val innerArgs = (root["arguments"] ?: root["Arguments"])?.toString() ?: "{}"
+                    val executor = _lazyToolExecutors[matchedInfo.registeredName]
+                        ?: toolRegistry.get(matchedInfo.registeredName)
+                        ?: return ToolResult(false, "", "Executor for '${matchedInfo.registeredName}' unavailable.")
+                    return executor.execute(innerArgs, context)
+                }
+            }
+        )
     }
 
     private fun registerResourceTools() {
@@ -507,6 +716,8 @@ class McpClientManager(
     private fun sanitize(value: String): String = value.lowercase().replace(Regex("[^a-z0-9_]+"), "_").trim('_')
 
     companion object {
+        const val DEFAULT_LAZY_TOOL_THRESHOLD = 6
+
         val serverPresets: List<McpServerPreset> = listOf(
             McpServerPreset(
                 id = "context7",

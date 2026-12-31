@@ -2,9 +2,11 @@ package com.pocket.app.core.marketplace
 
 import com.pocket.app.core.model.McpServerConfig
 import com.pocket.app.core.storage.McpServerConfigStore
+import com.pocket.app.core.storage.PocketPaths
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -39,18 +41,42 @@ data class CustomMarketplaceManifest(
     val items: List<MarketplaceItem> = emptyList()
 )
 
+@Serializable
+data class PocketPluginManifest(
+    val id: String,
+    val name: String,
+    val version: String = "1.0.0",
+    val kind: String = "SKILL",
+    val description: String = "",
+    val enabled: Boolean = true,
+    val skillsDir: String = "",
+    val mcpConfigFile: String = "",
+    val installedAtMs: Long = System.currentTimeMillis()
+)
+
+@Serializable
+data class PluginMcpEntry(
+    val id: String,
+    val name: String,
+    val endpointUrl: String,
+    val enabled: Boolean = true
+)
+
 /**
  * Smart Android Plugin & Customizations Marketplace Repository:
  * - Curated `Built for Android`, `Developer & Web MCPs`, and `Skills & Workflows` shelves
- * - Supports importing external JSON marketplace catalogs over HTTPS
- * - 1-tap install/remove directly persists MCP endpoints into [McpServerConfigStore]
- *   or writes real Markdown skills into `<workspace>/.harness/skills/`
+ * - Supports importing external JSON marketplace catalogs over HTTPS with disk caching in
+ *   `.pocket/pocket/cache/marketplaces/`
+ * - 1-tap install/remove creates real `.gemini`-style plugin bundles under
+ *   `.pocket/config/plugins/<id>/` (`plugin.json`, `README.md`, `skills/<slug>/SKILL.md`,
+ *   `mcp_config.json`) + isolated runtime state dir `.pocket/pocket/plugin_data/<id>/`
  */
 class PluginMarketplaceRepository(
     private val workspaceDir: File,
-    private val mcpServerConfigStore: McpServerConfigStore
+    private val mcpServerConfigStore: McpServerConfigStore,
+    private val pocketPaths: PocketPaths = PocketPaths.forWorkspace(workspaceDir)
 ) {
-    private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+    private val json = Json { ignoreUnknownKeys = true; prettyPrint = true; encodeDefaults = true }
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)
@@ -58,16 +84,34 @@ class PluginMarketplaceRepository(
 
     private val customItems = mutableListOf<MarketplaceItem>()
 
+    init {
+        loadCachedCustomCatalogs()
+    }
+
     fun catalogItems(): List<MarketplaceItem> = BUILTIN_CATALOG + customItems
+
+    fun listInstalledPluginManifests(): List<PocketPluginManifest> {
+        return pocketPaths.pluginsDir
+            .takeIf { it.exists() && it.isDirectory }
+            ?.listFiles { f -> f.isDirectory }
+            ?.sortedBy { it.name.lowercase() }
+            ?.mapNotNull { dir ->
+                val mf = File(dir, "plugin.json")
+                if (!mf.exists() || !mf.isFile) return@mapNotNull null
+                runCatching { json.decodeFromString<PocketPluginManifest>(mf.readText(Charsets.UTF_8)) }.getOrNull()
+            }
+            .orEmpty()
+    }
 
     fun isInstalled(item: MarketplaceItem): Boolean = when (item.kind) {
         MarketplaceItemKind.BUILT_IN_ANDROID -> true
         MarketplaceItemKind.MCP_SERVER -> mcpServerConfigStore.listServers().any {
             it.id == "mkt_${item.id}" || it.endpointUrl.equals(item.mcpEndpointUrl, ignoreCase = true)
-        }
+        } || File(pluginDirFor(item), "plugin.json").exists()
         MarketplaceItemKind.SKILL -> {
-            val file = skillFileFor(item)
-            file.exists() && file.isFile
+            File(pluginDirFor(item), "plugin.json").exists() ||
+                globalSkillFileFor(item).exists() ||
+                legacySkillFileFor(item).exists()
         }
     }
 
@@ -84,23 +128,68 @@ class PluginMarketplaceRepository(
                         enabled = true
                     )
                 )
-                "Installed MCP preset '${item.name}'. Refresh MCP tools to connect."
+                val pDir = pluginDirFor(item).apply { mkdirs() }
+                pocketPaths.pluginDataDirFor(item.id)
+                File(pDir, "mcp_config.json").writeText(
+                    json.encodeToString(
+                        listOf(
+                            PluginMcpEntry(
+                                id = "mkt_${item.id}",
+                                name = item.name,
+                                endpointUrl = item.mcpEndpointUrl,
+                                enabled = true
+                            )
+                        )
+                    ),
+                    Charsets.UTF_8
+                )
+                File(pDir, "README.md").writeText("# ${item.name}\n\n${item.description}\n", Charsets.UTF_8)
+                File(pDir, "plugin.json").writeText(
+                    json.encodeToString(
+                        PocketPluginManifest(
+                            id = item.id,
+                            name = item.name,
+                            version = item.version,
+                            kind = item.kind.name,
+                            description = item.description,
+                            mcpConfigFile = "mcp_config.json"
+                        )
+                    ),
+                    Charsets.UTF_8
+                )
+                "Installed MCP plugin '${item.name}' in .pocket/config/plugins/${pDir.name}/. Refresh MCP tools to connect."
             }
             MarketplaceItemKind.SKILL -> {
-                val target = skillFileFor(item)
-                target.parentFile?.mkdirs()
-                target.writeText(item.skillPromptBody.ifBlank {
+                val pDir = pluginDirFor(item).apply { mkdirs() }
+                pocketPaths.pluginDataDirFor(item.id)
+                val slug = PocketPaths.safeSlug(item.skillCommand.ifBlank { item.id }, fallback = "skill")
+                val skillFile = File(File(File(pDir, "skills"), slug).apply { mkdirs() }, "SKILL.md")
+                skillFile.writeText(item.skillPromptBody.ifBlank {
                     """
                     ---
                     name: ${item.name}
-                    command: ${item.skillCommand.ifBlank { item.id }}
+                    command: $slug
                     description: ${item.description}
                     ---
                     # ${item.name}
                     ${item.description}
                     """.trimIndent()
-                })
-                "Installed skill '/${item.skillCommand.ifBlank { item.id }}' into .harness/skills/."
+                }, Charsets.UTF_8)
+                File(pDir, "README.md").writeText("# ${item.name}\n\n${item.description}\n", Charsets.UTF_8)
+                File(pDir, "plugin.json").writeText(
+                    json.encodeToString(
+                        PocketPluginManifest(
+                            id = item.id,
+                            name = item.name,
+                            version = item.version,
+                            kind = item.kind.name,
+                            description = item.description,
+                            skillsDir = "skills"
+                        )
+                    ),
+                    Charsets.UTF_8
+                )
+                "Installed skill plugin '/$slug' in .pocket/config/plugins/${pDir.name}/."
             }
         }
     }
@@ -112,17 +201,25 @@ class PluginMarketplaceRepository(
                 val target = mcpServerConfigStore.listServers().firstOrNull {
                     it.id == "mkt_${item.id}" || it.endpointUrl.equals(item.mcpEndpointUrl, ignoreCase = true)
                 }
+                val pDir = pluginDirFor(item)
+                val removedDir = pDir.exists() && pDir.deleteRecursively()
                 if (target != null) {
                     mcpServerConfigStore.deleteServer(target.id)
-                    "Removed MCP server '${item.name}'."
+                    "Removed MCP plugin '${item.name}'."
+                } else if (removedDir) {
+                    "Removed MCP plugin bundle '${item.name}'."
                 } else {
                     "MCP server '${item.name}' was not installed."
                 }
             }
             MarketplaceItemKind.SKILL -> {
-                val file = skillFileFor(item)
-                if (file.exists()) file.delete()
-                "Removed skill '${item.name}'."
+                val pDir = pluginDirFor(item)
+                if (pDir.exists()) pDir.deleteRecursively()
+                val gFile = globalSkillFileFor(item)
+                if (gFile.exists()) gFile.delete()
+                val legacyFile = legacySkillFileFor(item)
+                if (legacyFile.exists()) legacyFile.delete()
+                "Removed skill plugin '${item.name}'."
             }
         }
     }
@@ -139,12 +236,50 @@ class PluginMarketplaceRepository(
                 val tagged = manifest.items.map { it.copy(customSourceUrl = trimmed) }
                 customItems.removeAll { it.customSourceUrl == trimmed }
                 customItems.addAll(tagged)
+                cacheCustomMarketplace(trimmed, manifest.copy(items = tagged))
                 tagged.size
             }
         }
     }
 
-    private fun skillFileFor(item: MarketplaceItem): File {
+    private fun cacheCustomMarketplace(url: String, manifest: CustomMarketplaceManifest) {
+        runCatching {
+            pocketPaths.marketplaceCacheDir.mkdirs()
+            val slug = PocketPaths.safeSlug(url.removePrefix("https://"), fallback = "custom")
+            File(pocketPaths.marketplaceCacheDir, "$slug.json").writeText(
+                json.encodeToString(manifest),
+                Charsets.UTF_8
+            )
+        }
+    }
+
+    private fun loadCachedCustomCatalogs() {
+        runCatching {
+            pocketPaths.marketplaceCacheDir
+                .takeIf { it.exists() && it.isDirectory }
+                ?.listFiles { f -> f.isFile && f.extension.equals("json", ignoreCase = true) }
+                ?.sortedBy { it.name.lowercase() }
+                ?.forEach { file ->
+                    runCatching {
+                        val manifest = json.decodeFromString<CustomMarketplaceManifest>(file.readText(Charsets.UTF_8))
+                        manifest.items.forEach { item ->
+                            if (customItems.none { it.id == item.id }) {
+                                customItems.add(item)
+                            }
+                        }
+                    }
+                }
+        }
+    }
+
+    private fun pluginDirFor(item: MarketplaceItem): File = pocketPaths.pluginDir(item.id)
+
+    private fun globalSkillFileFor(item: MarketplaceItem): File {
+        val slug = PocketPaths.safeSlug(item.skillCommand.ifBlank { item.id }, fallback = "skill")
+        return File(File(pocketPaths.skillsDir, slug), "SKILL.md")
+    }
+
+    private fun legacySkillFileFor(item: MarketplaceItem): File {
         val slug = item.skillCommand.ifBlank { item.id }.replace(Regex("[^a-zA-Z0-9_-]"), "-")
         return File(workspaceDir, ".harness/skills/$slug.md")
     }

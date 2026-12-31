@@ -259,8 +259,8 @@ class V143TwelveComponentHarnessTest {
             // Verify VerifyNode did NOT blindly mark s1/s2 COMPLETED during agent-managed update_plan!
             assertEquals(PlanStepStatus.IN_PROGRESS, completed.state.plan?.steps?.first()?.status)
             assertEquals(PlanStepStatus.PENDING, completed.state.plan?.steps?.last()?.status)
-            // Verify plan persisted to `.harness/plans/t-winddown.md`
-            assertTrue(File(ws, ".harness/plans/t-winddown.md").exists())
+            // Verify plan persisted to `.pocket/pocket/plans/t-winddown.md`
+            assertTrue(File(com.pocket.app.core.storage.PocketPaths.forWorkspace(ws).plansDir, "t-winddown.md").exists())
         } finally {
             ws.deleteRecursively()
         }
@@ -305,7 +305,7 @@ class V143TwelveComponentHarnessTest {
             val forgetRes = metaTools["memory_forget"]!!.execute("""{"query":"Kotlin coroutines"}""", ctx)
             assertTrue(forgetRes.success)
             assertTrue(forgetRes.output.contains("Removed 1"))
-            assertFalse(File(ws, ".harness/memory.md").readText().contains("Kotlin coroutines"))
+            assertFalse(com.pocket.app.core.storage.PocketPaths.forWorkspace(ws).memoryFile.readText().contains("Kotlin coroutines"))
 
             // 4) Intra-turn observation masking condenses old tool outputs inside a long single turn
             val longTurn = mutableListOf(ChatMessage("u1", ChatRole.USER, "Audit 5 files"))

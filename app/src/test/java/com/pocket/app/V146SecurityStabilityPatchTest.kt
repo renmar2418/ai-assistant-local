@@ -557,9 +557,9 @@ class V146SecurityStabilityPatchTest {
 
             val smallSnap = snaps.first { it.path.endsWith("app.txt") }
             assertNull("Disk-offloaded snapshot should not inline previousContent in checkpoint JSON", smallSnap.previousContent)
-            assertNotNull("Disk-offloaded snapshot must point to .harness/snapshots/...bak", smallSnap.snapshotFilePath)
-            assertTrue(smallSnap.snapshotFilePath!!.contains(".harness/snapshots/"))
-            val bakFile = File(ws, smallSnap.snapshotFilePath!!)
+            assertNotNull("Disk-offloaded snapshot must point to .pocket/pocket/snapshots/...bak", smallSnap.snapshotFilePath)
+            assertTrue(smallSnap.snapshotFilePath!!.contains(".pocket/pocket/snapshots/"))
+            val bakFile = File(com.pocket.app.core.storage.PocketPaths.forWorkspace(ws).rootDir, smallSnap.snapshotFilePath!!.removePrefix(".pocket/"))
             assertTrue("Backup .bak file must exist on disk", bakFile.exists())
             assertEquals("original small content", bakFile.readText())
 

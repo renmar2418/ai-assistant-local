@@ -51,6 +51,8 @@ fun FilesRagScreen(state: MainUiState, vm: MainViewModel) {
     var newFileBody by remember { mutableStateOf("") }
     var fileTreeFilter by remember { mutableStateOf("") }
     var previewFile by remember { mutableStateOf<File?>(null) }
+    var browsePocketRoot by remember { mutableStateOf(false) }
+    var pocketSubPath by remember { mutableStateOf(".") }
 
     previewFile?.let { f ->
         EnhancedFileViewerSheet(
@@ -75,10 +77,13 @@ fun FilesRagScreen(state: MainUiState, vm: MainViewModel) {
         if (uri != null) vm.addSafFolder(uri)
     }
 
-    val filteredEntries = remember(state.workspaceEntries, fileTreeFilter) {
+    val activeEntries = remember(state.workspaceEntries, browsePocketRoot, pocketSubPath) {
+        if (browsePocketRoot) vm.listPocketEntries(pocketSubPath) else state.workspaceEntries
+    }
+    val filteredEntries = remember(activeEntries, fileTreeFilter) {
         val q = fileTreeFilter.trim().lowercase()
-        if (q.isEmpty()) state.workspaceEntries
-        else state.workspaceEntries.filter { it.name.lowercase().contains(q) || it.path.lowercase().contains(q) }
+        if (q.isEmpty()) activeEntries
+        else activeEntries.filter { it.name.lowercase().contains(q) || it.path.lowercase().contains(q) }
     }
 
     LazyColumn(
@@ -155,9 +160,43 @@ fun FilesRagScreen(state: MainUiState, vm: MainViewModel) {
             }
         }
 
-        // Workspace Files with Antigravity v2.43.0 file-tree filter bar
+        // Workspace & Pocket Harness (.pocket) Files Browser
         item {
-            StudioSectionHeader(title = "Workspace Files (${filteredEntries.size}/${state.workspaceEntries.size})")
+            StudioSectionHeader(
+                title = if (browsePocketRoot) {
+                    "Pocket Harness (.pocket/$pocketSubPath · ${filteredEntries.size}/${activeEntries.size})"
+                } else {
+                    "Workspace Files (${filteredEntries.size}/${activeEntries.size})"
+                }
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                FilterChip(
+                    selected = !browsePocketRoot,
+                    onClick = { browsePocketRoot = false },
+                    label = { Text("Workspace", fontSize = 11.sp) }
+                )
+                FilterChip(
+                    selected = browsePocketRoot,
+                    onClick = {
+                        browsePocketRoot = true
+                        pocketSubPath = "."
+                    },
+                    label = { Text("Pocket (.pocket)", fontSize = 11.sp) }
+                )
+                if (browsePocketRoot && pocketSubPath != ".") {
+                    AssistChip(
+                        onClick = {
+                            val parent = pocketSubPath.trim('/').substringBeforeLast('/', "")
+                            pocketSubPath = parent.ifBlank { "." }
+                        },
+                        label = { Text("↑ Up", fontSize = 11.sp) }
+                    )
+                }
+            }
             OutlinedTextField(
                 value = fileTreeFilter,
                 onValueChange = { fileTreeFilter = it },
@@ -182,9 +221,13 @@ fun FilesRagScreen(state: MainUiState, vm: MainViewModel) {
                 modifier = Modifier
                     .fillMaxWidth()
                     .border(StudioBorders.hairline, ext.hairline, RoundedCornerShape(StudioRadii.md))
-                    .clickable(enabled = !entry.isDirectory) {
-                        val f = File(entry.path)
-                        if (f.exists() && f.isFile) previewFile = f
+                    .clickable {
+                        if (entry.isDirectory && browsePocketRoot) {
+                            pocketSubPath = if (pocketSubPath == ".") entry.name else "$pocketSubPath/${entry.name}"
+                        } else if (!entry.isDirectory) {
+                            val f = File(entry.path)
+                            if (f.exists() && f.isFile) previewFile = f
+                        }
                     }
             ) {
                 Row(modifier = Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {

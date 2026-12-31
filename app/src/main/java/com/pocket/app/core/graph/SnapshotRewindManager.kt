@@ -3,6 +3,7 @@ package com.pocket.app.core.graph
 import com.pocket.app.core.model.FileRollbackSnapshot
 import com.pocket.app.core.model.PermissionPolicy
 import com.pocket.app.core.model.ToolCallRequest
+import com.pocket.app.core.storage.PocketPaths
 import com.pocket.app.core.tools.FileAccessManager
 import com.pocket.app.core.tools.UnifiedDiffGenerator
 import kotlinx.serialization.json.Json
@@ -21,12 +22,14 @@ import java.util.UUID
 class SnapshotRewindManager(
     private val workspaceDir: File? = null,
     private val fileAccessManager: FileAccessManager? = null,
-    private val json: Json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+    private val json: Json = Json { ignoreUnknownKeys = true; encodeDefaults = true },
+    private val pocketPaths: PocketPaths? = (workspaceDir ?: fileAccessManager?.workspaceDir)?.let { PocketPaths.forWorkspace(it) }
 ) {
     fun safeThreadDirName(threadId: String): String =
-        threadId.replace(Regex("[^a-zA-Z0-9._-]"), "_").take(64).ifBlank { "default" }
+        PocketPaths.safeSlug(threadId, fallback = "default", maxLen = 64)
 
     fun snapshotDirForThread(threadId: String): File? {
+        pocketPaths?.let { return File(it.snapshotsDir, safeThreadDirName(threadId)) }
         val root = workspaceDir ?: fileAccessManager?.workspaceDir ?: return null
         return File(root, ".harness/snapshots/${safeThreadDirName(threadId)}")
     }
@@ -211,6 +214,7 @@ class SnapshotRewindManager(
     }
 
     private fun relativizeSnapshotFile(file: File, root: File?): String {
+        pocketPaths?.toVirtualPath(file)?.let { return it }
         if (root == null) return file.absolutePath
         val rootCanon = runCatching { root.canonicalFile.path }.getOrDefault(root.absolutePath)
         val fileCanon = runCatching { file.canonicalFile.path }.getOrDefault(file.absolutePath)
@@ -222,6 +226,9 @@ class SnapshotRewindManager(
     }
 
     private fun resolveSnapshotBackupFile(snapshotFilePath: String): File? {
+        if (snapshotFilePath.startsWith(".pocket/") && pocketPaths != null) {
+            return File(pocketPaths.rootDir, snapshotFilePath.removePrefix(".pocket/"))
+        }
         val raw = File(snapshotFilePath)
         if (raw.isAbsolute) return raw
         val root = workspaceDir ?: fileAccessManager?.workspaceDir ?: return raw

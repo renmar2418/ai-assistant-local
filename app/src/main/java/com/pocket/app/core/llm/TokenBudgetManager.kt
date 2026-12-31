@@ -48,7 +48,8 @@ object TokenBudgetManager {
                 val file = File(scratchDir, "tool_$safeId.txt")
                 file.writeText(output, Charsets.UTF_8)
                 pruneScratchDir(scratchDir)
-                spillRef = " Full output saved to .harness/scratch/${file.name} — use file_read(path, startLine, endLine) or file_search to inspect."
+                val displaySpillPath = formatSpillPath(file)
+                spillRef = " Full output saved to $displaySpillPath — use file_read(path, startLine, endLine) or file_search to inspect."
             }
         }
 
@@ -209,9 +210,22 @@ object TokenBudgetManager {
     }
 
     /**
+     * Formats a spilled tool-output file path cleanly for the agent prompt:
+     * returns `.pocket/...` when inside `.pocket/`, otherwise `.harness/scratch/<name>`.
+     */
+    fun formatSpillPath(file: File): String {
+        val norm = file.absolutePath.replace('\\', '/')
+        val idx = norm.indexOf("/.pocket/")
+        if (idx >= 0) {
+            return norm.substring(idx + 1)
+        }
+        return ".harness/scratch/${file.name}"
+    }
+
+    /**
      * Scratch-file garbage collector (Component 5: Filesystem):
-     * Prunes `.harness/scratch/` files exceeding age, count, or total byte ceilings so long-lived
-     * workspaces never accumulate unbounded spilled tool outputs.
+     * Prunes `.harness/scratch/` or `.pocket/pocket/brain/<id>/scratch/` files exceeding age, count,
+     * or total byte ceilings so long-lived workspaces never accumulate unbounded spilled tool outputs.
      */
     fun pruneScratchDir(
         scratchDir: File,

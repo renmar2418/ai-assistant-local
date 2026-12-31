@@ -7,19 +7,19 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Release tag name (e.g. v1.4.17)'
+        description: 'Release tag name (e.g. v1.4.18)'
         required: true
-        default: 'v1.4.17'
+        default: 'v1.4.18'
       draft:
-        description: 'Create as GitHub Draft release (review & publish after on-device QA)'
+        description: 'Create as GitHub Draft release (leave unchecked to publish officially)'
         required: false
         type: boolean
-        default: true
+        default: false
       prerelease:
         description: 'Publish as GitHub Pre-release (preserves previous Latest stable)'
         required: false
         type: boolean
-        default: true
+        default: false
 
 permissions:
   contents: write
@@ -72,9 +72,9 @@ jobs:
           MINOR="${MINOR:-0}"
           PATCH="${PATCH:-0}"
           CODE=$(( MAJOR * 10000 + MINOR * 100 + PATCH ))
-          IS_DRAFT="true"
-          if [ "$INPUT_DRAFT" = "false" ]; then
-            IS_DRAFT="false"
+          IS_DRAFT="false"
+          if [ "$INPUT_DRAFT" = "true" ]; then
+            IS_DRAFT="true"
           fi
           IS_PRE="false"
           if [[ "$VER" == *-* ]] || [ "$INPUT_PRERELEASE" = "true" ]; then

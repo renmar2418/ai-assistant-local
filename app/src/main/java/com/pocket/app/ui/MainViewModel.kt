@@ -2671,6 +2671,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun listPocketEntries(subPath: String = "."): List<com.pocket.app.core.tools.UnifiedFileEntry> =
+        container.fileAccessManager.listPocketEntries(subPath).getOrDefault(emptyList())
+
     // --- Wave 3 (v1.4.8): Vision/Camera, Full-Text Chat Search, Backup/Restore, MCP Explorer & Automations ---
     fun attachImageUri(uri: Uri) {
         viewModelScope.launch {
@@ -2678,7 +2681,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 ImageAttachmentHelper.compressAndSaveFromUri(
                     context = getApplication(),
                     uri = uri,
-                    attachmentsDir = container.attachmentsDir
+                    attachmentsDir = container.attachmentsDir,
+                    mediaCasStore = container.mediaCasStore
                 )
             }
             res.onSuccess { att ->
@@ -2724,7 +2728,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun exportBackupArchive() {
         viewModelScope.launch {
-            val backupsDir = File(container.workspaceDir, ".harness/backups").apply { mkdirs() }
+            val backupsDir = container.pocketPaths.backupsDir.apply { mkdirs() }
             val destZip = File(backupsDir, "ai-assistant-backup-${System.currentTimeMillis()}.zip")
             val nonSecretJson = """{"theme":"${container.getThemePreference().name}","persona":"${container.getActivePersonaId()}","githubRepo":"${container.getGitHubDefaultRepo()}","secretsExcluded":true}"""
             val res = withContext(Dispatchers.IO) {
@@ -2732,12 +2736,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     workspaceDir = container.workspaceDir,
                     destZipFile = destZip,
                     sqliteDbFile = container.dbFile,
-                    nonSecretSettingsJson = nonSecretJson
+                    nonSecretSettingsJson = nonSecretJson,
+                    pocketPaths = container.pocketPaths
                 )
             }
             res.onSuccess { summary ->
                 _uiState.update {
-                    it.copy(statusBanner = "Exported backup (${summary.includedEntries} items, ${summary.totalBytes / 1024L} KB, secrets excluded) -> .harness/backups/${destZip.name}")
+                    it.copy(statusBanner = "Exported backup (${summary.includedEntries} items, ${summary.totalBytes / 1024L} KB, secrets excluded) -> .pocket/pocket/backups/${destZip.name}")
                 }
                 // Offer Android Share sheet so the user can save to Drive/Downloads
                 runCatching {
@@ -2770,7 +2775,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     } ?: error("Cannot open selected backup archive")
                     BackupManager.restoreBackupZip(
                         sourceZipFile = tempZip,
-                        workspaceDir = container.workspaceDir
+                        workspaceDir = container.workspaceDir,
+                        pocketPaths = container.pocketPaths
                     )
                 } finally {
                     tempZip.delete()

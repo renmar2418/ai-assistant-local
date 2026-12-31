@@ -64,7 +64,7 @@ class ShizukuShellBridge(
         val binderAlive = probeShizukuBinder(ctx, matchedPkg)
         val diag = when {
             binderAlive && rishPath != null -> "Shizuku Binder active (${matchedPkg ?: "system"}) · rish ready"
-            binderAlive -> "Shizuku Binder active (${matchedPkg ?: "system"}) · configure rish in workspace/.harness/bin/rish for direct shell"
+            binderAlive -> "Shizuku Binder active (${matchedPkg ?: "system"}) · configure rish in .pocket/pocket/bin/rish for direct shell"
             rishPath != null -> "Shizuku installed (${matchedPkg ?: "rish"}) · start Shizuku service to connect"
             else -> "Shizuku installed ($matchedPkg) · start Shizuku service and grant permission"
         }
@@ -78,7 +78,10 @@ class ShizukuShellBridge(
     }
 
     fun locateRishBinary(): String? {
+        val pocketBinRish = com.pocket.app.core.storage.PocketPaths.forWorkspace(workspaceDir)
+            .let { File(it.binDir, "rish") }
         val candidates = listOf(
+            pocketBinRish,
             File(workspaceDir, ".harness/bin/rish"),
             File("/data/local/tmp/rish"),
             File("/data/data/com.termux/files/usr/bin/rish")
@@ -117,7 +120,7 @@ class ShizukuShellBridge(
             return@withContext Result.failure(
                 IllegalStateException(
                     "Shizuku rish bridge binary not found. Place Shizuku's exported `rish` script at " +
-                        "${File(workspaceDir, ".harness/bin/rish").absolutePath} (status: ${status.diagnostic})."
+                        "${File(com.pocket.app.core.storage.PocketPaths.forWorkspace(workspaceDir).binDir, "rish").absolutePath} (status: ${status.diagnostic})."
                 )
             )
         }

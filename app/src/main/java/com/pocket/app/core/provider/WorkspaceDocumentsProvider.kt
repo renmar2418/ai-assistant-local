@@ -9,18 +9,22 @@ import android.provider.DocumentsContract.Root
 import android.provider.DocumentsProvider
 import android.webkit.MimeTypeMap
 import com.pocket.app.R
+import com.pocket.app.core.storage.PocketPaths
+import com.pocket.app.core.tools.FileAccessManager
 import java.io.File
 import java.io.FileNotFoundException
 import java.io.IOException
 import java.util.Locale
 
 /**
- * Hardened rootless Android Storage Access Framework (`DocumentsProvider`) exposing the
- * `Pocket` workspace directly to Android's native Files app and external editors.
+ * Hardened rootless Android Storage Access Framework (`DocumentsProvider`) exposing:
+ * 1) `Pocket` (`workspace:`) — `<filesDir>/workspace` (user projects & files)
+ * 2) `Pocket Harness (.pocket)` (`pocket:`) — `<filesDir>/.pocket` (config, skills, plugins, brain)
  *
- * Security guarantees (mirroring Antigravity's hardened SAF DocumentsProvider):
- * - Canonical path confinement strictly inside `<filesDir>/workspace`
+ * Security guarantees:
+ * - Canonical path confinement strictly inside each root
  * - Denies access to secrets, keystores, OAuth tokens, `.env` files, private keys, and databases
+ * - Enforces read-only protection on `.pocket` system-generated logs, lazy MCP schemas, builtin, and CAS
  */
 class WorkspaceDocumentsProvider : DocumentsProvider() {
 
@@ -29,26 +33,47 @@ class WorkspaceDocumentsProvider : DocumentsProvider() {
         File(ctx.filesDir, "workspace").apply { mkdirs() }
     }
 
+    private val pocketRootDir: File by lazy {
+        val ctx = context ?: throw IllegalStateException("Provider context unavailable")
+        PocketPaths(ctx.filesDir).ensureLayout().rootDir
+    }
+
     override fun onCreate(): Boolean = true
 
     override fun queryRoots(projection: Array<out String>?): Cursor {
         val cols = projection ?: DEFAULT_ROOT_PROJECTION
         val result = MatrixCursor(cols)
-        val row = result.newRow()
-        row.add(Root.COLUMN_ROOT_ID, ROOT_ID)
-        row.add(Root.COLUMN_DOCUMENT_ID, ROOT_DOC_ID)
-        row.add(Root.COLUMN_TITLE, "Pocket")
-        row.add(Root.COLUMN_SUMMARY, "Workspace & Projects")
-        row.add(
+        val wsRow = result.newRow()
+        wsRow.add(Root.COLUMN_ROOT_ID, ROOT_ID)
+        wsRow.add(Root.COLUMN_DOCUMENT_ID, ROOT_DOC_ID)
+        wsRow.add(Root.COLUMN_TITLE, "Pocket")
+        wsRow.add(Root.COLUMN_SUMMARY, "Workspace & Projects")
+        wsRow.add(
             Root.COLUMN_FLAGS,
             Root.FLAG_SUPPORTS_CREATE or
                 Root.FLAG_SUPPORTS_SEARCH or
                 Root.FLAG_SUPPORTS_IS_CHILD or
                 Root.FLAG_LOCAL_ONLY
         )
-        row.add(Root.COLUMN_AVAILABLE_BYTES, rootDir.usableSpace)
-        row.add(Root.COLUMN_MIME_TYPES, "*/*")
-        row.add(Root.COLUMN_ICON, R.mipmap.ic_launcher)
+        wsRow.add(Root.COLUMN_AVAILABLE_BYTES, rootDir.usableSpace)
+        wsRow.add(Root.COLUMN_MIME_TYPES, "*/*")
+        wsRow.add(Root.COLUMN_ICON, R.mipmap.ic_launcher)
+
+        val pocketRow = result.newRow()
+        pocketRow.add(Root.COLUMN_ROOT_ID, POCKET_ROOT_ID)
+        pocketRow.add(Root.COLUMN_DOCUMENT_ID, POCKET_ROOT_DOC_ID)
+        pocketRow.add(Root.COLUMN_TITLE, "Pocket Harness (.pocket)")
+        pocketRow.add(Root.COLUMN_SUMMARY, "Config, Skills, Plugins & Brain")
+        pocketRow.add(
+            Root.COLUMN_FLAGS,
+            Root.FLAG_SUPPORTS_CREATE or
+                Root.FLAG_SUPPORTS_SEARCH or
+                Root.FLAG_SUPPORTS_IS_CHILD or
+                Root.FLAG_LOCAL_ONLY
+        )
+        pocketRow.add(Root.COLUMN_AVAILABLE_BYTES, pocketRootDir.usableSpace)
+        pocketRow.add(Root.COLUMN_MIME_TYPES, "*/*")
+        pocketRow.add(Root.COLUMN_ICON, R.mipmap.ic_launcher)
         return result
     }
 
@@ -67,13 +92,14 @@ class WorkspaceDocumentsProvider : DocumentsProvider() {
     ): Cursor {
         val cols = projection ?: DEFAULT_DOCUMENT_PROJECTION
         val result = MatrixCursor(cols)
+        val (baseRootId, baseRootDir) = rootForDocId(parentDocumentId)
         val parent = resolveFileForDocId(parentDocumentId)
         val children = parent.listFiles()
-            ?.filter { !isBlockedFile(rootDir, it) }
+            ?.filter { !isBlockedFile(baseRootDir, it) }
             ?.sortedWith(compareBy<File>({ !it.isDirectory }, { it.name.lowercase(Locale.ROOT) }))
             ?: emptyList()
         for (child in children) {
-            includeFile(result, docIdForFile(child), child)
+            includeFile(result, docIdForFile(baseRootId, baseRootDir, child), child)
         }
         return result
     }
@@ -87,13 +113,18 @@ class WorkspaceDocumentsProvider : DocumentsProvider() {
         val result = MatrixCursor(cols)
         val q = query.trim().lowercase(Locale.ROOT)
         if (q.isEmpty()) return result
+        val (baseRootId, baseRootDir) = if (rootId == POCKET_ROOT_ID) {
+            POCKET_ROOT_ID to pocketRootDir
+        } else {
+            ROOT_ID to rootDir
+        }
         var hits = 0
-        rootDir.walkTopDown()
-            .onEnter { dir -> dir == rootDir || !isBlockedFile(rootDir, dir) }
+        baseRootDir.walkTopDown()
+            .onEnter { dir -> dir == baseRootDir || !isBlockedFile(baseRootDir, dir) }
             .forEach { file ->
-                if (hits >= 100 || file == rootDir) return@forEach
-                if (!isBlockedFile(rootDir, file) && file.name.lowercase(Locale.ROOT).contains(q)) {
-                    includeFile(result, docIdForFile(file), file)
+                if (hits >= 100 || file == baseRootDir) return@forEach
+                if (!isBlockedFile(baseRootDir, file) && file.name.lowercase(Locale.ROOT).contains(q)) {
+                    includeFile(result, docIdForFile(baseRootId, baseRootDir, file), file)
                     hits++
                 }
             }
@@ -102,6 +133,9 @@ class WorkspaceDocumentsProvider : DocumentsProvider() {
 
     override fun isChildDocument(parentDocumentId: String, documentId: String): Boolean {
         return runCatching {
+            val (pRoot, _) = rootForDocId(parentDocumentId)
+            val (cRoot, _) = rootForDocId(documentId)
+            if (pRoot != cRoot) return false
             val parent = resolveFileForDocId(parentDocumentId).canonicalPath
             val child = resolveFileForDocId(documentId).canonicalPath
             child == parent || child.startsWith("$parent${File.separator}")
@@ -114,17 +148,25 @@ class WorkspaceDocumentsProvider : DocumentsProvider() {
         signal: CancellationSignal?
     ): ParcelFileDescriptor {
         val file = resolveFileForDocId(documentId)
+        val wantsWrite = mode.contains("w", ignoreCase = true) || mode.contains("t", ignoreCase = true)
+        if (wantsWrite && isReadOnlyDoc(documentId, file)) {
+            throw FileNotFoundException("Read-only system document: $documentId")
+        }
         val accessMode = ParcelFileDescriptor.parseMode(mode)
         return ParcelFileDescriptor.open(file, accessMode)
     }
 
     override fun createDocument(parentDocumentId: String, mimeType: String, displayName: String): String {
+        val (baseRootId, baseRootDir) = rootForDocId(parentDocumentId)
         val parent = resolveFileForDocId(parentDocumentId)
+        if (isReadOnlyDoc(parentDocumentId, parent)) {
+            throw FileNotFoundException("Read-only system directory: $parentDocumentId")
+        }
         val cleanName = sanitizeDisplayName(displayName)
         if (isBlockedName(cleanName)) {
             throw FileNotFoundException("Blocked filename: $cleanName")
         }
-        val target = resolveConfinedChild(parent, cleanName)
+        val target = resolveConfinedChild(baseRootDir, parent, cleanName)
         val created = if (Document.MIME_TYPE_DIR == mimeType) {
             target.mkdir()
         } else {
@@ -133,31 +175,38 @@ class WorkspaceDocumentsProvider : DocumentsProvider() {
         if (!created) {
             throw FileNotFoundException("Unable to create document: $cleanName")
         }
-        return docIdForFile(target)
+        return docIdForFile(baseRootId, baseRootDir, target)
     }
 
     override fun renameDocument(documentId: String, displayName: String): String {
-        if (documentId == ROOT_DOC_ID) {
-            throw FileNotFoundException("Cannot rename workspace root")
+        if (documentId == ROOT_DOC_ID || documentId == POCKET_ROOT_DOC_ID) {
+            throw FileNotFoundException("Cannot rename root directory")
         }
+        val (baseRootId, baseRootDir) = rootForDocId(documentId)
         val source = resolveFileForDocId(documentId)
+        if (isReadOnlyDoc(documentId, source)) {
+            throw FileNotFoundException("Cannot rename read-only system document: $documentId")
+        }
         val parent = source.parentFile ?: throw FileNotFoundException("No parent directory")
         val cleanName = sanitizeDisplayName(displayName)
         if (isBlockedName(cleanName)) {
             throw FileNotFoundException("Blocked filename: $cleanName")
         }
-        val dest = resolveConfinedChild(parent, cleanName)
+        val dest = resolveConfinedChild(baseRootDir, parent, cleanName)
         if (!source.renameTo(dest)) {
             throw FileNotFoundException("Rename failed for $displayName")
         }
-        return docIdForFile(dest)
+        return docIdForFile(baseRootId, baseRootDir, dest)
     }
 
     override fun deleteDocument(documentId: String) {
-        if (documentId == ROOT_DOC_ID) {
-            throw FileNotFoundException("Cannot delete workspace root")
+        if (documentId == ROOT_DOC_ID || documentId == POCKET_ROOT_DOC_ID) {
+            throw FileNotFoundException("Cannot delete root directory")
         }
         val file = resolveFileForDocId(documentId)
+        if (isReadOnlyDoc(documentId, file)) {
+            throw FileNotFoundException("Cannot delete read-only system document: $documentId")
+        }
         val ok = if (file.isDirectory) file.deleteRecursively() else file.delete()
         if (!ok) {
             throw FileNotFoundException("Failed to delete ${file.name}")
@@ -166,40 +215,63 @@ class WorkspaceDocumentsProvider : DocumentsProvider() {
 
     private fun includeFile(result: MatrixCursor, docId: String, file: File) {
         val isDir = file.isDirectory
+        val readOnly = isReadOnlyDoc(docId, file)
         var flags = 0
-        if (isDir) {
-            if (file.canWrite()) flags = flags or Document.FLAG_DIR_SUPPORTS_CREATE
-        } else {
-            if (file.canWrite()) flags = flags or Document.FLAG_SUPPORTS_WRITE
-        }
-        if (docId != ROOT_DOC_ID && file.parentFile?.canWrite() == true) {
-            flags = flags or Document.FLAG_SUPPORTS_DELETE or Document.FLAG_SUPPORTS_RENAME
+        if (!readOnly) {
+            if (isDir) {
+                if (file.canWrite()) flags = flags or Document.FLAG_DIR_SUPPORTS_CREATE
+            } else {
+                if (file.canWrite()) flags = flags or Document.FLAG_SUPPORTS_WRITE
+            }
+            if (docId != ROOT_DOC_ID && docId != POCKET_ROOT_DOC_ID && file.parentFile?.canWrite() == true) {
+                flags = flags or Document.FLAG_SUPPORTS_DELETE or Document.FLAG_SUPPORTS_RENAME
+            }
         }
         val row = result.newRow()
         row.add(Document.COLUMN_DOCUMENT_ID, docId)
-        row.add(Document.COLUMN_DISPLAY_NAME, if (docId == ROOT_DOC_ID) "Workspace" else file.name)
+        val displayName = when (docId) {
+            ROOT_DOC_ID -> "Workspace"
+            POCKET_ROOT_DOC_ID -> ".pocket"
+            else -> file.name
+        }
+        row.add(Document.COLUMN_DISPLAY_NAME, displayName)
         row.add(Document.COLUMN_SIZE, if (isDir) 0L else file.length())
         row.add(Document.COLUMN_MIME_TYPE, if (isDir) Document.MIME_TYPE_DIR else mimeTypeForFile(file))
         row.add(Document.COLUMN_LAST_MODIFIED, file.lastModified())
         row.add(Document.COLUMN_FLAGS, flags)
     }
 
-    private fun docIdForFile(file: File): String {
-        val rootCanonical = rootDir.canonicalPath
+    private fun rootForDocId(documentId: String): Pair<String, File> = when {
+        documentId == POCKET_ROOT_DOC_ID || documentId.startsWith("$POCKET_ROOT_ID:") ->
+            POCKET_ROOT_ID to pocketRootDir
+        documentId == ROOT_DOC_ID || documentId.startsWith("$ROOT_ID:") ->
+            ROOT_ID to rootDir
+        else -> throw FileNotFoundException("Unknown documentId: $documentId")
+    }
+
+    private fun isReadOnlyDoc(documentId: String, file: File): Boolean {
+        if (!documentId.startsWith("$POCKET_ROOT_ID:")) return false
+        val rootCanon = runCatching { pocketRootDir.canonicalFile }.getOrNull() ?: return true
+        val targetCanon = runCatching { file.canonicalFile }.getOrNull() ?: return true
+        if (targetCanon.path == rootCanon.path) return true
+        val rel = targetCanon.relativeTo(rootCanon).path.replace('\\', '/').lowercase(Locale.ROOT)
+        return FileAccessManager.isReadOnlyPocketRelativePath(rel)
+    }
+
+    private fun docIdForFile(baseRootId: String, baseRootDir: File, file: File): String {
+        val rootCanonical = baseRootDir.canonicalPath
         val targetCanonical = file.canonicalPath
-        if (targetCanonical == rootCanonical) return ROOT_DOC_ID
+        if (targetCanonical == rootCanonical) return "$baseRootId:"
         val rel = targetCanonical.removePrefix(rootCanonical).trimStart(File.separatorChar)
-        return "$ROOT_ID:${rel.replace(File.separatorChar, '/')}"
+        return "$baseRootId:${rel.replace(File.separatorChar, '/')}"
     }
 
     private fun resolveFileForDocId(documentId: String): File {
-        if (documentId == ROOT_DOC_ID) return rootDir
-        if (!documentId.startsWith("$ROOT_ID:")) {
-            throw FileNotFoundException("Unknown documentId: $documentId")
-        }
-        val rel = documentId.removePrefix("$ROOT_ID:")
-        val candidate = File(rootDir, rel)
-        val rootCanonical = rootDir.canonicalFile
+        val (baseRootId, baseRootDir) = rootForDocId(documentId)
+        if (documentId == "$baseRootId:") return baseRootDir
+        val rel = documentId.removePrefix("$baseRootId:")
+        val candidate = File(baseRootDir, rel)
+        val rootCanonical = baseRootDir.canonicalFile
         val targetCanonical = try {
             candidate.canonicalFile
         } catch (e: IOException) {
@@ -213,9 +285,9 @@ class WorkspaceDocumentsProvider : DocumentsProvider() {
         return targetCanonical
     }
 
-    private fun resolveConfinedChild(parent: File, name: String): File {
+    private fun resolveConfinedChild(baseRootDir: File, parent: File, name: String): File {
         val candidate = File(parent, name)
-        val rootCanonical = rootDir.canonicalFile
+        val rootCanonical = baseRootDir.canonicalFile
         val targetCanonical = candidate.canonicalFile
         if (!targetCanonical.path.startsWith(rootCanonical.path + File.separator)) {
             throw FileNotFoundException("Path traversal rejected")
@@ -230,6 +302,8 @@ class WorkspaceDocumentsProvider : DocumentsProvider() {
         const val AUTHORITY = "com.pocket.app.documents"
         const val ROOT_ID = "workspace"
         const val ROOT_DOC_ID = "workspace:"
+        const val POCKET_ROOT_ID = "pocket"
+        const val POCKET_ROOT_DOC_ID = "pocket:"
 
         private val DEFAULT_ROOT_PROJECTION = arrayOf(
             Root.COLUMN_ROOT_ID,

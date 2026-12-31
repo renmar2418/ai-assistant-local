@@ -1,6 +1,7 @@
 package com.pocket.app.core.skills
 
 import com.pocket.app.core.model.SpecialistRole
+import com.pocket.app.core.storage.PocketPaths
 import java.io.File
 
 data class CustomAgentSpec(
@@ -15,14 +16,17 @@ data class CustomAgentSpec(
 )
 
 /**
- * Antigravity / Claude Code-compatible Custom Subagent Registry.
- * Auto-discovers Markdown subagent specs with YAML frontmatter from:
- * - `<workspace>/.claude/agents/`
- * - `<workspace>/.agents/agents/`
- * - `<workspace>/.harness/agents/` (highest precedence + target for `define_subagent`)
+ * Antigravity / Claude Code-compatible Custom Subagent Registry with 3-tier precedence:
+ * - Global user config: `.pocket/config/agents/` (default write target for `define_subagent`)
+ * - Workspace overrides (higher priority): `.claude/agents/`, `.agents/agents/`, `.harness/agents/`
  */
-class CustomAgentRegistry(private val workspaceDir: File) {
-    val harnessAgentsDir: File = File(workspaceDir, ".harness/agents")
+class CustomAgentRegistry(
+    private val workspaceDir: File,
+    private val pocketPaths: PocketPaths = PocketPaths.forWorkspace(workspaceDir)
+) {
+    val globalAgentsDir: File = pocketPaths.agentsDir
+    val harnessAgentsDir: File = globalAgentsDir
+    val legacyHarnessAgentsDir: File = File(workspaceDir, ".harness/agents")
     val agentsCompatDir: File = File(workspaceDir, ".agents/agents")
     val claudeAgentsDir: File = File(workspaceDir, ".claude/agents")
 
@@ -42,9 +46,9 @@ class CustomAgentRegistry(private val workspaceDir: File) {
 
     fun seedStarterAgentsIfMissing() {
         runCatching {
-            harnessAgentsDir.mkdirs()
+            globalAgentsDir.mkdirs()
             starterSeeds.forEach { (filename, content) ->
-                val file = File(harnessAgentsDir, filename)
+                val file = File(globalAgentsDir, filename)
                 if (!file.exists()) {
                     file.writeText(content.trimIndent() + "\n", Charsets.UTF_8)
                 }
@@ -64,8 +68,8 @@ class CustomAgentRegistry(private val workspaceDir: File) {
         val slug = name.trim().lowercase().replace(Regex("[^a-z0-9_-]"), "-").trim('-')
         require(slug.isNotBlank()) { "Subagent name must contain alphanumeric characters" }
         require(systemPrompt.isNotBlank()) { "Subagent systemPrompt cannot be blank" }
-        harnessAgentsDir.mkdirs()
-        val file = File(harnessAgentsDir, "$slug.md")
+        globalAgentsDir.mkdirs()
+        val file = File(globalAgentsDir, "$slug.md")
         val fm = buildString {
             appendLine("---")
             appendLine("name: $slug")
@@ -85,15 +89,16 @@ class CustomAgentRegistry(private val workspaceDir: File) {
     }
 
     fun listAgents(): List<CustomAgentSpec> {
-        val sig = PersonaEngine.computeDirSignature(claudeAgentsDir, agentsCompatDir, harnessAgentsDir)
+        val sig = PersonaEngine.computeDirSignature(globalAgentsDir, claudeAgentsDir, agentsCompatDir, legacyHarnessAgentsDir)
         if (cachedSignature == sig && cachedAgents.isNotEmpty()) {
             return cachedAgents
         }
         val byName = LinkedHashMap<String, CustomAgentSpec>()
         val dirs = listOf(
+            globalAgentsDir to ".pocket/config/agents",
             claudeAgentsDir to ".claude/agents",
             agentsCompatDir to ".agents/agents",
-            harnessAgentsDir to ".harness/agents"
+            legacyHarnessAgentsDir to ".harness/agents"
         )
         for ((dir, relPrefix) in dirs) {
             dir.takeIf { it.exists() && it.isDirectory }

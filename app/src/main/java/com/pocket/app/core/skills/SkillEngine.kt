@@ -1,5 +1,7 @@
 package com.pocket.app.core.skills
 
+import com.pocket.app.core.storage.BuiltinManifestManager
+import com.pocket.app.core.storage.PocketPaths
 import java.io.File
 
 data class HarnessSkill(
@@ -35,16 +37,24 @@ data class MultiSkillResolution(
 )
 
 /**
- * Antigravity / Claude Code-style file-backed Skill Engine with Progressive Disclosure.
- * Discovers skills from:
- * - `<workspace>/.harness/skills/` (highest priority)
- * - `<workspace>/.agents/skills/<name>/SKILL.md` (Antigravity drop-in compat)
- * - `<workspace>/.claude/skills/<name>/SKILL.md` (Claude Code drop-in compat)
+ * Antigravity / Claude Code-style file-backed Skill Engine with Progressive Disclosure
+ * and 3-tier precedence:
+ * 1) Built-in defaults: `.pocket/pocket/builtin/skills/<name>/SKILL.md` (with `.manifest`/`.checksum`)
+ * 2) Global user config & plugins: `.pocket/config/plugins/<id>/skills/` & `.pocket/config/skills/`
+ * 3) Workspace overrides (highest priority): `.claude/skills/`, `.agents/skills/`, `.harness/skills/`
  */
-class SkillEngine(private val workspaceDir: File) {
-    val skillsDir: File = File(workspaceDir, ".harness/skills")
+class SkillEngine(
+    private val workspaceDir: File,
+    private val pocketPaths: PocketPaths = PocketPaths.forWorkspace(workspaceDir)
+) {
+    val builtinSkillsDir: File = pocketPaths.builtinSkillsDir
+    val globalSkillsDir: File = pocketPaths.skillsDir
+    val globalPluginsDir: File = pocketPaths.pluginsDir
+    val skillsDir: File = globalSkillsDir
+    val legacyHarnessSkillsDir: File = File(workspaceDir, ".harness/skills")
     val agentsSkillsDir: File = File(workspaceDir, ".agents/skills")
     val claudeSkillsDir: File = File(workspaceDir, ".claude/skills")
+    private val builtinManifestManager = BuiltinManifestManager(pocketPaths)
 
     @Volatile
     private var cachedSignature: String? = null
@@ -62,13 +72,8 @@ class SkillEngine(private val workspaceDir: File) {
 
     fun seedBuiltInSkillsIfMissing() {
         runCatching {
-            skillsDir.mkdirs()
-            builtInSeeds.forEach { (filename, content) ->
-                val file = File(skillsDir, filename)
-                if (!file.exists()) {
-                    file.writeText(content.trimIndent() + "\n", Charsets.UTF_8)
-                }
-            }
+            globalSkillsDir.mkdirs()
+            builtinManifestManager.syncBuiltInSkills(builtInSeeds.toList())
             val agentsFile = File(workspaceDir, "AGENTS.md")
             if (!agentsFile.exists()) {
                 agentsFile.writeText(DEFAULT_AGENTS_MD.trimIndent() + "\n", Charsets.UTF_8)
@@ -77,25 +82,37 @@ class SkillEngine(private val workspaceDir: File) {
     }
 
     fun listSkills(): List<HarnessSkill> {
-        val sig = PersonaEngine.computeDirSignature(claudeSkillsDir, agentsSkillsDir, skillsDir)
+        val pluginSkillDirs = discoverPluginSkillDirs()
+        val sigDirs = buildList {
+            add(builtinSkillsDir)
+            addAll(pluginSkillDirs)
+            add(globalSkillsDir)
+            add(claudeSkillsDir)
+            add(agentsSkillsDir)
+            add(legacyHarnessSkillsDir)
+        }.toTypedArray()
+        val sig = PersonaEngine.computeDirSignature(*sigDirs)
         if (cachedSignature == sig && cachedSkills.isNotEmpty()) {
             return cachedSkills
         }
         val byCommand = LinkedHashMap<String, HarnessSkill>()
 
-        // 1) Lower priority drop-in compat directories (`.claude/skills/` & `.agents/skills/`)
+        // Tier 1 (lowest): Built-in skills in `.pocket/pocket/builtin/skills/<slug>/SKILL.md`
+        loadSkillDirectory(builtinSkillsDir, ".pocket/pocket/builtin/skills", byCommand)
+
+        // Tier 2a: Installed plugin bundle skills in `.pocket/config/plugins/<id>/skills/`
+        pluginSkillDirs.forEach { dir ->
+            val pluginName = dir.parentFile?.name ?: "plugin"
+            loadSkillDirectory(dir, ".pocket/config/plugins/$pluginName/skills", byCommand)
+        }
+
+        // Tier 2b: Global user skills in `.pocket/config/skills/` (supports both `<slug>/SKILL.md` and flat `*.md`)
+        loadSkillDirectory(globalSkillsDir, ".pocket/config/skills", byCommand)
+
+        // Tier 3 (highest): Workspace-level overrides (`.claude/skills/`, `.agents/skills/`, `.harness/skills/`)
         loadNestedSkillDirs(claudeSkillsDir, ".claude/skills", byCommand)
         loadNestedSkillDirs(agentsSkillsDir, ".agents/skills", byCommand)
-
-        // 2) Highest priority workspace `.harness/skills/`
-        skillsDir.takeIf { it.exists() && it.isDirectory }
-            ?.listFiles { f -> f.isFile && f.extension.equals("md", ignoreCase = true) }
-            ?.sortedBy { it.name.lowercase() }
-            ?.forEach { file ->
-                parseSkillFile(file, ".harness/skills/${file.name}")?.let {
-                    byCommand[it.command.lowercase()] = it
-                }
-            }
+        loadSkillDirectory(legacyHarnessSkillsDir, ".harness/skills", byCommand)
 
         // Built-in runtime actions (Antigravity Dec 2026 parity)
         byCommand["compact"] = HarnessSkill(
@@ -225,6 +242,26 @@ class SkillEngine(private val workspaceDir: File) {
         cachedSignature = sig
         cachedSkills = sorted
         return sorted
+    }
+
+    private fun discoverPluginSkillDirs(): List<File> {
+        val dirs = mutableListOf<File>()
+        listOf(pocketPaths.builtinPluginsDir, globalPluginsDir).forEach { root ->
+            root.takeIf { it.exists() && it.isDirectory }
+                ?.listFiles { f -> f.isDirectory }
+                ?.sortedBy { it.name.lowercase() }
+                ?.forEach { pluginDir ->
+                    val skillsSub = File(pluginDir, "skills")
+                    if (skillsSub.exists() && skillsSub.isDirectory) {
+                        dirs += skillsSub
+                    }
+                }
+        }
+        return dirs
+    }
+
+    private fun loadSkillDirectory(baseDir: File, relPrefix: String, target: MutableMap<String, HarnessSkill>) {
+        loadNestedSkillDirs(baseDir, relPrefix, target)
     }
 
     private fun loadNestedSkillDirs(baseDir: File, relPrefix: String, target: MutableMap<String, HarnessSkill>) {

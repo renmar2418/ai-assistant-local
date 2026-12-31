@@ -51,9 +51,15 @@ class AppContainer(val context: Context) {
     private val githubPrefs = context.getSharedPreferences("local_agent_github", Context.MODE_PRIVATE)
     private val llmPrefs = context.getSharedPreferences("local_agent_llm_prefs", Context.MODE_PRIVATE)
     val workspaceDir = File(context.filesDir, "workspace").apply { mkdirs() }
-    val attachmentsDir = File(workspaceDir, ".harness/attachments").apply { mkdirs() }
-    val scratchDir = File(workspaceDir, ".harness/scratch").apply { mkdirs() }
-    val tracesDir = File(context.filesDir, "traces").apply { mkdirs() }
+    val pocketPaths = PocketPaths(context.filesDir, workspaceDir).ensureLayout()
+    val migrationReceipt: PocketMigrationReceipt = PocketMigrationManager.migrateIfNeeded(pocketPaths)
+    val brainDirectoryManager = BrainDirectoryManager(pocketPaths)
+    val mediaCasStore = MediaCasStore(pocketPaths)
+    val crashLogStore = CrashLogStore(pocketPaths)
+    val annotationStore = AnnotationStore(pocketPaths)
+    val attachmentsDir = pocketPaths.brainUploadsDir("default")
+    val scratchDir = pocketPaths.globalScratchDir
+    val tracesDir = pocketPaths.tracesDir
     val dbFile: File
         get() = context.getDatabasePath(dbHelper.databaseName ?: "local_agent.db")
 
@@ -67,24 +73,24 @@ class AppContainer(val context: Context) {
         secretDecoder = secretStore::decryptText
     )
 
-    val fileAccessManager = FileAccessManager(context, workspaceDir)
-    val terminalManager = TerminalSessionManager(context, workspaceDir)
+    val fileAccessManager = FileAccessManager(context, workspaceDir, pocketPaths)
+    val terminalManager = TerminalSessionManager(context, workspaceDir, pocketPaths)
     val shizukuBridge = ShizukuShellBridge(context, workspaceDir)
     val usbOtgBridge = UsbOtgBridgeServer(context)
-    val marketplaceRepository = PluginMarketplaceRepository(workspaceDir, mcpServerConfigStore)
+    val marketplaceRepository = PluginMarketplaceRepository(workspaceDir, mcpServerConfigStore, pocketPaths)
     val browserController = BrowserController()
     val ragEngine = HybridRagEngine(ragStore)
-    val skillEngine = SkillEngine(workspaceDir)
-    val personaEngine = PersonaEngine(workspaceDir)
-    val outputStyleEngine = OutputStyleEngine(workspaceDir)
-    val customAgentRegistry = CustomAgentRegistry(workspaceDir)
-    val hookEngine = HookEngine(workspaceDir)
-    val workspaceTrustManager = WorkspaceTrustManager(workspaceDir)
-    val customThemeManager = CustomThemeManager(workspaceDir)
-    val workstationBridgeManager = WorkstationBridgeManager(workspaceDir, secretStore)
-    val artifactManager = ArtifactManager(workspaceDir)
-    val worktreeSandboxManager = WorktreeSandboxManager(workspaceDir)
-    val customScheduleManager = CustomScheduleManager(workspaceDir)
+    val skillEngine = SkillEngine(workspaceDir, pocketPaths)
+    val personaEngine = PersonaEngine(workspaceDir, pocketPaths)
+    val outputStyleEngine = OutputStyleEngine(workspaceDir, pocketPaths)
+    val customAgentRegistry = CustomAgentRegistry(workspaceDir, pocketPaths)
+    val hookEngine = HookEngine(workspaceDir, pocketPaths)
+    val workspaceTrustManager = WorkspaceTrustManager(workspaceDir, pocketPaths)
+    val customThemeManager = CustomThemeManager(workspaceDir, pocketPaths)
+    val workstationBridgeManager = WorkstationBridgeManager(workspaceDir, secretStore, pocketPaths = pocketPaths)
+    val artifactManager = ArtifactManager(workspaceDir, pocketPaths)
+    val worktreeSandboxManager = WorktreeSandboxManager(workspaceDir, pocketPaths)
+    val customScheduleManager = CustomScheduleManager(workspaceDir, pocketPaths)
     val providerHealthTracker = ProviderHealthTracker()
 
     @Volatile
@@ -141,28 +147,108 @@ class AppContainer(val context: Context) {
 
     // --- Delegated Settings, Profiles, Routing, Metadata & Bookmarks ---
     fun getThemePreference(): ThemePreference = profileSettings.getThemePreference()
-    fun saveThemePreference(pref: ThemePreference) = profileSettings.saveThemePreference(pref)
+    fun saveThemePreference(pref: ThemePreference) {
+        profileSettings.saveThemePreference(pref)
+        syncPortableConfigJson()
+    }
 
     fun loadStudioUxPreferences(): StudioUxPreferences = profileSettings.loadStudioUxPreferences()
-    fun saveStudioUxPreferences(prefs: StudioUxPreferences) = profileSettings.saveStudioUxPreferences(prefs)
+    fun saveStudioUxPreferences(prefs: StudioUxPreferences) {
+        profileSettings.saveStudioUxPreferences(prefs)
+        syncPortableConfigJson()
+    }
 
     fun loadPermissionPolicy(): com.pocket.app.core.model.PermissionPolicy = profileSettings.loadPermissionPolicy()
     fun savePermissionPolicy(policy: com.pocket.app.core.model.PermissionPolicy) = profileSettings.savePermissionPolicy(policy)
 
     fun getActivePersonaId(): String = profileSettings.getActivePersonaId()
-    fun saveActivePersonaId(personaId: String) = profileSettings.saveActivePersonaId(personaId)
+    fun saveActivePersonaId(personaId: String) {
+        profileSettings.saveActivePersonaId(personaId)
+        syncPortableConfigJson()
+    }
 
     fun getGitHubDefaultRepo(): String = profileSettings.getGitHubDefaultRepo()
     fun getGitHubPat(): String? = profileSettings.getGitHubPat()
-    fun saveGitHubConfig(defaultRepo: String, pat: String?) = profileSettings.saveGitHubConfig(defaultRepo, pat)
+    fun saveGitHubConfig(defaultRepo: String, pat: String?) {
+        profileSettings.saveGitHubConfig(defaultRepo, pat)
+        syncPortableConfigJson()
+    }
     fun clearGitHubPat() = profileSettings.clearGitHubPat()
 
     fun isHardwareKeystoreActive(): Boolean = secretStore.isHardwareKeystoreActive()
 
     fun computeSnapshotsDiskBytes(): Long {
-        val dir = File(workspaceDir, ".harness/snapshots")
-        if (!dir.exists()) return 0L
-        return runCatching { dir.walkTopDown().filter { it.isFile }.sumOf { it.length() } }.getOrDefault(0L)
+        val dirs = listOf(pocketPaths.snapshotsDir, File(workspaceDir, ".harness/snapshots"))
+            .distinctBy { runCatching { it.canonicalPath }.getOrDefault(it.absolutePath) }
+        return dirs.sumOf { dir ->
+            if (!dir.exists()) 0L
+            else runCatching { dir.walkTopDown().filter { it.isFile }.sumOf { it.length() } }.getOrDefault(0L)
+        }
+    }
+
+    /**
+     * Syncs portable non-secret global preferences into `.pocket/config/config.json`.
+     */
+    fun syncPortableConfigJson() {
+        runCatching {
+            val ux = loadStudioUxPreferences()
+            val obj = kotlinx.serialization.json.buildJsonObject {
+                put("theme", kotlinx.serialization.json.JsonPrimitive(getThemePreference().name))
+                put("activePersonaId", kotlinx.serialization.json.JsonPrimitive(getActivePersonaId()))
+                put("activeOutputStyleId", kotlinx.serialization.json.JsonPrimitive(ux.activeOutputStyleId))
+                put("activeThemePresetId", kotlinx.serialization.json.JsonPrimitive(ux.activeThemePresetId))
+                put("appLanguageTag", kotlinx.serialization.json.JsonPrimitive(ux.appLanguageTag))
+                put("browserDesktopMode", kotlinx.serialization.json.JsonPrimitive(ux.browserDesktopMode))
+                put("githubDefaultRepo", kotlinx.serialization.json.JsonPrimitive(getGitHubDefaultRepo()))
+                put("secretsExcluded", kotlinx.serialization.json.JsonPrimitive(true))
+            }
+            val pretty = kotlinx.serialization.json.Json { prettyPrint = true }
+            pocketPaths.configJsonFile.parentFile?.mkdirs()
+            pocketPaths.configJsonFile.writeText(
+                pretty.encodeToString(kotlinx.serialization.json.JsonObject.serializer(), obj) + "\n",
+                Charsets.UTF_8
+            )
+        }
+    }
+
+    private fun syncProjectFilesToDisk() {
+        runCatching {
+            val pretty = kotlinx.serialization.json.Json { prettyPrint = true; encodeDefaults = true }
+            val projects = profileSettings.listProjects()
+            pocketPaths.projectsDir.mkdirs()
+            val activeNames = HashSet<String>()
+            projects.forEach { proj ->
+                val f = pocketPaths.projectFile(proj.id)
+                activeNames += f.name
+                f.writeText(
+                    pretty.encodeToString(com.pocket.app.core.model.ProjectFolder.serializer(), proj) + "\n",
+                    Charsets.UTF_8
+                )
+            }
+            pocketPaths.projectsDir.listFiles { f -> f.isFile && f.extension.equals("json", ignoreCase = true) }
+                ?.forEach { stale -> if (stale.name !in activeNames) runCatching { stale.delete() } }
+        }
+    }
+
+    private fun syncBookmarkAnnotationsForThread(threadId: String, bookmarks: List<BookmarkedMessage>) {
+        runCatching {
+            val threadMarks = bookmarks.filter { it.threadId == threadId }.map { bm ->
+                ConversationAnnotation(
+                    id = bm.messageId.ifBlank { "${bm.threadId}_${bm.timestampMs}" },
+                    threadId = bm.threadId,
+                    messageId = bm.messageId,
+                    label = "bookmark",
+                    note = bm.role,
+                    snippet = bm.preview,
+                    createdAtMs = bm.timestampMs
+                )
+            }
+            if (threadMarks.isEmpty()) {
+                annotationStore.deleteForThread(threadId)
+            } else {
+                annotationStore.saveForThread(threadId, threadMarks)
+            }
+        }
     }
 
     fun resetAllSecrets() {
@@ -231,13 +317,25 @@ class AppContainer(val context: Context) {
     fun deleteThreadMetadata(threadId: String) = profileSettings.deleteThreadMetadata(threadId)
 
     fun listProjects(): List<com.pocket.app.core.model.ProjectFolder> = profileSettings.listProjects()
-    fun upsertProject(project: com.pocket.app.core.model.ProjectFolder) = profileSettings.upsertProject(project)
-    fun renameProject(projectId: String, newName: String) = profileSettings.renameProject(projectId, newName)
-    fun deleteProject(projectId: String) = profileSettings.deleteProject(projectId)
+    fun upsertProject(project: com.pocket.app.core.model.ProjectFolder) {
+        profileSettings.upsertProject(project)
+        syncProjectFilesToDisk()
+    }
+    fun renameProject(projectId: String, newName: String) {
+        profileSettings.renameProject(projectId, newName)
+        syncProjectFilesToDisk()
+    }
+    fun deleteProject(projectId: String) {
+        profileSettings.deleteProject(projectId)
+        syncProjectFilesToDisk()
+    }
 
     fun listBookmarks(): List<BookmarkedMessage> = profileSettings.listBookmarks()
-    fun toggleBookmark(threadId: String, message: ChatMessage): List<BookmarkedMessage> =
-        profileSettings.toggleBookmark(threadId, message)
+    fun toggleBookmark(threadId: String, message: ChatMessage): List<BookmarkedMessage> {
+        val updated = profileSettings.toggleBookmark(threadId, message)
+        syncBookmarkAnnotationsForThread(threadId, updated)
+        return updated
+    }
 
     val githubClient = GitHubClient(tokenProvider = { getGitHubPat() })
     val appUpdater = AppUpdater(githubClient)
@@ -257,7 +355,12 @@ class AppContainer(val context: Context) {
     }
 
     val localMcpServer = LocalMcpServer(notesTasksStore)
-    val mcpClientManager = McpClientManager(localMcpServer, mcpServerConfigStore, toolRegistry)
+    val mcpClientManager = McpClientManager(
+        localServer = localMcpServer,
+        serverConfigStore = mcpServerConfigStore,
+        toolRegistry = toolRegistry,
+        pocketPaths = pocketPaths
+    )
 
     val contextPinResolver = ContextPinResolver(
         workspaceDir = workspaceDir,
@@ -352,7 +455,9 @@ class AppContainer(val context: Context) {
         orchestratorEnabledProvider = { loadRoleRoutingConfig().orchestratorEnabled },
         criticConfigProvider = { base ->
             resolveRoleConfig(isCritic = true, baseConfig = base) ?: base
-        }
+        },
+        pocketPaths = pocketPaths,
+        brainDirectoryManager = brainDirectoryManager
     )
 
     fun buildIsolatedWorktreeEngine(isolatedDir: File): AgentGraphEngine {
@@ -463,7 +568,21 @@ class AppContainer(val context: Context) {
             )
         )
         toolRegistry.register(createDynamicWorkflowTool(dynamicWorkflowEngine))
+        syncPortableConfigJson()
+        syncProjectFilesToDisk()
+        mcpClientManager.syncPortableMcpConfigJson()
+        installCrashLogHandler()
         seedInitialWorkspaceIfEmpty()
+    }
+
+    private fun installCrashLogHandler() {
+        runCatching {
+            val prev = Thread.getDefaultUncaughtExceptionHandler()
+            Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+                crashLogStore.recordCrash(throwable, threadName = thread.name, tag = "uncaught")
+                prev?.uncaughtException(thread, throwable)
+            }
+        }
     }
 
     private fun seedInitialWorkspaceIfEmpty() {
@@ -475,7 +594,7 @@ class AppContainer(val context: Context) {
 
                 This directory is the sandbox workspace for your mobile AI harness.
                 - Use `@file`, `@folder`, `@browser`, `@terminal`, `@url`, or `@model` inside the chatbox.
-                - Stack skills like `/grill-me` + `/plan` directly in Chat, or customize `.harness/skills/`, `.harness/personas/`, `.harness/agents/` (`.claude/agents/`), and `.harness/hooks.json`.
+                - Stack skills like `/grill-me` + `/plan` directly in Chat, or customize `.pocket/config/skills/`, `.pocket/config/plugins/`, `.pocket/config/personas/`, `.pocket/config/agents/`, and `.pocket/config/hooks.json` (workspace `.agents/`, `.claude/`, `.harness/` overrides also supported).
                 - Connect any Cloud API key or LAN endpoint (Ollama, LM Studio, vLLM) and try Multi-Model Role Routing inside `[✦ Model ▾]`.
                 """.trimIndent()
             )

@@ -3,6 +3,7 @@ package com.pocket.app.core.guardrails
 import com.pocket.app.core.model.ExecutionPlan
 import com.pocket.app.core.model.PlanStepStatus
 import com.pocket.app.core.model.ToolCallRequest
+import com.pocket.app.core.storage.PocketPaths
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -100,15 +101,22 @@ data class HookValidationIssue(
 )
 
 /**
- * v1.4.14 Pillar 5 — Deterministic Lifecycle Hook Engine v3 (`.harness/hooks.json` + `.claude/settings.json` compat).
+ * v1.4.14 Pillar 5 — Deterministic Lifecycle Hook Engine v3
+ * Loads global `.pocket/config/hooks.json`, merged with workspace `.harness/hooks.json`
+ * and `.claude/settings.json` compat rules.
  * Evaluates `SessionStart`, `UserPromptSubmit`, `PreToolUse` (with `soft_deny`), `PostToolUse`,
  * `PreCompact`, `SubagentStop`, `OnStop`, and deterministic `outputRedaction` strictly outside LLM discretion.
  * Respects `Restricted Mode` (`workspaceTrusted = false`): untrusted repo context-injection/audit hooks are blocked
  * while built-in safety `deny` guardrails always protect the device.
  */
-class HookEngine(private val workspaceDir: File?) {
+class HookEngine(
+    private val workspaceDir: File?,
+    private val pocketPaths: PocketPaths? = workspaceDir?.let { PocketPaths.forWorkspace(it) }
+) {
     private val json = Json { ignoreUnknownKeys = true; prettyPrint = true; encodeDefaults = true }
-    val hooksFile: File? = workspaceDir?.let { File(it, ".harness/hooks.json") }
+    val globalHooksFile: File? = pocketPaths?.hooksJsonFile
+    val hooksFile: File? = globalHooksFile ?: workspaceDir?.let { File(it, ".harness/hooks.json") }
+    val workspaceHooksFile: File? = workspaceDir?.let { File(it, ".harness/hooks.json") }
     val claudeSettingsFile: File? = workspaceDir?.let { File(it, ".claude/settings.json") }
 
     private data class CachedHooks(
@@ -132,6 +140,7 @@ class HookEngine(private val workspaceDir: File?) {
 
     fun seedDefaultHooksIfMissing() {
         val f = hooksFile ?: return
+        if (workspaceHooksFile?.exists() == true && !f.exists()) return
         runCatching {
             if (!f.exists()) {
                 f.parentFile?.mkdirs()
@@ -193,9 +202,12 @@ class HookEngine(private val workspaceDir: File?) {
 
     fun loadConfig(): HarnessHooksConfig {
         val hf = hooksFile
+        val whf = workspaceHooksFile?.takeIf { it.canonicalPath != hf?.canonicalPath }
         val cf = claudeSettingsFile
         val sig = buildString {
             append(hf?.takeIf { it.exists() }?.let { "${it.lastModified()}:${it.length()}" } ?: "no-hf")
+            append('|')
+            append(whf?.takeIf { it.exists() }?.let { "${it.lastModified()}:${it.length()}" } ?: "no-whf")
             append('|')
             append(cf?.takeIf { it.exists() }?.let { "${it.lastModified()}:${it.length()}" } ?: "no-cf")
         }
@@ -204,11 +216,32 @@ class HookEngine(private val workspaceDir: File?) {
             return hit.config
         }
 
-        val baseCfg = if (hf != null && hf.exists()) {
+        val globalCfg = if (hf != null && hf.exists()) {
             runCatching { json.decodeFromString<HarnessHooksConfig>(hf.readText(Charsets.UTF_8)) }
                 .getOrDefault(HarnessHooksConfig())
         } else {
             HarnessHooksConfig()
+        }
+        val workspaceCfg = if (whf != null && whf.exists()) {
+            runCatching { json.decodeFromString<HarnessHooksConfig>(whf.readText(Charsets.UTF_8)) }
+                .getOrNull()
+        } else {
+            null
+        }
+        val baseCfg = if (workspaceCfg != null) {
+            HarnessHooksConfig(
+                version = maxOf(globalCfg.version, workspaceCfg.version),
+                sessionStart = (globalCfg.sessionStart + workspaceCfg.sessionStart).distinctBy { it.id },
+                userPromptSubmit = (globalCfg.userPromptSubmit + workspaceCfg.userPromptSubmit).distinctBy { it.id },
+                preToolUse = (globalCfg.preToolUse + workspaceCfg.preToolUse).distinctBy { it.id },
+                postToolUse = (globalCfg.postToolUse + workspaceCfg.postToolUse).distinctBy { it.id },
+                preCompact = (globalCfg.preCompact + workspaceCfg.preCompact).distinctBy { it.id },
+                subagentStop = (globalCfg.subagentStop + workspaceCfg.subagentStop).distinctBy { it.id },
+                onStop = (globalCfg.onStop + workspaceCfg.onStop).distinctBy { it.id },
+                outputRedaction = (globalCfg.outputRedaction + workspaceCfg.outputRedaction).distinctBy { it.id }
+            )
+        } else {
+            globalCfg
         }
         val merged = mergeClaudeSettingsHooks(baseCfg, cf)
         synchronized(cacheLock) {

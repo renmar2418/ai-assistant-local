@@ -1,5 +1,6 @@
 package com.pocket.app.core.theme
 
+import com.pocket.app.core.storage.PocketPaths
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -31,24 +32,30 @@ data class CustomThemePreset(
  * Loads curated built-in Studio presets plus custom JSON files from `.harness/themes/`,
  * and allows `/theme` (or Settings -> Appearance -> Preset) to create & persist custom themes.
  */
-class CustomThemeManager(private val workspaceDir: File) {
+class CustomThemeManager(
+    private val workspaceDir: File,
+    private val pocketPaths: PocketPaths = PocketPaths.forWorkspace(workspaceDir)
+) {
     private val json = Json { ignoreUnknownKeys = true; prettyPrint = true; encodeDefaults = true }
-    val themesDir: File = File(workspaceDir, ".harness/themes")
+    val themesDir: File = pocketPaths.themesDir
+    val legacyThemesDir: File = File(workspaceDir, ".harness/themes")
 
     fun listThemes(): List<CustomThemePreset> {
         val byId = LinkedHashMap<String, CustomThemePreset>()
         BUILT_IN_PRESETS.forEach { byId[it.id] = it }
-        themesDir.takeIf { it.exists() && it.isDirectory }
-            ?.listFiles { f -> f.isFile && f.extension.equals("json", ignoreCase = true) }
-            ?.sortedBy { it.name.lowercase() }
-            ?.forEach { file ->
-                runCatching {
-                    val parsed = json.decodeFromString<CustomThemePreset>(file.readText(Charsets.UTF_8))
-                    if (parsed.id.isNotBlank() && parsed.name.isNotBlank()) {
-                        byId[parsed.id] = parsed.copy(isBuiltIn = false)
+        listOf(themesDir, legacyThemesDir).forEach { dir ->
+            dir.takeIf { it.exists() && it.isDirectory }
+                ?.listFiles { f -> f.isFile && f.extension.equals("json", ignoreCase = true) }
+                ?.sortedBy { it.name.lowercase() }
+                ?.forEach { file ->
+                    runCatching {
+                        val parsed = json.decodeFromString<CustomThemePreset>(file.readText(Charsets.UTF_8))
+                        if (parsed.id.isNotBlank() && parsed.name.isNotBlank()) {
+                            byId[parsed.id] = parsed.copy(isBuiltIn = false)
+                        }
                     }
                 }
-            }
+        }
         return byId.values.toList()
     }
 

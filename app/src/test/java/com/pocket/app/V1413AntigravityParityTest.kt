@@ -280,7 +280,7 @@ class V1413AntigravityParityTest {
         ).getOrThrow()
         assertEquals("#38BDF8", saved.darkPrimaryHex)
         assertEquals("Ocean Dusk", mgr.findById("ocean_dusk").name)
-        assertTrue(File(ws, ".harness/themes/ocean_dusk.json").exists())
+        assertTrue(File(com.pocket.app.core.storage.PocketPaths.forWorkspace(ws).themesDir, "ocean_dusk.json").exists())
         assertTrue(mgr.deleteCustomTheme("ocean_dusk"))
         assertFalse(mgr.deleteCustomTheme("studio_default"))
     }

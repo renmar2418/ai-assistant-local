@@ -4,6 +4,7 @@ import com.pocket.app.core.llm.LlmConfig
 import com.pocket.app.core.model.McpServerConfig
 import com.pocket.app.core.model.ModelProviderType
 import com.pocket.app.core.model.PairedWorkstation
+import com.pocket.app.core.storage.PocketPaths
 import com.pocket.app.core.storage.SecureSecretStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -39,17 +40,23 @@ class WorkstationBridgeManager(
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(4, TimeUnit.SECONDS)
         .readTimeout(6, TimeUnit.SECONDS)
-        .build()
+        .build(),
+    private val pocketPaths: PocketPaths = PocketPaths.forWorkspace(workspaceDir)
 ) {
     private val json = Json { ignoreUnknownKeys = true; prettyPrint = true; encodeDefaults = true }
-    private val storeFile = File(workspaceDir, ".harness/paired_workstations.json")
+    private val storeFile = pocketPaths.pairedWorkstationsJsonFile
+    private val legacyStoreFile = File(workspaceDir, ".harness/paired_workstations.json")
     private val inMemoryTokens = ConcurrentHashMap<String, String>()
     private val unlockedIds = ConcurrentHashMap.newKeySet<String>()
 
     fun listWorkstations(): List<PairedWorkstation> {
-        if (!storeFile.exists() || !storeFile.isFile) return emptyList()
+        val src = when {
+            storeFile.exists() && storeFile.isFile -> storeFile
+            legacyStoreFile.exists() && legacyStoreFile.isFile -> legacyStoreFile
+            else -> return emptyList()
+        }
         return runCatching {
-            json.decodeFromString<List<PairedWorkstation>>(storeFile.readText(Charsets.UTF_8))
+            json.decodeFromString<List<PairedWorkstation>>(src.readText(Charsets.UTF_8))
         }.getOrDefault(emptyList())
     }
 

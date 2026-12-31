@@ -9,6 +9,7 @@ import android.os.Build
 import android.os.Environment
 import androidx.core.content.ContextCompat
 import androidx.documentfile.provider.DocumentFile
+import com.pocket.app.core.storage.PocketPaths
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
@@ -52,7 +53,8 @@ data class FileWriteResult(
  */
 class FileAccessManager(
     private val context: Context?,
-    val workspaceDir: File
+    val workspaceDir: File,
+    val pocketPaths: PocketPaths = PocketPaths.forWorkspace(workspaceDir)
 ) {
     private val prefs = context?.getSharedPreferences("local_agent_saf", Context.MODE_PRIVATE)
 
@@ -120,14 +122,35 @@ class FileAccessManager(
     }
 
     /**
-     * Resolves a user/agent-supplied local path strictly within authorized roots.
-     * Blocks path traversal outside the sandbox unless All Files Access is BOTH granted & enabled.
+     * Resolves a user/agent-supplied local path strictly within authorized roots:
+     * 1) `.pocket/...` -> confined inside [pocketPaths.rootDir] (blocking secrets/DBs)
+     * 2) Relative/absolute workspace paths -> confined inside [workspaceDir]
+     * 3) External storage -> only when All Files Access is BOTH granted & enabled
      */
     fun resolveLocalFile(requestedPath: String, allFilesEnabled: Boolean): Result<File> = runCatching {
         val trimmed = requestedPath.trim().ifBlank { "." }
         if (isSafPath(trimmed)) {
             throw IllegalArgumentException("Path '$requestedPath' is a SAF virtual URI; use SAF-aware file operations.")
         }
+
+        val normalizedSlash = trimmed.replace('\\', '/').trimStart('/')
+        if (normalizedSlash == PocketPaths.POCKET_ROOT_DIR_NAME ||
+            normalizedSlash.startsWith("${PocketPaths.POCKET_ROOT_DIR_NAME}/")
+        ) {
+            val pocketRootCanon = pocketPaths.rootDir.canonicalFile
+            val sub = normalizedSlash.removePrefix(PocketPaths.POCKET_ROOT_DIR_NAME).trimStart('/')
+            val candidate = if (sub.isEmpty()) pocketRootCanon else File(pocketRootCanon, sub).canonicalFile
+            val insidePocket = candidate.path == pocketRootCanon.path ||
+                candidate.path.startsWith(pocketRootCanon.path + File.separator)
+            if (!insidePocket) {
+                throw SecurityException("Access denied for path '$requestedPath': traversal outside .pocket root.")
+            }
+            if (isBlockedPocketSecretPath(pocketRootCanon, candidate)) {
+                throw SecurityException("Access denied for protected secret/database path '$requestedPath'.")
+            }
+            return@runCatching candidate
+        }
+
         val allowFullStorage = allFilesEnabled && isAllFilesAccessGranted()
         val workspaceCanonical = workspaceDir.canonicalFile
 
@@ -142,6 +165,16 @@ class FileAccessManager(
 
         if (insideWorkspace) return@runCatching candidate
 
+        val pocketRootCanon = pocketPaths.rootDir.canonicalFile
+        val insidePocket = candidate.path == pocketRootCanon.path ||
+            candidate.path.startsWith(pocketRootCanon.path + File.separator)
+        if (insidePocket) {
+            if (isBlockedPocketSecretPath(pocketRootCanon, candidate)) {
+                throw SecurityException("Access denied for protected secret/database path '$requestedPath'.")
+            }
+            return@runCatching candidate
+        }
+
         if (allowFullStorage) {
             val extRoot = Environment.getExternalStorageDirectory().canonicalFile
             val insideExt = candidate.path == extRoot.path ||
@@ -153,6 +186,44 @@ class FileAccessManager(
             "Access denied for path '$requestedPath'. Outside authorized workspace" +
                 if (allFilesEnabled) " (All Files Access permission not granted in Android Settings)." else " (enable All Files Access or grant folder via SAF)."
         )
+    }
+
+    fun isReadOnlyPocketFile(file: File): Boolean {
+        val pocketCanon = runCatching { pocketPaths.rootDir.canonicalFile }.getOrNull() ?: return false
+        val targetCanon = runCatching { file.canonicalFile }.getOrNull() ?: return false
+        if (targetCanon.path == pocketCanon.path) return true
+        if (!targetCanon.path.startsWith(pocketCanon.path + File.separator)) return false
+        val rel = targetCanon.relativeTo(pocketCanon).path.replace('\\', '/').lowercase()
+        return isReadOnlyPocketRelativePath(rel)
+    }
+
+    fun listPocketEntries(subPath: String = "."): Result<List<UnifiedFileEntry>> = runCatching {
+        val targetRel = if (subPath.trim().let { it.isEmpty() || it == "." }) {
+            PocketPaths.POCKET_ROOT_DIR_NAME
+        } else {
+            val clean = subPath.trim().replace('\\', '/').trimStart('/')
+            if (clean == PocketPaths.POCKET_ROOT_DIR_NAME || clean.startsWith("${PocketPaths.POCKET_ROOT_DIR_NAME}/")) {
+                clean
+            } else {
+                "${PocketPaths.POCKET_ROOT_DIR_NAME}/$clean"
+            }
+        }
+        val dir = resolveLocalFile(targetRel, allFilesEnabled = false).getOrThrow()
+        if (!dir.exists() || !dir.isDirectory) return@runCatching emptyList()
+        val pocketCanon = pocketPaths.rootDir.canonicalFile
+        dir.listFiles()
+            ?.filter { !isBlockedPocketSecretPath(pocketCanon, it.canonicalFile) }
+            ?.sortedWith(compareBy<File>({ !it.isDirectory }, { it.name.lowercase() }))
+            ?.map { f ->
+                UnifiedFileEntry(
+                    name = f.name,
+                    path = f.absolutePath,
+                    isDirectory = f.isDirectory,
+                    sizeBytes = if (f.isFile) f.length() else 0L,
+                    source = "pocket"
+                )
+            }
+            ?: emptyList()
     }
 
     fun listEntries(relativePath: String, allFilesEnabled: Boolean): Result<List<UnifiedFileEntry>> = runCatching {
@@ -311,6 +382,9 @@ class FileAccessManager(
             )
         } else {
             val file = resolveLocalFile(trimmed, allFilesEnabled).getOrThrow()
+            if (isReadOnlyPocketFile(file)) {
+                throw SecurityException("Read-only system path in .pocket: '$path'")
+            }
             if (file.exists() && file.isDirectory) {
                 throw IllegalArgumentException("Cannot overwrite directory as a file: $path")
             }
@@ -343,8 +417,8 @@ class FileAccessManager(
         } else {
             val file = resolveLocalFile(trimmed, allFilesEnabled).getOrThrow()
             if (!file.exists()) error("File not found: $path")
-            if (file.canonicalFile == workspaceDir.canonicalFile) {
-                throw SecurityException("Refusing to delete workspace root directory")
+            if (file.canonicalFile == workspaceDir.canonicalFile || isReadOnlyPocketFile(file)) {
+                throw SecurityException("Refusing to delete protected root or read-only .pocket path: $path")
             }
             val ok = if (file.isDirectory) file.deleteRecursively() else file.delete()
             if (!ok) error("Failed to delete $path")
@@ -644,6 +718,7 @@ class FileAccessManager(
     }
 
     fun relativizeIfWorkspace(file: File): String {
+        pocketPaths.toVirtualPath(file)?.let { return it }
         val ws = workspaceDir.canonicalFile.path
         val fp = file.canonicalFile.path
         return if (fp == ws) "." else if (fp.startsWith(ws + File.separator)) fp.removePrefix(ws + File.separator) else fp
@@ -657,6 +732,34 @@ class FileAccessManager(
             "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "mp3", "mp4", "wav", "ogg",
             "pdf", "zip", "gz", "tar", "7z", "apk", "jar", "dex", "so", "gguf", "bin", "db", "sqlite"
         )
+        private val BLOCKED_POCKET_EXTENSIONS = setOf("jks", "p12", "pfx", "pem", "key", "keystore", "bks", "db", "db-wal", "db-shm", "sqlite")
+        private val BLOCKED_POCKET_SEGMENTS = setOf("shared_prefs", "databases", "secrets", "oauth", "tokens")
+
+        fun isReadOnlyPocketRelativePath(relLower: String): Boolean {
+            val p = relLower.trimStart('/')
+            if (p.isEmpty()) return true
+            if (p == "config/.migrated") return true
+            if (p == "pocket/mcp" || p.startsWith("pocket/mcp/")) return true
+            if (p == "pocket/builtin" || p.startsWith("pocket/builtin/")) return true
+            if (p == "pocket/media_cas" || p.startsWith("pocket/media_cas/")) return true
+            if (p == "pocket/crashes" || p.startsWith("pocket/crashes/")) return true
+            if (p.startsWith("pocket/brain/") && (p.contains("/.system_generated/") || p.endsWith("/.system_generated"))) return true
+            return false
+        }
+
+        fun isBlockedPocketSecretPath(pocketRootCanon: File, candidateCanon: File): Boolean {
+            if (candidateCanon.path == pocketRootCanon.path) return false
+            if (!candidateCanon.path.startsWith(pocketRootCanon.path + File.separator)) return true
+            val rel = candidateCanon.relativeTo(pocketRootCanon).path.replace('\\', '/')
+            val segments = rel.split('/')
+            return segments.any { seg ->
+                val lower = seg.lowercase()
+                lower == ".env" || lower.startsWith(".env.") ||
+                    lower.contains("secret") || lower.contains("keystore") ||
+                    lower in BLOCKED_POCKET_SEGMENTS ||
+                    lower.substringAfterLast('.', "") in BLOCKED_POCKET_EXTENSIONS
+            }
+        }
 
         fun isSafPath(path: String): Boolean = path.trim().startsWith(SAF_PREFIX, ignoreCase = true)
 

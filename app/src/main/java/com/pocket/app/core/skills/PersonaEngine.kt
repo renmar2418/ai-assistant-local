@@ -1,5 +1,6 @@
 package com.pocket.app.core.skills
 
+import com.pocket.app.core.storage.PocketPaths
 import java.io.File
 
 data class StudioPersona(
@@ -12,11 +13,16 @@ data class StudioPersona(
 )
 
 /**
- * Wave 2 Add-On: File-backed switchable Studio Personas in `<workspace>/.harness/personas/`.
+ * Wave 2 Add-On: File-backed switchable Studio Personas in `.pocket/config/personas/`
+ * (with workspace `.harness/personas/` override support).
  * Uses directory mtime signature caching so repeated lookups during hot turns avoid disk I/O.
  */
-class PersonaEngine(private val workspaceDir: File) {
-    val personasDir: File = File(workspaceDir, ".harness/personas")
+class PersonaEngine(
+    private val workspaceDir: File,
+    private val pocketPaths: PocketPaths = PocketPaths.forWorkspace(workspaceDir)
+) {
+    val personasDir: File = pocketPaths.personasDir
+    val legacyPersonasDir: File = File(workspaceDir, ".harness/personas")
 
     @Volatile
     private var cachedSignature: String? = null
@@ -45,7 +51,7 @@ class PersonaEngine(private val workspaceDir: File) {
     }
 
     fun listPersonas(): List<StudioPersona> {
-        val sig = computeDirSignature(personasDir)
+        val sig = computeDirSignature(personasDir, legacyPersonasDir)
         if (cachedSignature == sig && cachedPersonas.isNotEmpty()) {
             return cachedPersonas
         }
@@ -59,14 +65,19 @@ class PersonaEngine(private val workspaceDir: File) {
             isBuiltInDefault = true
         )
 
-        personasDir.takeIf { it.exists() && it.isDirectory }
-            ?.listFiles { f -> f.isFile && f.extension.equals("md", ignoreCase = true) }
-            ?.sortedBy { it.name.lowercase() }
-            ?.forEach { file ->
-                parsePersonaFile(file, ".harness/personas/${file.name}")?.let { persona ->
-                    byId[persona.id.lowercase()] = persona
+        listOf(
+            personasDir to ".pocket/config/personas",
+            legacyPersonasDir to ".harness/personas"
+        ).forEach { (dir, relPrefix) ->
+            dir.takeIf { it.exists() && it.isDirectory }
+                ?.listFiles { f -> f.isFile && f.extension.equals("md", ignoreCase = true) }
+                ?.sortedBy { it.name.lowercase() }
+                ?.forEach { file ->
+                    parsePersonaFile(file, "$relPrefix/${file.name}")?.let { persona ->
+                        byId[persona.id.lowercase()] = persona
+                    }
                 }
-            }
+        }
 
         val order = listOf(DEFAULT_PERSONA_ID, "coding-partner", "concise-assistant", "deep-researcher")
         val sorted = byId.values.sortedWith(

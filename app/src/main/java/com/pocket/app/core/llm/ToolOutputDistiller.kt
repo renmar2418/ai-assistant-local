@@ -59,7 +59,8 @@ object ToolOutputDistiller {
                 val file = File(scratchDir, "tool_$safeId.txt")
                 file.writeText(output, Charsets.UTF_8)
                 TokenBudgetManager.pruneScratchDir(scratchDir)
-                spillRef = " Full raw log saved to .harness/scratch/${file.name} — use file_read(path, startLine, endLine) to inspect."
+                val displaySpillPath = TokenBudgetManager.formatSpillPath(file)
+                spillRef = " Full raw log saved to $displaySpillPath — use file_read(path, startLine, endLine) to inspect."
             }
         }
 

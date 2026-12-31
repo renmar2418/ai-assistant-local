@@ -2,6 +2,7 @@ package com.pocket.app.core.runtime
 
 import com.pocket.app.core.model.PermissionMode
 import com.pocket.app.core.model.PermissionPolicy
+import com.pocket.app.core.storage.PocketPaths
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -27,15 +28,23 @@ data class CustomPromptSchedule(
  * Persists user/agent-defined one-shot countdown timers and recurring cron/interval prompts
  * in `<workspace>/.harness/schedules.json`, strictly enforcing `SANDBOXED` read-only background policy.
  */
-class CustomScheduleManager(private val workspaceDir: File) {
+class CustomScheduleManager(
+    private val workspaceDir: File,
+    private val pocketPaths: PocketPaths = PocketPaths.forWorkspace(workspaceDir)
+) {
     private val json = Json { ignoreUnknownKeys = true; prettyPrint = true; encodeDefaults = true }
-    val schedulesFile: File = File(workspaceDir, ".harness/schedules.json")
+    val schedulesFile: File = pocketPaths.schedulesJsonFile
+    private val legacySchedulesFile: File = File(workspaceDir, ".harness/schedules.json")
 
     @Synchronized
     fun listSchedules(): List<CustomPromptSchedule> {
-        if (!schedulesFile.exists() || !schedulesFile.isFile) return emptyList()
+        val src = when {
+            schedulesFile.exists() && schedulesFile.isFile -> schedulesFile
+            legacySchedulesFile.exists() && legacySchedulesFile.isFile -> legacySchedulesFile
+            else -> return emptyList()
+        }
         return runCatching {
-            json.decodeFromString<List<CustomPromptSchedule>>(schedulesFile.readText(Charsets.UTF_8))
+            json.decodeFromString<List<CustomPromptSchedule>>(src.readText(Charsets.UTF_8))
                 .sortedByDescending { it.createdAtMs }
         }.getOrDefault(emptyList())
     }

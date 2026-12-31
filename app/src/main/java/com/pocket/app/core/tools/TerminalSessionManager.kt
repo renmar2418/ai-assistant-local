@@ -39,8 +39,11 @@ data class TerminalLine(
  */
 class TerminalSessionManager(
     private val context: Context?,
-    private val workspaceDir: File
+    private val workspaceDir: File,
+    private val pocketPaths: com.pocket.app.core.storage.PocketPaths = com.pocket.app.core.storage.PocketPaths.forWorkspace(workspaceDir),
+    private val sessionId: String = "main"
 ) {
+    private val persistentStore = com.pocket.app.core.storage.PersistentTerminalStore(pocketPaths)
     private val _lines = MutableStateFlow<List<TerminalLine>>(
         listOf(TerminalLine(1L, "Pocket Terminal ready. Type 'help' for built-in utilities."))
     )
@@ -54,6 +57,33 @@ class TerminalSessionManager(
         if (!workspaceDir.exists()) workspaceDir.mkdirs()
         synchronized(dirLock) {
             currentDir = workspaceDir
+        }
+        restorePersistentSession()
+    }
+
+    private fun restorePersistentSession() {
+        runCatching {
+            val snap = persistentStore.loadSnapshot(sessionId) ?: return
+            if (snap.scrollbackLines.isNotEmpty()) {
+                val restored = snap.scrollbackLines.map { text ->
+                    TerminalLine(seq.getAndIncrement(), text, source = "restored")
+                }
+                _lines.value = restored
+            }
+            val prevDir = File(snap.cwd)
+            if (prevDir.exists() && prevDir.isDirectory) {
+                setCurrentDir(prevDir)
+            }
+        }
+    }
+
+    fun persistSessionSnapshot() {
+        runCatching {
+            persistentStore.saveSnapshot(
+                sessionId = sessionId,
+                cwd = getCurrentDir().absolutePath,
+                lines = _lines.value.map { it.text }
+            )
         }
     }
 
@@ -496,6 +526,9 @@ class TerminalSessionManager(
         val line = TerminalLine(nextId, text, isError, isCommand, source)
         _lines.update { current ->
             if (current.size >= 500) current.takeLast(499) + line else current + line
+        }
+        if (isCommand || source == "user") {
+            persistSessionSnapshot()
         }
     }
 

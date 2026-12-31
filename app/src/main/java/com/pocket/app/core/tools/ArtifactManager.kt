@@ -3,6 +3,7 @@ package com.pocket.app.core.tools
 import com.pocket.app.core.model.AgentArtifactRecord
 import com.pocket.app.core.model.ToolCategory
 import com.pocket.app.core.model.ToolRiskLevel
+import com.pocket.app.core.storage.PocketPaths
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -21,15 +22,18 @@ private data class PersistedArtifactManifest(
 /**
  * v1.4.14 Pillar 4 — Antigravity Persistent Artifacts Engine:
  * Stores structured Markdown, Mermaid, HTML widget, and implementation-plan deliverables
- * inside `<workspace>/.harness/artifacts/<safeThreadId>/` with `Summary`, `UserFacing`,
- * and `RequestFeedback` (1-tap Proceed / Request Changes in Auxiliary Review Pane & Chat).
+ * directly inside `.pocket/pocket/brain/<safeThreadId>/` (mirroring `.gemini/antigravity/brain/<conv-id>/`)
+ * with `Summary`, `UserFacing`, and `RequestFeedback` (1-tap Proceed / Request Changes).
  */
-class ArtifactManager(private val workspaceDir: File) {
+class ArtifactManager(
+    private val workspaceDir: File,
+    private val pocketPaths: PocketPaths = PocketPaths.forWorkspace(workspaceDir)
+) {
     private val json = Json { ignoreUnknownKeys = true; prettyPrint = true; encodeDefaults = true }
-    val rootArtifactsDir: File = File(workspaceDir, ".harness/artifacts").apply { mkdirs() }
+    val rootArtifactsDir: File = pocketPaths.brainRootDir.apply { mkdirs() }
 
     private fun safeThreadSlug(threadId: String): String =
-        threadId.replace(Regex("[^a-zA-Z0-9_-]"), "_").take(48).ifBlank { "default" }
+        PocketPaths.safeSlug(threadId, fallback = "default", maxLen = 48)
 
     private fun threadDir(threadId: String): File =
         File(rootArtifactsDir, safeThreadSlug(threadId)).apply { mkdirs() }
@@ -73,12 +77,13 @@ class ArtifactManager(private val workspaceDir: File) {
 
         val dir = threadDir(threadId)
         val target = File(dir, cleanName)
-        val wsCanon = workspaceDir.canonicalFile
+        val brainCanon = rootArtifactsDir.canonicalFile
         val targetCanon = target.canonicalFile
-        require(targetCanon.path.startsWith(wsCanon.path)) { "Artifact path outside workspace" }
+        require(targetCanon.path.startsWith(brainCanon.path)) { "Artifact path outside brain directory" }
         targetCanon.writeText(content, Charsets.UTF_8)
 
-        val relPath = targetCanon.relativeTo(wsCanon).path.replace('\\', '/')
+        val relPath = pocketPaths.toVirtualPath(targetCanon)
+            ?: targetCanon.relativeTo(brainCanon).path.replace('\\', '/')
         val existing = listArtifacts(threadId)
         val prev = existing.firstOrNull { it.fileName.equals(cleanName, ignoreCase = true) }
         val inferredTitle = title.trim().ifBlank {
@@ -119,9 +124,17 @@ class ArtifactManager(private val workspaceDir: File) {
     }
 
     fun readArtifactContent(record: AgentArtifactRecord): String {
-        val f = File(workspaceDir, record.relativePath)
-        if (!f.exists() || !f.isFile) return "(Artifact file '${record.relativePath}' not found.)"
-        return runCatching { f.readText(Charsets.UTF_8) }.getOrDefault("")
+        val candidate = when {
+            record.relativePath.startsWith(".pocket/") ->
+                File(pocketPaths.rootDir, record.relativePath.removePrefix(".pocket/"))
+            File(record.relativePath).isAbsolute -> File(record.relativePath)
+            else -> {
+                val inBrain = File(threadDir(record.threadId), record.fileName)
+                if (inBrain.exists() && inBrain.isFile) inBrain else File(workspaceDir, record.relativePath)
+            }
+        }
+        if (!candidate.exists() || !candidate.isFile) return "(Artifact file '${record.relativePath}' not found.)"
+        return runCatching { candidate.readText(Charsets.UTF_8) }.getOrDefault("")
     }
 
     @Synchronized

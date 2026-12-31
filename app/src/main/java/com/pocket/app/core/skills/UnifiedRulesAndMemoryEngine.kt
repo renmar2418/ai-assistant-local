@@ -2,6 +2,7 @@ package com.pocket.app.core.skills
 
 import com.pocket.app.core.llm.LocalEmbedder
 import com.pocket.app.core.llm.TokenBudgetManager
+import com.pocket.app.core.storage.PocketPaths
 import com.pocket.app.core.tools.UnifiedDiffGenerator
 import java.io.File
 
@@ -75,20 +76,29 @@ object UnifiedRulesAndMemoryEngine {
     )
 
     /**
-     * Resolves the shared Auto-Memory root `.harness` directory so isolated subagent worktrees
-     * (`<repo>/.harness/worktrees/<id>`) share persistent memory with the parent repository.
+     * Resolves the shared Auto-Memory root `.pocket/config` directory so isolated subagent worktrees
+     * (`<filesDir>/.pocket/sandbox/worktrees/<id>` or legacy `<repo>/.harness/worktrees/<id>`)
+     * share persistent memory with the parent harness.
      */
     fun resolveSharedHarnessDir(workspaceDir: File): File {
         val norm = workspaceDir.absolutePath.replace('\\', '/')
-        val marker = "/.harness/worktrees/"
-        val idx = norm.indexOf(marker)
-        if (idx > 0) {
-            val parentRoot = File(norm.substring(0, idx))
-            if (parentRoot.exists() && parentRoot.isDirectory) {
-                return File(parentRoot, ".harness").apply { mkdirs() }
+        val pocketWtMarker = "/.pocket/sandbox/worktrees/"
+        val pocketIdx = norm.indexOf(pocketWtMarker)
+        if (pocketIdx > 0) {
+            val filesRoot = File(norm.substring(0, pocketIdx))
+            if (filesRoot.exists() && filesRoot.isDirectory) {
+                return PocketPaths(filesRoot).configDir.apply { mkdirs() }
             }
         }
-        return File(workspaceDir, ".harness").apply { mkdirs() }
+        val legacyWtMarker = "/.harness/worktrees/"
+        val legacyIdx = norm.indexOf(legacyWtMarker)
+        if (legacyIdx > 0) {
+            val parentRoot = File(norm.substring(0, legacyIdx))
+            if (parentRoot.exists() && parentRoot.isDirectory) {
+                return PocketPaths.forWorkspace(parentRoot).configDir.apply { mkdirs() }
+            }
+        }
+        return PocketPaths.forWorkspace(workspaceDir).configDir.apply { mkdirs() }
     }
 
     fun isSensitiveRuleTarget(nameOrRelPath: String): Boolean {
@@ -594,24 +604,36 @@ object UnifiedRulesAndMemoryEngine {
 
     fun loadAllMemoryBullets(workspaceDir: File?): List<Pair<String, String>> {
         if (workspaceDir == null || !workspaceDir.exists()) return emptyList()
-        val harnessDir = resolveSharedHarnessDir(workspaceDir)
+        val primaryDir = resolveSharedHarnessDir(workspaceDir)
+        val legacyDir = File(workspaceDir, ".harness")
+        val candidateDirs = listOfNotNull(
+            primaryDir,
+            legacyDir.takeIf { it.exists() && it.canonicalPath != primaryDir.canonicalPath }
+        )
         val out = mutableListOf<Pair<String, String>>()
-        val rootMem = File(harnessDir, "memory.md")
-        if (rootMem.exists() && rootMem.isFile) {
-            runCatching { rootMem.readLines(Charsets.UTF_8) }.getOrDefault(emptyList())
-                .map { it.trim() }
-                .filter { it.isNotEmpty() && !it.startsWith("#") }
-                .forEach { out.add("memory.md" to it) }
-        }
-        val topicDir = File(harnessDir, "memory")
-        if (topicDir.exists() && topicDir.isDirectory) {
-            topicDir.listFiles { f ->
-                f.isFile && f.extension.equals("md", ignoreCase = true) && !f.name.equals("MEMORY.md", ignoreCase = true)
-            }?.sortedBy { it.name.lowercase() }?.forEach { tf ->
-                runCatching { tf.readLines(Charsets.UTF_8) }.getOrDefault(emptyList())
+        val seenBullets = HashSet<String>()
+        for (harnessDir in candidateDirs) {
+            val rootMem = File(harnessDir, "memory.md")
+            if (rootMem.exists() && rootMem.isFile) {
+                runCatching { rootMem.readLines(Charsets.UTF_8) }.getOrDefault(emptyList())
                     .map { it.trim() }
                     .filter { it.isNotEmpty() && !it.startsWith("#") }
-                    .forEach { out.add("memory/${tf.name}" to it) }
+                    .forEach { bullet ->
+                        if (seenBullets.add(bullet.lowercase())) out.add("memory.md" to bullet)
+                    }
+            }
+            val topicDir = File(harnessDir, "memory")
+            if (topicDir.exists() && topicDir.isDirectory) {
+                topicDir.listFiles { f ->
+                    f.isFile && f.extension.equals("md", ignoreCase = true) && !f.name.equals("MEMORY.md", ignoreCase = true)
+                }?.sortedBy { it.name.lowercase() }?.forEach { tf ->
+                    runCatching { tf.readLines(Charsets.UTF_8) }.getOrDefault(emptyList())
+                        .map { it.trim() }
+                        .filter { it.isNotEmpty() && !it.startsWith("#") }
+                        .forEach { bullet ->
+                            if (seenBullets.add(bullet.lowercase())) out.add("memory/${tf.name}" to bullet)
+                        }
+                }
             }
         }
         return out

@@ -1,6 +1,7 @@
 package com.pocket.app.core.guardrails
 
 import com.pocket.app.core.model.ProjectFolder
+import com.pocket.app.core.storage.PocketPaths
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -28,17 +29,25 @@ data class HookInspectionSummary(
  * - Restricted Mode blocks repo-level hooks, repo MCP servers, custom agents, and executable plugin hooks.
  * - Synced/imported plugins with executable hooks display a "Needs review" state until reviewed & approved.
  */
-class WorkspaceTrustManager(private val workspaceDir: File) {
+class WorkspaceTrustManager(
+    private val workspaceDir: File,
+    private val pocketPaths: PocketPaths = PocketPaths.forWorkspace(workspaceDir)
+) {
     private val json = Json { ignoreUnknownKeys = true; prettyPrint = true; encodeDefaults = true }
-    private val trustFile = File(workspaceDir, ".harness/workspace_trust.json")
+    private val trustFile = pocketPaths.workspaceTrustJsonFile
+    private val legacyTrustFile = File(workspaceDir, ".harness/workspace_trust.json")
 
     @Volatile
     private var cachedRegistry: WorkspaceTrustRegistry = loadRegistry()
 
     private fun loadRegistry(): WorkspaceTrustRegistry {
-        if (!trustFile.exists() || !trustFile.isFile) return WorkspaceTrustRegistry()
+        val src = when {
+            trustFile.exists() && trustFile.isFile -> trustFile
+            legacyTrustFile.exists() && legacyTrustFile.isFile -> legacyTrustFile
+            else -> return WorkspaceTrustRegistry()
+        }
         return runCatching {
-            json.decodeFromString<WorkspaceTrustRegistry>(trustFile.readText(Charsets.UTF_8))
+            json.decodeFromString<WorkspaceTrustRegistry>(src.readText(Charsets.UTF_8))
         }.getOrDefault(WorkspaceTrustRegistry())
     }
 

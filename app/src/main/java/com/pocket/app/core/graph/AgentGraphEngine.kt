@@ -13,7 +13,9 @@ import com.pocket.app.core.llm.TokenBudgetManager
 import com.pocket.app.core.llm.ToolSchemaParser
 import com.pocket.app.core.model.*
 import com.pocket.app.core.rag.HybridRagEngine
+import com.pocket.app.core.storage.BrainDirectoryManager
 import com.pocket.app.core.storage.CheckpointStore
+import com.pocket.app.core.storage.PocketPaths
 import com.pocket.app.core.storage.TraceStore
 import com.pocket.app.core.tools.FileAccessManager
 import com.pocket.app.core.tools.ToolExecutionContext
@@ -67,12 +69,15 @@ class AgentGraphEngine(
     private val workspaceTrustedProvider: () -> Boolean = { true },
     private val roleConfigResolver: ((isPlanningTurn: Boolean, isSubagent: Boolean, modelHint: String?, baseConfig: LlmConfig) -> LlmConfig?)? = null,
     private val orchestratorEnabledProvider: () -> Boolean = { false },
-    private val criticConfigProvider: ((baseConfig: LlmConfig) -> LlmConfig?)? = null
+    private val criticConfigProvider: ((baseConfig: LlmConfig) -> LlmConfig?)? = null,
+    private val pocketPaths: PocketPaths? = workspaceDir?.let { PocketPaths.forWorkspace(it) },
+    private val brainDirectoryManager: BrainDirectoryManager? = pocketPaths?.let { BrainDirectoryManager(it) }
 ) {
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
-    private val snapshotManager = SnapshotRewindManager(workspaceDir, fileAccessManager, json)
+    private val snapshotManager = SnapshotRewindManager(workspaceDir, fileAccessManager, json, pocketPaths)
     private val toolBatcher = ToolExecutionBatcher(toolRegistry, hookEngine)
     private val pendingChildSnapshots = ConcurrentHashMap<String, MutableList<FileRollbackSnapshot>>()
+    private val transcriptSyncedCounts = ConcurrentHashMap<String, Int>()
 
     fun getLatestState(threadId: String): AgentGraphState? =
         checkpointStore.getLatestCheckpoint(threadId)?.state
@@ -82,7 +87,9 @@ class AgentGraphEngine(
     fun deleteThread(threadId: String) {
         checkpointStore.deleteThread(threadId)
         pendingChildSnapshots.remove(threadId)
+        transcriptSyncedCounts.remove(threadId)
         snapshotManager.deleteThreadSnapshots(threadId)
+        brainDirectoryManager?.deleteThreadBrain(threadId)
     }
 
     /**
@@ -1157,7 +1164,9 @@ class AgentGraphEngine(
                         }
                     }
 
-                    val scratchDir = workspaceDir?.let { File(it, ".harness/scratch") }
+                    val scratchDir = brainDirectoryManager?.let { bdm ->
+                        File(bdm.paths.brainStepsDir(state.threadId), state.stepCount.coerceAtLeast(1).toString()).apply { mkdirs() }
+                    } ?: workspaceDir?.let { File(it, ".harness/scratch") }
                     val maxToolChars = if (isCompactTier) 3_600 else 16_000
                     val turnUserMsgId = state.messages.lastOrNull { it.role == ChatRole.USER }?.id.orEmpty()
 
@@ -1517,7 +1526,32 @@ class AgentGraphEngine(
                 updatedAtMs = System.currentTimeMillis()
             )
         )
+        syncBrainTranscript(sanitizedState)
         return id
+    }
+
+    private fun syncBrainTranscript(state: AgentGraphState) {
+        val bdm = brainDirectoryManager ?: return
+        runCatching {
+            val msgs = state.messages
+            val prevCount = transcriptSyncedCounts[state.threadId]
+                ?: bdm.transcriptFile(state.threadId).takeIf { it.exists() }?.readLines()?.size
+                ?: 0
+            if (msgs.size > prevCount) {
+                for (idx in prevCount until msgs.size) {
+                    val m = msgs[idx]
+                    bdm.appendTranscriptEntry(
+                        threadId = state.threadId,
+                        role = m.role.name.lowercase(),
+                        content = m.content,
+                        toolName = m.toolName,
+                        stepNumber = state.stepCount.coerceAtLeast(1),
+                        timestampMs = m.timestampMs
+                    )
+                }
+                transcriptSyncedCounts[state.threadId] = msgs.size
+            }
+        }
     }
 
     private fun recordAndEmitSpan(

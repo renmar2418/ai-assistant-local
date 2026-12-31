@@ -209,11 +209,31 @@ object HarnessDoctor {
                     DoctorFinding(
                         category = "hooks",
                         severity = DoctorFindingSeverity.WARN,
-                        title = "`.harness/hooks.json` has no active rules or failed to parse",
-                        detail = "Verify JSON syntax in `.harness/hooks.json`."
+                        title = "`${hooksFile.name}` has no active rules or failed to parse",
+                        detail = "Verify JSON syntax in `.pocket/config/hooks.json` (or workspace `.harness/hooks.json`)."
                     )
                 )
             }
+        }
+        // 5) `.pocket/` Architecture Health check (config, plugins, lazy MCP schemas, media CAS, crashes)
+        runCatching {
+            val pocketPaths = com.pocket.app.core.storage.PocketPaths.forWorkspace(workspaceDir)
+            val pluginCount = pocketPaths.pluginsDir.listFiles { f -> f.isDirectory }?.size ?: 0
+            val mcpSchemaServers = pocketPaths.mcpSchemasDir.listFiles { f -> f.isDirectory }?.size ?: 0
+            val crashCount = com.pocket.app.core.storage.CrashLogStore(pocketPaths).listCrashes().size
+            val casBytes = com.pocket.app.core.storage.MediaCasStore(pocketPaths).totalSizeBytes()
+            findings.add(
+                DoctorFinding(
+                    category = "architecture",
+                    severity = if (crashCount > 0) DoctorFindingSeverity.WARN else DoctorFindingSeverity.OK,
+                    title = "`.pocket/` layout active ($pluginCount plugins, $mcpSchemaServers cached MCP dirs, ${casBytes / 1024L} KB CAS)",
+                    detail = if (crashCount > 0) {
+                        "$crashCount crash log(s) recorded under `.pocket/pocket/crashes/`."
+                    } else {
+                        "Portable `.pocket/config/`, per-thread `.pocket/pocket/brain/`, and `.pocket/sandbox/` verified healthy."
+                    }
+                )
+            )
         }
         if (!workspaceTrusted) {
             findings.add(

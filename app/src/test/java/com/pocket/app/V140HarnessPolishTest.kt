@@ -139,7 +139,7 @@ class V140HarnessPolishTest {
         try {
             val engine = SkillEngine(ws)
             assertTrue(File(ws, "AGENTS.md").exists())
-            assertTrue(File(ws, ".harness/skills/grill-me.md").exists())
+            assertTrue(File(com.pocket.app.core.storage.PocketPaths.forWorkspace(ws).builtinSkillsDir, "grill-me/SKILL.md").exists())
 
             val skills = engine.listSkills().map { it.command }
             assertTrue(listOf("grill-me", "plan", "research", "customize", "review", "compact").all { it in skills })
@@ -150,8 +150,8 @@ class V140HarnessPolishTest {
             assertTrue(resolvedSuffix.effectivePrompt.contains("ONE question at a time"))
             assertTrue(resolvedSuffix.effectivePrompt.contains("redesign my navigation bar"))
 
-            // Custom user-created skill in `.harness/skills/bike-check.md` is auto-discovered!
-            File(ws, ".harness/skills/bike-check.md").writeText(
+            // Custom user-created skill in `.harness/skills/bike-check.md` (workspace override) is auto-discovered!
+            File(ws, ".harness/skills/bike-check.md").apply { parentFile?.mkdirs() }.writeText(
                 "---\ntitle: Bike Spec Check\ndescription: Verify fixed-gear fork specs\n---\nAlways check steerer tube and rake."
             )
             val custom = engine.resolvePrompt("/bike-check Tsunami V2")!!

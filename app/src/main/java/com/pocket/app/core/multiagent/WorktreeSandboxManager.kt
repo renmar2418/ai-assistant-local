@@ -2,6 +2,7 @@ package com.pocket.app.core.multiagent
 
 import com.pocket.app.core.model.SubagentWorktreeRecord
 import com.pocket.app.core.skills.UnifiedRulesAndMemoryEngine
+import com.pocket.app.core.storage.PocketPaths
 import com.pocket.app.core.tools.UnifiedDiffGenerator
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
@@ -20,18 +21,21 @@ private data class WorktreeBaselineManifest(
 
 /**
  * v1.4.14 Pillar 5 — Claude Code `--worktree` & Antigravity `workspace: "branch" | "share"` Sandbox Manager:
- * Creates isolated working copies under `<workspace>/.harness/worktrees/<worktreeId>/` so parallel
+ * Creates isolated working copies under `.pocket/sandbox/worktrees/<worktreeId>/` so parallel
  * subagents and `/swarm` authors can edit files without colliding, while sharing Auto-Memory and
  * offering 1-tap Unified Diff inspection, Merge, or Discard in the Auxiliary Review Pane.
  */
-class WorktreeSandboxManager(private val parentWorkspaceDir: File) {
+class WorktreeSandboxManager(
+    private val parentWorkspaceDir: File,
+    private val pocketPaths: PocketPaths = PocketPaths.forWorkspace(parentWorkspaceDir)
+) {
     private val json = Json { ignoreUnknownKeys = true; prettyPrint = true; encodeDefaults = true }
-    val worktreesRootDir: File = File(parentWorkspaceDir, ".harness/worktrees").apply { mkdirs() }
+    val worktreesRootDir: File = pocketPaths.worktreesDir.apply { mkdirs() }
 
     companion object {
         private const val MAX_SINGLE_FILE_BYTES = 1_500_000L
         private const val MAX_TOTAL_COPY_BYTES = 12_000_000L
-        private val SKIPPED_TOP_DIRS = setOf(".git", ".gradle", ".kotlin", "build", "node_modules", "releases")
+        private val SKIPPED_TOP_DIRS = setOf(".git", ".gradle", ".kotlin", ".pocket", "build", "node_modules", "releases")
     }
 
     fun createWorktree(
@@ -93,7 +97,7 @@ class WorktreeSandboxManager(private val parentWorkspaceDir: File) {
             subagentName = subagentName,
             childThreadId = childThreadId,
             mode = mode,
-            relativeDir = ".harness/worktrees/$wtId",
+            relativeDir = pocketPaths.toVirtualPath(wtDir) ?: ".pocket/sandbox/worktrees/$wtId",
             modifiedFiles = emptyList(),
             status = "ACTIVE"
         )

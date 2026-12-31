@@ -236,7 +236,9 @@ class V1411AntigravityParityTest {
             assertFalse(repo.isInstalled(skillItem))
             assertTrue(repo.installItem(skillItem).isSuccess)
             assertTrue(repo.isInstalled(skillItem))
-            assertTrue(File(dir, ".harness/skills/${skillItem.skillCommand}.md").exists())
+            val paths = com.pocket.app.core.storage.PocketPaths.forWorkspace(dir)
+            assertTrue(File(paths.pluginDir(skillItem.id), "skills/${skillItem.skillCommand}/SKILL.md").exists())
+            assertTrue(File(paths.pluginDir(skillItem.id), "plugin.json").exists())
             assertTrue(repo.uninstallItem(skillItem).isSuccess)
             assertFalse(repo.isInstalled(skillItem))
         } finally {

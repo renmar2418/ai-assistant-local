@@ -1,5 +1,6 @@
 package com.pocket.app.core.skills
 
+import com.pocket.app.core.storage.PocketPaths
 import java.io.File
 
 data class OutputStylePreset(
@@ -16,46 +17,54 @@ data class OutputStylePreset(
  * explanation depth, proactivity, and formatting (`Default`, `Explanatory`, `Learning`,
  * `Concise`, `Proactive`, plus custom `.harness/output-styles/<name>.md` files).
  */
-class OutputStyleEngine(private val workspaceDir: File? = null) {
+class OutputStyleEngine(
+    private val workspaceDir: File? = null,
+    private val pocketPaths: PocketPaths? = workspaceDir?.let { PocketPaths.forWorkspace(it) }
+) {
 
     fun listStyles(): List<OutputStylePreset> {
         val byId = LinkedHashMap<String, OutputStylePreset>()
         BUILT_IN_STYLES.forEach { byId[it.id] = it }
 
-        val customDir = workspaceDir?.let { File(it, ".harness/output-styles") }
-        customDir?.takeIf { it.exists() && it.isDirectory }
-            ?.listFiles { f -> f.isFile && f.extension.equals("md", ignoreCase = true) }
-            ?.sortedBy { it.name.lowercase() }
-            ?.forEach { file ->
-                val raw = runCatching { file.readText(Charsets.UTF_8).trim() }.getOrDefault("")
-                if (raw.isNotEmpty()) {
-                    val slug = file.nameWithoutExtension.lowercase().replace(Regex("[^a-z0-9_-]"), "-")
-                    var displayName = slug.split('-', '_').joinToString(" ") { w -> w.replaceFirstChar { it.uppercase() } }
-                    var desc = "Custom output style (.harness/output-styles/${file.name})"
-                    var body = raw
-                    if (body.startsWith("---")) {
-                        val end = body.indexOf("\n---", startIndex = 3)
-                        if (end > 0) {
-                            for (line in body.substring(3, end).lines()) {
-                                val k = line.substringBefore(':').trim().lowercase()
-                                val v = line.substringAfter(':', "").trim().removeSurrounding("\"")
-                                when (k) {
-                                    "name", "title" -> if (v.isNotBlank()) displayName = v
-                                    "description" -> if (v.isNotBlank()) desc = v
+        val customDirs = listOfNotNull(
+            pocketPaths?.outputStylesDir?.let { it to ".pocket/config/output-styles" },
+            workspaceDir?.let { File(it, ".harness/output-styles") to ".harness/output-styles" }
+        )
+        customDirs.forEach { (customDir, relPrefix) ->
+            customDir.takeIf { it.exists() && it.isDirectory }
+                ?.listFiles { f -> f.isFile && f.extension.equals("md", ignoreCase = true) }
+                ?.sortedBy { it.name.lowercase() }
+                ?.forEach { file ->
+                    val raw = runCatching { file.readText(Charsets.UTF_8).trim() }.getOrDefault("")
+                    if (raw.isNotEmpty()) {
+                        val slug = file.nameWithoutExtension.lowercase().replace(Regex("[^a-z0-9_-]"), "-")
+                        var displayName = slug.split('-', '_').joinToString(" ") { w -> w.replaceFirstChar { it.uppercase() } }
+                        var desc = "Custom output style ($relPrefix/${file.name})"
+                        var body = raw
+                        if (body.startsWith("---")) {
+                            val end = body.indexOf("\n---", startIndex = 3)
+                            if (end > 0) {
+                                for (line in body.substring(3, end).lines()) {
+                                    val k = line.substringBefore(':').trim().lowercase()
+                                    val v = line.substringAfter(':', "").trim().removeSurrounding("\"")
+                                    when (k) {
+                                        "name", "title" -> if (v.isNotBlank()) displayName = v
+                                        "description" -> if (v.isNotBlank()) desc = v
+                                    }
                                 }
+                                body = body.substring(end + 4).trim()
                             }
-                            body = body.substring(end + 4).trim()
                         }
+                        byId[slug] = OutputStylePreset(
+                            id = slug,
+                            name = displayName,
+                            description = desc,
+                            systemDirective = "Output Style ($displayName):\n$body",
+                            isBuiltIn = false
+                        )
                     }
-                    byId[slug] = OutputStylePreset(
-                        id = slug,
-                        name = displayName,
-                        description = desc,
-                        systemDirective = "Output Style ($displayName):\n$body",
-                        isBuiltIn = false
-                    )
                 }
-            }
+        }
         return byId.values.toList()
     }
 

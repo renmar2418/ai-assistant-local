@@ -6,6 +6,7 @@ import android.graphics.BitmapFactory
 import android.net.Uri
 import android.provider.OpenableColumns
 import com.pocket.app.core.model.MediaAttachment
+import com.pocket.app.core.storage.MediaCasStore
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.Base64
@@ -27,7 +28,8 @@ object ImageAttachmentHelper {
         uri: Uri,
         attachmentsDir: File,
         maxDimension: Int = DEFAULT_MAX_DIMENSION,
-        jpegQuality: Int = DEFAULT_JPEG_QUALITY
+        jpegQuality: Int = DEFAULT_JPEG_QUALITY,
+        mediaCasStore: MediaCasStore? = null
     ): Result<MediaAttachment> = runCatching {
         attachmentsDir.mkdirs()
         val displayName = context.contentResolver.query(uri, null, null, null, null)?.use { c ->
@@ -46,7 +48,7 @@ object ImageAttachmentHelper {
         } ?: error("Unsupported or corrupt image format")
 
         try {
-            saveCompressedBitmap(decoded, attachmentsDir, displayName, maxDimension, jpegQuality)
+            saveCompressedBitmap(decoded, attachmentsDir, displayName, maxDimension, jpegQuality, mediaCasStore)
         } finally {
             if (!decoded.isRecycled) decoded.recycle()
         }
@@ -57,16 +59,18 @@ object ImageAttachmentHelper {
         attachmentsDir: File,
         displayName: String = "capture_${System.currentTimeMillis()}.jpg",
         maxDimension: Int = DEFAULT_MAX_DIMENSION,
-        jpegQuality: Int = DEFAULT_JPEG_QUALITY
+        jpegQuality: Int = DEFAULT_JPEG_QUALITY,
+        mediaCasStore: MediaCasStore? = null
     ): MediaAttachment {
         attachmentsDir.mkdirs()
         val scaled = scaleDownIfNeeded(bitmap, maxDimension)
         val id = "img-${UUID.randomUUID().toString().take(8)}"
         val safeBase = displayName.substringBeforeLast('.').replace(Regex("[^a-zA-Z0-9._-]"), "_").take(32).ifBlank { "image" }
-        val outFile = File(attachmentsDir, "${safeBase}_$id.jpg")
-        outFile.outputStream().use { out ->
-            scaled.compress(Bitmap.CompressFormat.JPEG, jpegQuality.coerceIn(40, 95), out)
-        }
+        val baos = ByteArrayOutputStream()
+        scaled.compress(Bitmap.CompressFormat.JPEG, jpegQuality.coerceIn(40, 95), baos)
+        val jpegBytes = baos.toByteArray()
+        val casEntry = mediaCasStore?.let { runCatching { it.putBytes(jpegBytes, "jpg") }.getOrNull() }
+        val outFile = casEntry?.file ?: File(attachmentsDir, "${safeBase}_$id.jpg").also { it.writeBytes(jpegBytes) }
         val w = scaled.width
         val h = scaled.height
         if (scaled !== bitmap && !scaled.isRecycled) scaled.recycle()

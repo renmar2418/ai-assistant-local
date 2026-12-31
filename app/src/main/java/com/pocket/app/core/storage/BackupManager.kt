@@ -36,18 +36,62 @@ object BackupManager {
         ".harness/personas",
         ".harness/agents"
     )
+    private val ALLOWED_POCKET_CONFIG_FILES = setOf(
+        "config.json",
+        "mcp_config.json",
+        "hooks.json",
+        "memory.md",
+        "schedules.json",
+        "workspace_trust.json",
+        "paired_workstations.json"
+    )
+    private val ALLOWED_POCKET_CONFIG_DIRS = listOf(
+        "skills",
+        "plugins",
+        "projects",
+        "agents",
+        "personas",
+        "output-styles",
+        "themes",
+        "memory"
+    )
     private const val MAX_ENTRY_BYTES = 16L * 1024L * 1024L
 
     fun exportBackupZip(
         workspaceDir: File,
         destZipFile: File,
         sqliteDbFile: File? = null,
-        nonSecretSettingsJson: String? = null
+        nonSecretSettingsJson: String? = null,
+        pocketPaths: PocketPaths = PocketPaths.forWorkspace(workspaceDir)
     ): Result<BackupSummary> = runCatching {
         destZipFile.parentFile?.mkdirs()
         var entryCount = 0
         ZipOutputStream(FileOutputStream(destZipFile)).use { zos ->
-            // 1) Export workspace `.harness/` instructions, memory, hooks, skills, personas, agents
+            // 1) Export `.pocket/config/` portable config (never raw API keys or secrets!)
+            val cfgDir = pocketPaths.configDir
+            if (cfgDir.exists() && cfgDir.isDirectory) {
+                for (rel in ALLOWED_POCKET_CONFIG_FILES) {
+                    val f = File(cfgDir, rel)
+                    if (f.exists() && f.isFile) {
+                        writeFileEntry(zos, "pocket/config/$rel", f)
+                        entryCount++
+                    }
+                }
+                for (dirRel in ALLOWED_POCKET_CONFIG_DIRS) {
+                    val dir = File(cfgDir, dirRel)
+                    if (dir.exists() && dir.isDirectory) {
+                        dir.walkTopDown().filter { it.isFile }.forEach { f ->
+                            val rel = f.relativeTo(cfgDir).path.replace('\\', '/')
+                            if (!rel.lowercase().contains("secret") && !rel.lowercase().endsWith(".env")) {
+                                writeFileEntry(zos, "pocket/config/$rel", f)
+                                entryCount++
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2) Export workspace AGENTS.md & any legacy `.harness/` overrides
             for (rel in ALLOWED_HARNESS_FILES) {
                 val f = File(workspaceDir, rel)
                 if (f.exists() && f.isFile) {
@@ -92,10 +136,12 @@ object BackupManager {
         sourceZipFile: File,
         workspaceDir: File,
         sqliteDbFile: File? = null,
-        onNonSecretSettingsJson: ((String) -> Unit)? = null
+        onNonSecretSettingsJson: ((String) -> Unit)? = null,
+        pocketPaths: PocketPaths = PocketPaths.forWorkspace(workspaceDir)
     ): Result<RestoreSummary> = runCatching {
         require(sourceZipFile.exists() && sourceZipFile.isFile) { "Backup archive not found: ${sourceZipFile.name}" }
         val wsCanon = workspaceDir.canonicalFile
+        val pocketConfigCanon = pocketPaths.configDir.apply { mkdirs() }.canonicalFile
         var restored = 0
         var skipped = 0
 
@@ -110,6 +156,20 @@ object BackupManager {
                     continue
                 }
                 when {
+                    name.startsWith("pocket/config/") -> {
+                        val rel = name.removePrefix("pocket/config/")
+                        val target = File(pocketConfigCanon, rel).canonicalFile
+                        if (target.path.startsWith(pocketConfigCanon.path + File.separator)) {
+                            val bytes = readEntryBounded(zis)
+                            if (bytes != null) {
+                                target.parentFile?.mkdirs()
+                                target.writeBytes(bytes)
+                                restored++
+                            } else skipped++
+                        } else {
+                            skipped++
+                        }
+                    }
                     name.startsWith("workspace/") -> {
                         val rel = name.removePrefix("workspace/")
                         val target = File(wsCanon, rel).canonicalFile

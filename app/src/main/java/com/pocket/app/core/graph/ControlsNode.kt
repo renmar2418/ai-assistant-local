@@ -377,6 +377,12 @@ class ControlsNode(
             val p = normalizePath(path).lowercase()
             if (p.isEmpty()) return false
             if (p == ".harness/hooks.json" || p.endsWith("/.harness/hooks.json")) return true
+            if (p == ".pocket/config/hooks.json" || p.endsWith("/.pocket/config/hooks.json")) return true
+            if (p == ".pocket/config/mcp_config.json" || p.endsWith("/.pocket/config/mcp_config.json")) return true
+            if (p == ".pocket/config/workspace_trust.json" || p.endsWith("/.pocket/config/workspace_trust.json")) return true
+            if (p == ".pocket/config/skills" || p.startsWith(".pocket/config/skills/") || p.contains("/.pocket/config/skills/")) return true
+            if (p == ".pocket/config/plugins" || p.startsWith(".pocket/config/plugins/") || p.contains("/.pocket/config/plugins/")) return true
+            if (p == ".pocket/config/agents" || p.startsWith(".pocket/config/agents/") || p.contains("/.pocket/config/agents/")) return true
             if (p == "agents.md" || p.endsWith("/agents.md")) return true
             if (p == ".harness/skills" || p.startsWith(".harness/skills/") || p.contains("/.harness/skills/")) return true
             if (p == ".harness/agents" || p.startsWith(".harness/agents/") || p.contains("/.harness/agents/")) return true

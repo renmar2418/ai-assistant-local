@@ -1,6 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths>
     <files-path name="workspace" path="workspace/" />
+    <files-path name="pocket_backups" path=".pocket/pocket/backups/" />
+    <files-path name="pocket_brain" path=".pocket/pocket/brain/" />
+    <files-path name="pocket_media_cas" path=".pocket/pocket/media_cas/" />
     <files-path name="models" path="models/" />
     <files-path name="traces" path="traces/" />
     <cache-path name="apk_updates" path="updates/" />

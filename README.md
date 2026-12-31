@@ -70,5 +70,5 @@ Install on an Android phone over USB:
 ## GitHub Actions CI & Cloud APK Releases
 
 - **CI ([ci.yml](.github/workflows/ci.yml)):** Every push/PR to `main` runs unit tests, Golden Dataset Evals, Red-Team guardrails, the 30-Run Reliability test, Android Lint, and builds a verified R8-shrunk `app-release.apk`.
-- **Release ([release.yml](.github/workflows/release.yml)):** Pushing a semantic version tag (e.g. `git tag -a v1.4.17 -m "Release v1.4.17" && git push origin v1.4.17`) signs the universal `Pocket-v*.apk` using encrypted GitHub Secrets and publishes the APK + `.sha256` checksum to **GitHub Releases**.
+- **Release ([release.yml](.github/workflows/release.yml)):** Pushing a semantic version tag (e.g. `git tag -a v1.4.18 -m "Release v1.4.18" && git push origin v1.4.18`) signs the universal `Pocket-v*.apk` using encrypted GitHub Secrets and publishes the APK + `.sha256` checksum to **GitHub Releases**.
 - **In-App Updates:** Open **Settings → Updates** to check for the latest release and install updates in-place without losing your workspace, Smart File Memory index, or checkpoints.

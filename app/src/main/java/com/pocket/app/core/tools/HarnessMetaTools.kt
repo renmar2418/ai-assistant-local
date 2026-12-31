@@ -137,8 +137,8 @@ fun createHarnessMetaTools(
                 )
 
                 runCatching {
-                    val plansDir = File(workspaceDir, ".harness/plans").apply { mkdirs() }
-                    val safeTid = context.threadId.replace(Regex("[^a-zA-Z0-9_-]"), "_").take(48).ifBlank { "default" }
+                    val plansDir = com.pocket.app.core.storage.PocketPaths.forWorkspace(workspaceDir).plansDir.apply { mkdirs() }
+                    val safeTid = com.pocket.app.core.storage.PocketPaths.safeSlug(context.threadId, fallback = "default", maxLen = 48)
                     val md = buildString {
                         appendLine("# Plan (rev $nextRev): $goal")
                         appendLine()
