@@ -20,5 +20,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "AIAssistantLocal"
+rootProject.name = "Pocket"
 include(":app")

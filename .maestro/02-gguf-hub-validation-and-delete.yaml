@@ -1,8 +1,5 @@
-# Note: GGUF magic-byte rejection (P1-03), DisplayName/quant parsing (P1-04), and active-model
-# deletion fallback (P1-02) require SAF picker / .gguf fixtures and are covered by
-# ModelHubValidationAndDeletionTest. This flow verifies Models UI, Speed Preset ctx (P2-07),
-# and Providers ready badge separation (P2-09) cleanly offline.
-appId: com.localagent.app
+# Verifies the Pocket Models & Providers hub (Cloud APIs + LAN/Self-Hosted + Mock) cleanly offline.
+appId: com.pocket.app
 tags:
   - models
   - regression
@@ -21,17 +18,8 @@ tags:
     timeout: 10000
 - tapOn: "Models"
 - extendedWaitUntil:
-    visible: "Installed.*"
-    timeout: 10000
-- tapOn: "Installed.*"
-- assertVisible: "Import .gguf"
-- assertVisible: ".*ctx 2048"
-- assertNotVisible: ".*ctx 131072.*"
-- assertVisible: "No offline .gguf models installed yet"
-- tapOn: "Providers"
-- extendedWaitUntil:
     visible: "QUICK CONNECT \\(API KEY ONLY\\)"
     timeout: 10000
 - assertVisible:
     id: "providers_ready_badge"
-- takeScreenshot: 02-gguf-hub
+- takeScreenshot: 02-providers-hub

@@ -51,8 +51,8 @@ Write-Host "=== Installing APK: $apkPath ==="
 & $Adb install -r "$apkPath"
 if ($LASTEXITCODE -ne 0) { throw "adb install failed" }
 
-Write-Host "=== Launching AI Assistant Local ==="
-& $Adb shell am start -n com.localagent.app/.ui.MainActivity | Out-Null
+Write-Host "=== Launching Pocket ==="
+& $Adb shell am start -n com.pocket.app/.ui.MainActivity | Out-Null
 
 if ($RunInstrumentedTests) {
     Write-Host "=== Running Jetpack Compose instrumented UI tests on device ==="

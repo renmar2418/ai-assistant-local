@@ -1,5 +1,5 @@
 <resources>
-    <string name="app_name">AI Assistant Local</string>
+    <string name="app_name">Pocket</string>
     <string name="shortcut_new_chat_short">New Chat</string>
     <string name="shortcut_new_chat_long">Start a New Chat</string>
     <string name="shortcut_voice_short">Voice Ask</string>

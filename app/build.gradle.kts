@@ -5,18 +5,11 @@ plugins {
 }
 
 android {
-    namespace = "com.localagent.app"
+    namespace = "com.pocket.app"
     compileSdk = 36
-    ndkVersion = "28.2.13676358"
 
-    val propVersionName = (project.findProperty("versionName") as String?)?.takeIf { it.isNotBlank() } ?: "1.4.16"
-    val propVersionCode = (project.findProperty("versionCode") as String?)?.toIntOrNull() ?: 10416
-    val propAbiFilters = (project.findProperty("abiFilters") as String?)
-        ?.split(",")
-        ?.map { it.trim() }
-        ?.filter { it.isNotEmpty() }
-        ?: listOf("arm64-v8a", "x86_64")
-    val enableAbiSplits = (project.findProperty("enableAbiSplits") as String?)?.toBoolean() == true
+    val propVersionName = (project.findProperty("versionName") as String?)?.takeIf { it.isNotBlank() } ?: "1.4.17"
+    val propVersionCode = (project.findProperty("versionCode") as String?)?.toIntOrNull() ?: 10417
 
     val keystorePath = System.getenv("KEYSTORE_PATH")
     val keystorePassword = System.getenv("KEYSTORE_PASSWORD")
@@ -40,35 +33,13 @@ android {
     }
 
     defaultConfig {
-        applicationId = "com.localagent.app"
+        applicationId = "com.pocket.app"
         minSdk = 26
         targetSdk = 35
         versionCode = propVersionCode
         versionName = propVersionName
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-
-        if (!enableAbiSplits) {
-            ndk {
-                abiFilters += propAbiFilters
-            }
-        }
-
-        externalNativeBuild {
-            cmake {
-                cppFlags += listOf("-std=c++17", "-O3")
-                arguments += listOf("-DANDROID_STL=c++_shared")
-            }
-        }
-    }
-
-    splits {
-        abi {
-            isEnable = enableAbiSplits
-            reset()
-            include("arm64-v8a", "x86_64")
-            isUniversalApk = true
-        }
     }
 
     buildTypes {
@@ -98,13 +69,6 @@ android {
     buildFeatures {
         compose = true
         buildConfig = true
-    }
-
-    externalNativeBuild {
-        cmake {
-            path = file("src/main/cpp/CMakeLists.txt")
-            version = "3.22.1"
-        }
     }
 
     testOptions {

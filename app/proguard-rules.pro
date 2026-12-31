@@ -1,4 +1,4 @@
-# AI Assistant Local — R8 / ProGuard Keep Rules (v1.4.10)
+# Pocket — R8 / ProGuard Keep Rules
 
 # Keep readable crash stack traces
 -keepattributes SourceFile,LineNumberTable
@@ -45,14 +45,6 @@
     public <init>(android.app.Application);
 }
 
-# Native JNI bridge (llama_jni.cpp invokes ByteTokenCallback.onTokenBytes via GetMethodID)
--keep class com.localagent.app.core.llm.LlamaCppBridge { *; }
--keep interface com.localagent.app.core.llm.LlamaCppBridge$* { *; }
--keep class com.localagent.app.core.llm.LlamaCppBridge$* { *; }
--keepclasseswithmembernames class * {
-    native <methods>;
-}
-
 # kotlinx.serialization runtime, enums & generated serializers
 -dontnote kotlinx.serialization.AnnotationsKt
 -keepclassmembers class kotlinx.serialization.json.** {
@@ -61,27 +53,27 @@
 -keepclasseswithmembers class kotlinx.serialization.json.** {
     kotlinx.serialization.KSerializer serializer(...);
 }
--keep,includedescriptorclasses class com.localagent.app.**$$serializer { *; }
--keepclassmembers class com.localagent.app.** {
+-keep,includedescriptorclasses class com.pocket.app.**$$serializer { *; }
+-keepclassmembers class com.pocket.app.** {
     *** Companion;
 }
--keepclasseswithmembers class com.localagent.app.** {
+-keepclasseswithmembers class com.pocket.app.** {
     kotlinx.serialization.KSerializer serializer(...);
 }
--keep @kotlinx.serialization.Serializable class com.localagent.app.** { *; }
--keepclassmembers enum com.localagent.app.** {
+-keep @kotlinx.serialization.Serializable class com.pocket.app.** { *; }
+-keepclassmembers enum com.pocket.app.** {
     public static **[] values();
     public static ** valueOf(java.lang.String);
 }
 
 # Android WorkManager background automation worker & components
--keep class com.localagent.app.core.runtime.AutomationWorker { *; }
--keep class com.localagent.app.core.runtime.AgentRuntimeService { *; }
--keep class com.localagent.app.core.runtime.TermuxResultReceiver { *; }
--keep class com.localagent.app.core.provider.WorkspaceDocumentsProvider { *; }
--keep class com.localagent.app.core.voice.NativeVoiceAudioEngine { *; }
--keep class com.localagent.app.core.bridges.ShizukuShellBridge { *; }
--keep class com.localagent.app.core.bridges.UsbOtgBridgeServer { *; }
+-keep class com.pocket.app.core.runtime.AutomationWorker { *; }
+-keep class com.pocket.app.core.runtime.AgentRuntimeService { *; }
+-keep class com.pocket.app.core.runtime.TermuxResultReceiver { *; }
+-keep class com.pocket.app.core.provider.WorkspaceDocumentsProvider { *; }
+-keep class com.pocket.app.core.voice.NativeVoiceAudioEngine { *; }
+-keep class com.pocket.app.core.bridges.ShizukuShellBridge { *; }
+-keep class com.pocket.app.core.bridges.UsbOtgBridgeServer { *; }
 
 # Mozilla Rhino embedded JS sandbox (uses reflection for host classes & scripts)
 -keep class org.mozilla.javascript.** { *; }

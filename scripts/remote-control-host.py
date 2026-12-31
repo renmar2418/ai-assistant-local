@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-AI Assistant Local — 1-Command Paired Workstation Remote Control Host (v1.4.13)
+Pocket — 1-Command Paired Workstation Remote Control Host (v1.4.13)
 
-Zero-dependency Python 3 companion bridge allowing AI Assistant Local on Android
+Zero-dependency Python 3 companion bridge allowing Pocket on Android
 to pair with your desktop/laptop over LAN or Tailscale using:
   - GET  /health              -> Liveness check
   - POST /mcp                 -> Streamable HTTP JSON-RPC 2.0 MCP server (workspace files, git, optional exec)
@@ -253,7 +253,7 @@ def make_handler(workspace: Path, token: str, upstream_v1: str, allow_exec: bool
 
 
 def main():
-    parser = argparse.ArgumentParser(description="AI Assistant Local — Paired Workstation Remote Control Host")
+    parser = argparse.ArgumentParser(description="Pocket — Paired Workstation Remote Control Host")
     parser.add_argument("--workspace", default=".", help="Workspace directory exposed to mobile")
     parser.add_argument("--host", default="0.0.0.0", help="Bind address (default 0.0.0.0)")
     parser.add_argument("--port", type=int, default=45160, help="Listen port (default 45160)")
@@ -276,7 +276,7 @@ def main():
     pair_uri = f"antigravity-local://pair?{pair_query}"
 
     print("=" * 72)
-    print("AI Assistant Local — Paired Workstation Remote Control Host (v1.4.13)")
+    print("Pocket — Paired Workstation Remote Control Host (v1.4.13)")
     print(f"Workspace : {workspace}")
     print(f"Endpoint  : {base_url}")
     print(f"Exec Tool : {'ENABLED' if args.allow_exec else 'DISABLED (read-only)'}")

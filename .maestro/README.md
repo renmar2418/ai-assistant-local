@@ -1,6 +1,6 @@
 # Automated Mobile UI E2E Suite (Maestro)
 
-This directory contains the permanent end-to-end UI regression flows for **`com.localagent.app`**, executed automatically on a cloud Android 15 (API 35) emulator in GitHub Actions via [`.github/workflows/ui-e2e.yml`](../.github/workflows/ui-e2e.yml).
+This directory contains the permanent end-to-end UI regression flows for **`com.pocket.app`**, executed automatically on a cloud Android 15 (API 35) emulator in GitHub Actions via [`.github/workflows/ui-e2e.yml`](../.github/workflows/ui-e2e.yml).
 
 ## How CI Runs These Flows
 
@@ -12,7 +12,7 @@ Every `push` to `main`, every `pull_request`, and every manual `workflow_dispatc
 4. Installs the APK with `adb install -r -g` (pre-granting runtime permissions) and clears logcat.
 5. **Pass 1 (Standard Phone Density):** Runs every flow in `.maestro/` and writes JUnit output to `maestro-report-phone.xml`.
 6. **Pass 2 (600dp Portrait Stress Check):** Sets `adb shell wm density 288` (`1080px` -> `600dp` width), runs all flows tagged `layout600dp`, writes `maestro-report-600dp.xml`, and resets density.
-7. **Zero-Tolerance Logcat Gate:** Captures `adb logcat -d '*:E' > logcat-errors.txt` and fails the job on any `FATAL EXCEPTION` involving `com.localagent.app` (and on any `E SQLiteLog` error once `STRICT_SQLITE_LOG` is flipped to `"true"` after `P1-01`).
+7. **Zero-Tolerance Logcat Gate:** Captures `adb logcat -d '*:E' > logcat-errors.txt` and fails the job on any `FATAL EXCEPTION` involving `com.pocket.app` (and on any `E SQLiteLog` error once `STRICT_SQLITE_LOG` is flipped to `"true"` after `P1-01`).
 8. Always uploads `maestro-report-*.xml`, `maestro-artifacts/`, screenshots, and `logcat-errors.txt` as workflow artifacts.
 
 ## Running Locally

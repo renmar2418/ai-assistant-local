@@ -1,4 +1,4 @@
-name: Release — Cloud llama.cpp APK
+name: Release — Pocket APK
 
 on:
   push:
@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Release tag name (e.g. v1.4.14)'
+        description: 'Release tag name (e.g. v1.4.17)'
         required: true
-        default: 'v1.4.14'
+        default: 'v1.4.17'
       draft:
         description: 'Create as GitHub Draft release (review & publish after on-device QA)'
         required: false
@@ -20,10 +20,6 @@ on:
         required: false
         type: boolean
         default: true
-      llama_ref:
-        description: 'Optional ggml-org/llama.cpp commit SHA or tag (blank = pinned verified commit)'
-        required: false
-        default: 'a7309679fed956cbe27856a5e013835b8c658db5'
 
 permissions:
   contents: write
@@ -31,7 +27,7 @@ permissions:
 jobs:
   release:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 30
 
     steps:
       - name: Checkout repository
@@ -48,29 +44,15 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Ensure Android SDK, NDK 28 & CMake 3.22.1
+      - name: Ensure Android SDK 36
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
             "platforms;android-36" \
-            "build-tools;36.0.0" \
-            "ndk;28.2.13676358" \
-            "cmake;3.22.1"
+            "build-tools;36.0.0"
 
       - name: Make gradlew executable
         run: chmod +x gradlew
-
-      - name: Clone pinned ggml-org/llama.cpp for native on-device GGUF inference
-        env:
-          LLAMA_REF: ${{ github.event.inputs.llama_ref || 'a7309679fed956cbe27856a5e013835b8c658db5' }}
-        run: |
-          echo "Fetching pinned ggml-org/llama.cpp ref: $LLAMA_REF"
-          mkdir -p app/src/main/cpp/llama.cpp
-          git -C app/src/main/cpp/llama.cpp init
-          git -C app/src/main/cpp/llama.cpp remote add origin https://github.com/ggml-org/llama.cpp.git
-          git -C app/src/main/cpp/llama.cpp fetch --depth 1 origin "$LLAMA_REF"
-          git -C app/src/main/cpp/llama.cpp checkout FETCH_HEAD
-          git -C app/src/main/cpp/llama.cpp rev-parse HEAD
 
       - name: Run unit tests, Evals, Red-Team & 30-Run Reliability
         run: ./gradlew testDebugUnitTest --stacktrace
@@ -122,7 +104,6 @@ jobs:
           IS_PRE: ${{ steps.version.outputs.is_prerelease }}
           PREV_TAG: ${{ steps.version.outputs.prev_tag }}
           PREV_VER: ${{ steps.version.outputs.prev_ver }}
-          LLAMA_REF: ${{ github.event.inputs.llama_ref || 'a7309679fed956cbe27856a5e013835b8c658db5' }}
         run: |
           extract_range() {
             awk -v start_ver="$1" -v prev_ver="$2" '
@@ -159,7 +140,7 @@ jobs:
           total = 0
           for p in glob.glob("app/build/test-results/testDebugUnitTest/TEST-*.xml"):
               total += int(ET.parse(p).getroot().attrib.get("tests", 0))
-          print(total if total > 0 else 172)
+          print(total if total > 0 else 170)
           ')"
           if [ -s body_raw.md ]; then
             {
@@ -174,12 +155,12 @@ jobs:
               echo ""
               echo "### Build & Verification Details"
               echo "- **Version:** \`${VER}\` (\`versionCode ${CODE}\`)"
-              echo "- **Native Local AI Engine:** Compiled with pinned \`ggml-org/llama.cpp\` commit \`${LLAMA_REF}\` (\`arm64-v8a\` & \`x86_64\`, \`HAVE_LLAMA_CPP=1\`)"
+              echo "- **Package:** \`com.pocket.app\` (pure Kotlin/Compose universal APK — Cloud APIs + LAN/Self-Hosted)"
               echo "- **Automated CI Verification:** Full JVM unit-test suite (${TEST_COUNT} tests), R8/ProGuard release minification, and \`apksigner\` release-certificate verification passed."
               if [ "$IS_PRE" = "true" ] || [ "$IS_DRAFT" = "true" ]; then
                 echo ""
                 echo "### Known Limitations & Testing Status"
-                echo "- **Not yet promoted to Stable:** Physical Android device installation smoke testing, interactive touch/haptics/swipe-to-delete QA, live rich-text clipboard pasting (Word, Google Docs, Gmail, Notepad), and on-device GGUF inference benchmarking are pending verification before publishing."
+                echo "- **Not yet promoted to Stable:** Physical Android device installation smoke testing and interactive QA are pending verification before publishing."
                 echo "- **Signing:** Signed with the project's production release keystore via GitHub Actions Secrets (verified via \`apksigner\`)."
               fi
             } > release_notes.md
@@ -208,76 +189,65 @@ jobs:
             exit 1
           fi
 
-      - name: Build arm64-v8a & Universal (arm64-v8a + x86_64) Release APKs (with native llama.cpp)
+      - name: Build Universal Release APK
         env:
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           ./gradlew assembleRelease \
-            -PenableAbiSplits=true \
             -PversionName="${{ steps.version.outputs.name }}" \
             -PversionCode="${{ steps.version.outputs.code }}" \
             --stacktrace
 
-      - name: Verify APK signatures & production signing identity
+      - name: Verify APK signature & production signing identity
         run: |
           APKSIGNER="$ANDROID_HOME/build-tools/36.0.0/apksigner"
-          for APK in \
-            "app/build/outputs/apk/release/app-arm64-v8a-release.apk" \
-            "app/build/outputs/apk/release/app-universal-release.apk"; do
-            echo "=== Verifying $APK ==="
-            CERT_OUT="$("$APKSIGNER" verify --verbose --print-certs "$APK")"
-            echo "$CERT_OUT"
-            if echo "$CERT_OUT" | grep -qi "CN=Android Debug"; then
-              echo "::error::APK $APK is signed with Android Debug certificate! Aborting release."
-              exit 1
-            fi
-          done
+          APK="app/build/outputs/apk/release/app-release.apk"
+          echo "=== Verifying $APK ==="
+          CERT_OUT="$("$APKSIGNER" verify --verbose --print-certs "$APK")"
+          echo "$CERT_OUT"
+          if echo "$CERT_OUT" | grep -qi "CN=Android Debug"; then
+            echo "::error::APK $APK is signed with Android Debug certificate! Aborting release."
+            exit 1
+          fi
 
-      - name: Package APKs & SHA-256 checksums
+      - name: Package APK & SHA-256 checksum
         run: |
           TAG="${{ steps.version.outputs.tag }}"
           ls -lh app/build/outputs/apk/release/
-          ARM_OUT="ai-assistant-local-${TAG}-arm64-llama.apk"
-          UNI_OUT="ai-assistant-local-${TAG}-universal-llama.apk"
-          cp "app/build/outputs/apk/release/app-arm64-v8a-release.apk" "$ARM_OUT"
-          cp "app/build/outputs/apk/release/app-universal-release.apk" "$UNI_OUT"
-          sha256sum "$ARM_OUT" > "${ARM_OUT}.sha256"
-          sha256sum "$UNI_OUT" > "${UNI_OUT}.sha256"
-          ls -lh "$ARM_OUT" "${ARM_OUT}.sha256" "$UNI_OUT" "${UNI_OUT}.sha256"
+          OUT="Pocket-${TAG}.apk"
+          cp "app/build/outputs/apk/release/app-release.apk" "$OUT"
+          sha256sum "$OUT" > "${OUT}.sha256"
+          ls -lh "$OUT" "${OUT}.sha256"
 
       - name: Create GitHub Release (from CHANGELOG.md)
         if: steps.notes.outputs.has_notes == 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.version.outputs.tag }}
-          name: "AI Assistant Local ${{ steps.version.outputs.tag }}"
+          name: "Pocket ${{ steps.version.outputs.tag }}"
           draft: ${{ steps.version.outputs.is_draft == 'true' }}
           prerelease: ${{ steps.version.outputs.is_prerelease == 'true' }}
           make_latest: ${{ (steps.version.outputs.is_prerelease == 'true' || steps.version.outputs.is_draft == 'true') && 'false' || 'true' }}
           body_path: release_notes.md
           files: |
-            ai-assistant-local-${{ steps.version.outputs.tag }}-arm64-llama.apk
-            ai-assistant-local-${{ steps.version.outputs.tag }}-arm64-llama.apk.sha256
-            ai-assistant-local-${{ steps.version.outputs.tag }}-universal-llama.apk
-            ai-assistant-local-${{ steps.version.outputs.tag }}-universal-llama.apk.sha256
+            Pocket-${{ steps.version.outputs.tag }}.apk
+            Pocket-${{ steps.version.outputs.tag }}.apk.sha256
 
       - name: Create GitHub Release (auto-generated fallback)
         if: steps.notes.outputs.has_notes != 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.version.outputs.tag }}
-          name: "AI Assistant Local ${{ steps.version.outputs.tag }}"
+          name: "Pocket ${{ steps.version.outputs.tag }}"
           draft: ${{ steps.version.outputs.is_draft == 'true' }}
           prerelease: ${{ steps.version.outputs.is_prerelease == 'true' }}
           make_latest: ${{ (steps.version.outputs.is_prerelease == 'true' || steps.version.outputs.is_draft == 'true') && 'false' || 'true' }}
           generate_release_notes: true
           files: |
-            ai-assistant-local-${{ steps.version.outputs.tag }}-arm64-llama.apk
-            ai-assistant-local-${{ steps.version.outputs.tag }}-arm64-llama.apk.sha256
-            ai-assistant-local-${{ steps.version.outputs.tag }}-universal-llama.apk
-            ai-assistant-local-${{ steps.version.outputs.tag }}-universal-llama.apk.sha256
+            Pocket-${{ steps.version.outputs.tag }}.apk
+            Pocket-${{ steps.version.outputs.tag }}.apk.sha256
 
       - name: Cleanup temporary keystore
         if: always()

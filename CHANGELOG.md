@@ -1,8 +1,24 @@
 # Changelog
 
-All notable changes to **AI Assistant Local** are documented in this file.
+All notable changes to **Pocket** (formerly *AI Assistant Local*) are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and uses [Semantic Versioning](https://semver.org/).
+
+## [1.4.17] - 2026-12-31
+
+**Pocket Rebrand, Cloud/LAN-Only Slim Engine & Plain-Language Mobile AI Harness UX**
+
+### Changed
+- **Full Technical Rebrand to Pocket (`com.pocket.app`):**
+  - Renamed app display name, Android `applicationId` & `namespace`, Kotlin packages (`com.localagent.app` → `com.pocket.app`), `rootProject.name` (`Pocket`), theme (`Theme.Pocket`), launcher shortcuts, 7-language UI strings, ProGuard rules, CI/release workflows (`Pocket-v*.apk`), Maestro UI E2E flows, scripts, and documentation.
+- **Plain-Language Mobile AI Harness UX & In-App Guide (`HarnessGlossaryDialog.kt`, `SettingsScreen.kt`, `PermissionModels.kt`, `FilesRagScreen.kt`, `AuxiliaryReviewPane.kt`, `ChatSheetsAndDialogs.kt`, `ModelRosterSheet.kt`, `StudioPreferences.kt`, `README.md`):**
+  - Added an in-app **Glossary** button in Settings opening the **Mobile AI Harness Guide**, explaining core harness concepts in everyday language.
+  - Simplified jargon across Settings, Safety Levels, Files & Smart Memory (RAG), Review & Drafts, Chat Sheets, and Model Roster while preserving technical clarity for power users.
+
+### Removed
+- **On-Device `llama.cpp` / GGUF Inference Engine:**
+  - Removed native C++/JNI build (`app/src/main/cpp/`, `ndkVersion`, CMake, ABI splits, `scripts/setup-llama-cpp.ps1`) and GGUF-only modules (`LlamaCppBridge`, `LlamaCppClient`, `ModelHubRepository`, `DevicePerfTuner`, `ModelsCoordinator`, `InstalledModelsTab`, `DiscoverModelsTab`, LoRA/HF download UI) to keep the mobile app lightweight and fast.
+  - Streamlined the **Models & Providers** hub to focus on **Cloud APIs** (Gemini, Claude, OpenRouter, Groq, DeepSeek, Mistral, etc.), **LAN / Self-Hosted OpenAI-compatible servers** (Ollama, LM Studio, vLLM), and **Offline Mock (Test)**.
 
 ## [1.4.16] - 2026-12-30
 

@@ -1,4 +1,4 @@
-name: CI — Tests, Lint, R8 Release & Native llama.cpp
+name: CI — Tests, Lint & R8 Release
 
 on:
   push:
@@ -10,7 +10,7 @@ on:
 jobs:
   verify:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 25
 
     steps:
       - name: Checkout repository
@@ -25,14 +25,12 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Ensure Android SDK, NDK 28 & CMake 3.22.1
+      - name: Ensure Android SDK 36
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
             "platforms;android-36" \
-            "build-tools;36.0.0" \
-            "ndk;28.2.13676358" \
-            "cmake;3.22.1"
+            "build-tools;36.0.0"
 
       - name: Make gradlew executable
         run: chmod +x gradlew
@@ -53,19 +51,8 @@ jobs:
       - name: Verify R8 Shrunk Release APK build
         run: ./gradlew assembleRelease --stacktrace
 
-      - name: Verify native HAVE_LLAMA_CPP=1 compile against pinned SHA
-        env:
-          LLAMA_REF: a7309679fed956cbe27856a5e013835b8c658db5
-        run: |
-          mkdir -p app/src/main/cpp/llama.cpp
-          git -C app/src/main/cpp/llama.cpp init
-          git -C app/src/main/cpp/llama.cpp remote add origin https://github.com/ggml-org/llama.cpp.git
-          git -C app/src/main/cpp/llama.cpp fetch --depth 1 origin "$LLAMA_REF"
-          git -C app/src/main/cpp/llama.cpp checkout FETCH_HEAD
-          ./gradlew :app:externalNativeBuildDebug -PabiFilters=arm64-v8a --stacktrace
-
       - name: Upload Release APK
         uses: actions/upload-artifact@v4
         with:
-          name: app-release-apk
+          name: pocket-release-apk
           path: app/build/outputs/apk/release/*.apk

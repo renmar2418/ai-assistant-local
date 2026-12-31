@@ -37,14 +37,12 @@ jobs:
       - name: Set up Gradle & cache
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Ensure Android SDK, NDK 28 & CMake 3.22.1
+      - name: Ensure Android SDK 36
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
             "platforms;android-36" \
-            "build-tools;36.0.0" \
-            "ndk;28.2.13676358" \
-            "cmake;3.22.1"
+            "build-tools;36.0.0"
 
       - name: Make gradlew executable
         run: chmod +x gradlew
@@ -110,25 +108,25 @@ jobs:
 
           echo "=== Zero-Tolerance Logcat Gate ==="
           adb logcat -d '*:E' > logcat-errors.txt
-          APP_PID="$(adb shell pidof com.localagent.app 2>/dev/null | tr -d '\r' | awk '{print $1}' || true)"
+          APP_PID="$(adb shell pidof com.pocket.app 2>/dev/null | tr -d '\r' | awk '{print $1}' || true)"
 
           FATAL_HIT=0
           if awk '
             /FATAL EXCEPTION/ { in_block=1; lines=0; next }
             in_block {
-              if ($0 ~ /Process:[[:space:]]*com\.localagent\.app/) {
+              if ($0 ~ /Process:[[:space:]]*com\.pocket\.app/) {
                 found=1
               }
               if (++lines >= 4) { in_block=0; lines=0 }
             }
             END { exit(found ? 0 : 1) }
           ' logcat-errors.txt; then
-            echo "::error::Detected FATAL EXCEPTION in com.localagent.app!"
+            echo "::error::Detected FATAL EXCEPTION in com.pocket.app!"
             FATAL_HIT=1
           fi
 
-          if grep -qE "AndroidRuntime.*com\.localagent\.app" logcat-errors.txt; then
-            echo "::error::Detected AndroidRuntime error involving com.localagent.app!"
+          if grep -qE "AndroidRuntime.*com\.pocket\.app" logcat-errors.txt; then
+            echo "::error::Detected AndroidRuntime error involving com.pocket.app!"
             FATAL_HIT=1
           fi
 

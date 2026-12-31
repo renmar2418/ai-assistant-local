@@ -1,4 +1,4 @@
-appId: com.localagent.app
+appId: com.pocket.app
 tags:
   - regression
   - sqlite
